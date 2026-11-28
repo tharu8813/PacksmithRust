@@ -104,13 +104,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #83, Windows and Mesa GL CI passed): inventory/chest/crafting/furnace/hopper scene preview with bounded background and sample item textures, slot inspection, click navigation. See docs/CONTAINER_PREVIEW.md.
 - Merged (PR #84, Windows and Mesa GL CI passed): furnace, blast furnace and smoker progress sprites, manual fuel/cook state, looped animation and legacy/modern resolution. See docs/CONTAINER_PROGRESS.md.
 - Merged (PR #85, Windows and Mesa GL CI passed): GUI sprite scaling metadata creation/editing, stretch/tile/nine-slice preview and bounded render validation. See docs/GUI_SCALING.md.
-- Source implemented (CI pending): project-local GUI layout workspace, sprite placement and metadata-aware scaling, bounded asset cache and explicit scene save/load. See docs/GUI_WORKSPACE.md.
-- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; integration of sprite scaling into HUD/container scenes, workspace undo/redo and version compatibility; version migration and pack comparison.
+- Merged (PR #86, Windows and Mesa GL CI passed): project-local GUI layout workspace, sprite placement and metadata-aware scaling, bounded asset cache and explicit scene save/load. See docs/GUI_WORKSPACE.md.
+- Source implemented (CI pending): bounded workspace history, drag coalescing, canvas alignment, layer duplication and grid snapping. See docs/GUI_WORKSPACE.md.
+- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; integration of sprite scaling into HUD/container scenes, version compatibility and workspace live overlays; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #85)
+## Initial regression tests (Windows CI passed through PR #86)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

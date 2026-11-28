@@ -6,6 +6,7 @@ use image::RgbaImage;
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{Read,Write},path::Path,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
 const MAX_LAYERS:usize=16;
+const HISTORY_LIMIT:usize=32;
 const MAX_SIDE:u32=512;
 const MAX_FILE:u64=64*1024;
 const MAX_ASSETS:u64=16*1024*1024;
@@ -42,6 +43,40 @@ impl Layout{
     fn resize(&mut self,w:u32,h:u32){
         self.w=w.clamp(1,MAX_SIDE);self.h=h.clamp(1,MAX_SIDE);
         for l in &mut self.layers{clamp(l,self.w,self.h);}
+    }
+}
+#[derive(Clone,Copy,Debug)]
+enum Align{Left,CenterX,Right,Top,CenterY,Bottom}
+fn align(l:&mut Layer,w:u32,h:u32,a:Align){
+    match a{Align::Left=>l.x=0,Align::CenterX=>l.x=(w-l.w)/2,Align::Right=>l.x=w-l.w,
+        Align::Top=>l.y=0,Align::CenterY=>l.y=(h-l.h)/2,Align::Bottom=>l.y=h-l.h}
+}
+fn snapped(value:f32,max:u32,step:u32)->u32{
+    let v=value.round().clamp(0.,max as f32)as u32;
+    // A boundary may be off-grid; exact edges remain reachable.
+    if v==max||step<=1{return v;}
+    ((v+step/2)/step*step).min(max)
+}
+impl Layout{
+    fn duplicate(&mut self,i:usize)->Result<usize>{
+        if self.layers.len()>=MAX_LAYERS{bail!("Layer limit");}
+        let mut l=self.layers.get(i).context("Invalid layer")?.clone();
+        l.x=l.x.saturating_add(8).min(self.w-l.w);l.y=l.y.saturating_add(8).min(self.h-l.h);
+        self.layers.insert(i+1,l);Ok(i+1)
+    }
+}
+#[derive(Default)]
+struct History{undo:Vec<Layout>,redo:Vec<Layout>}
+impl History{
+    fn push(stack:&mut Vec<Layout>,l:Layout){stack.push(l);if stack.len()>HISTORY_LIMIT{stack.remove(0);}}
+    fn record(&mut self,before:Layout,after:&Layout){
+        if before!=*after{Self::push(&mut self.undo,before);self.redo.clear();}
+    }
+    fn undo(&mut self,l:&mut Layout)->bool{
+        if let Some(old)=self.undo.pop(){Self::push(&mut self.redo,std::mem::replace(l,old));true}else{false}
+    }
+    fn redo(&mut self,l:&mut Layout)->bool{
+        if let Some(next)=self.redo.pop(){Self::push(&mut self.undo,std::mem::replace(l,next));true}else{false}
     }
 }
 fn load_layout(path:&Path)->Result<Layout>{
@@ -89,13 +124,27 @@ struct Rendered{name:String,w:u32,h:u32,texture:TextureHandle}
 pub struct Workspace{
     layout:Layout,saved:Layout,selected:Option<usize>,filter:String,assets:Option<Assets>,pending:Option<Pending>,
     rendered:BTreeMap<usize,Rendered>,drag:Option<(usize,u32,u32,Pos2)>,notice:Option<String>,confirm_replace:bool,confirm_load:bool,
+    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,
 }
 impl Drop for Workspace{fn drop(&mut self){self.invalidate();}}
 impl Workspace{
     pub fn dirty(&self)->bool{self.layout!=self.saved}
     pub fn invalidate(&mut self){
         if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}
-        self.assets=None;self.rendered.clear();self.drag=None;
+        self.finish_gesture();self.assets=None;self.rendered.clear();self.drag=None;
+    }
+    fn finish_gesture(&mut self){
+        if let Some(before)=self.gesture_before.take(){self.history.record(before,&self.layout);}
+        self.drag=None;
+    }
+    fn restore_history(&mut self,redo:bool){
+        self.finish_gesture();
+        let changed=if redo{self.history.redo(&mut self.layout)}else{self.history.undo(&mut self.layout)};
+        if changed{
+            // A restored layout may reference assets absent from the previous cache.
+            self.invalidate();self.selected=None;
+            self.notice=Some("배치 기록 복원 · 필요 시 텍스처 다시 로드".into());
+        }
     }
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Workspace load active");}
@@ -138,32 +187,45 @@ impl Workspace{
             ui.checkbox(&mut self.confirm_replace,"기존 저장본 교체 허용");
             if ui.button("배치 저장").clicked(){
                 let result=p.gui_workspace_path().and_then(|path|save_layout(&path,&self.layout,self.confirm_replace));
-                match result{Ok(())=>{self.saved=self.layout.clone();self.notice=Some("프로젝트 전용 배치 저장 완료".into());self.confirm_replace=false;},Err(e)=>self.notice=Some(format!("{e:#}"))}
+                match result{Ok(())=>{self.finish_gesture();self.saved=self.layout.clone();self.notice=Some("프로젝트 전용 배치 저장 완료".into());self.confirm_replace=false;},Err(e)=>self.notice=Some(format!("{e:#}"))}
             }
         });
         ui.horizontal_wrapped(|ui|{
             ui.checkbox(&mut self.confirm_load,"미저장 배치 버리기 확인");
             if ui.add_enabled(!dirty||self.confirm_load,egui::Button::new("저장본 불러오기")).clicked(){
                 match p.gui_workspace_path().and_then(|path|load_layout(&path)){
-                    Ok(l)=>{self.invalidate();self.layout=l.clone();self.saved=l;self.selected=None;self.notice=Some("배치 불러오기 완료 · 텍스처를 로드하세요".into());self.confirm_load=false;},
+                    Ok(l)=>{self.invalidate();self.layout=l.clone();self.saved=l;self.history=Default::default();self.selected=None;self.notice=Some("배치 불러오기 완료 · 텍스처를 로드하세요".into());self.confirm_load=false;},
                     Err(e)=>self.notice=Some(format!("{e:#}")),
                 }
             }
             if ui.add_enabled(dirty&&self.confirm_load,egui::Button::new("변경 취소")).clicked(){
-                self.invalidate();self.layout=self.saved.clone();self.selected=None;self.confirm_load=false;
+                self.invalidate();self.layout=self.saved.clone();self.history=Default::default();self.selected=None;self.confirm_load=false;
             }
         });
     }
     pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry])->Option<String>{
         self.poll();let mut open=None;
         ui.weak("편집용 화면 배치 · 저장된 스프라이트/메타데이터 · 게임 UI 자체의 위치를 변경하지 않음");
+        // Finalize an interrupted drag (tab change, collapsed panel or pointer release).
+        if self.gesture_before.is_some()&&!ui.input(|i|i.pointer.primary_down()){self.finish_gesture();}
         self.storage(ui,p);
+        let mut undo=false;let mut redo=false;
+        ui.horizontal_wrapped(|ui|{
+            undo=ui.add_enabled(!self.history.undo.is_empty(),egui::Button::new("실행 취소")).clicked();
+            redo=ui.add_enabled(!self.history.redo.is_empty(),egui::Button::new("다시 실행")).clicked();
+            ui.label(format!("기록 {} / {}",self.history.undo.len(),HISTORY_LIMIT));
+            ui.checkbox(&mut self.grid,"격자");ui.checkbox(&mut self.snap,"격자 스냅");
+            self.grid_step=self.grid_step.clamp(2,64);
+            ui.add(egui::DragValue::new(&mut self.grid_step).range(2..=64).suffix(" px"));
+        });
+        if undo{self.restore_history(false);}else if redo{self.restore_history(true);}
+        let before_resize=self.layout.clone();
         let mut w=self.layout.w;let mut h=self.layout.h;
         ui.horizontal_wrapped(|ui|{
             ui.label("화면 크기");ui.add(egui::DragValue::new(&mut w).range(1..=MAX_SIDE).prefix("W "));
             ui.add(egui::DragValue::new(&mut h).range(1..=MAX_SIDE).prefix("H "));
         });
-        if (w,h)!=(self.layout.w,self.layout.h){self.layout.resize(w,h);self.drag=None;}
+        if (w,h)!=(self.layout.w,self.layout.h){self.finish_gesture();self.layout.resize(w,h);self.history.record(before_resize,&self.layout);}
         ui.horizontal_wrapped(|ui|{
             ui.add(egui::TextEdit::singleline(&mut self.filter).hint_text("스프라이트 검색"));
             ui.label(format!("{} / {MAX_LAYERS} 레이어",self.layout.layers.len()));
@@ -177,7 +239,7 @@ impl Workspace{
                     ui.weak("검색 결과 최대 100개");
                 });
             });
-            if let Some(name)=add{match self.layout.add(name){Ok(i)=>{self.invalidate();self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
+            if let Some(name)=add{self.finish_gesture();let before=self.layout.clone();match self.layout.add(name){Ok(i)=>{self.invalidate();self.history.record(before,&self.layout);self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
             if ui.add_enabled(self.pending.is_none()&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,p,entries){self.notice=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
@@ -185,24 +247,27 @@ impl Workspace{
         let width=ui.available_width().clamp(1.,640.);let k=(width/self.layout.w as f32).min(420./self.layout.h as f32);
         let (canvas,response)=ui.allocate_exact_size(Vec2::new(self.layout.w as f32,self.layout.h as f32)*k,egui::Sense::click_and_drag());
         let painter=ui.painter_at(canvas);painter.rect_filled(canvas,0.,Color32::from_rgb(38,49,60));
+        if self.grid{let step=self.grid_step.max(2);for x in (0..=self.layout.w).step_by(step as usize){let x=canvas.left()+x as f32*k;painter.line_segment([egui::pos2(x,canvas.top()),egui::pos2(x,canvas.bottom())],Stroke::new(0.5f32,Color32::from_white_alpha(35)));}for y in (0..=self.layout.h).step_by(step as usize){let y=canvas.top()+y as f32*k;painter.line_segment([egui::pos2(canvas.left(),y),egui::pos2(canvas.right(),y)],Stroke::new(0.5f32,Color32::from_white_alpha(35)));}}
         let hit=|pos:Pos2,layout:&Layout|layout.layers.iter().rposition(|l|Self::layer_rect(l,canvas,k).contains(pos));
         if response.clicked(){self.selected=response.interact_pointer_pos().and_then(|pos|hit(pos,&self.layout));}
         if response.drag_started(){
             if let Some(pos)=ui.input(|i|i.pointer.press_origin()).or(response.interact_pointer_pos()){
-                self.selected=hit(pos,&self.layout);
+                self.finish_gesture();self.selected=hit(pos,&self.layout);
                 self.drag=self.selected.map(|i|(i,self.layout.layers[i].x,self.layout.layers[i].y,pos));
+                if self.drag.is_some(){self.gesture_before=Some(self.layout.clone());}
             }
         }
         if response.dragged()||response.drag_stopped(){
             if let (Some((i,x,y,start)),Some(pos))=(self.drag,response.interact_pointer_pos()){
                 if let Some(l)=self.layout.layers.get_mut(i){
                     let delta=(pos-start)/k;
-                    l.x=(x as f32+delta.x).round().clamp(0.,(self.layout.w-l.w)as f32)as u32;
-                    l.y=(y as f32+delta.y).round().clamp(0.,(self.layout.h-l.h)as f32)as u32;
+                    let step=if self.snap{self.grid_step}else{1};
+                    l.x=snapped(x as f32+delta.x,self.layout.w-l.w,step);
+                    l.y=snapped(y as f32+delta.y,self.layout.h-l.h,step);
                 }
             }
         }
-        if response.drag_stopped(){self.drag=None;}
+        if response.drag_stopped(){self.finish_gesture();}
         for i in 0..self.layout.layers.len(){
             let rect=Self::layer_rect(&self.layout.layers[i],canvas,k);
             if let Some(t)=self.texture(ui,i){painter.image(t,rect,Rect::from_min_max(Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
@@ -212,11 +277,11 @@ impl Workspace{
         ui.weak("드래그 이동 · 목록에서 겹친 레이어 선택 · 크기 및 위치는 아래 숫자 속성으로 조절");
         egui::ScrollArea::vertical().id_salt("workspace-layer-list").max_height(140.).show(ui,|ui|{
             for (i,l) in self.layout.layers.iter().enumerate().rev(){
-                if ui.selectable_label(self.selected==Some(i),format!("{} · {}",i+1,l.name)).clicked(){self.selected=Some(i);self.drag=None;}
+                if ui.selectable_label(self.selected==Some(i),format!("{} · {}",i+1,l.name)).clicked(){self.selected=Some(i);}
             }
         });
         if let Some(i)=self.selected.filter(|i|*i<self.layout.layers.len()){
-            let mut action=0;let n=self.layout.layers.len();let cw=self.layout.w;let ch=self.layout.h;
+            let before=self.layout.clone();let mut action=0;let mut alignment=None;let n=self.layout.layers.len();let cw=self.layout.w;let ch=self.layout.h;
             let l=&mut self.layout.layers[i];
             ui.horizontal_wrapped(|ui|{
                 ui.add(egui::DragValue::new(&mut l.w).range(1..=cw).prefix("W "));
@@ -227,14 +292,24 @@ impl Workspace{
                 if ui.button("PNG 열기").clicked(){open=Some(l.name.clone());}
                 if ui.add_enabled(i+1<n,egui::Button::new("앞으로")).clicked(){action=1;}
                 if ui.add_enabled(i>0,egui::Button::new("뒤로")).clicked(){action=-1;}
+                if ui.add_enabled(n<MAX_LAYERS,egui::Button::new("레이어 복제")).clicked(){action=3;}
                 if ui.button("레이어 제거").clicked(){action=2;}
             });
+            ui.horizontal_wrapped(|ui|{
+                ui.label("캔버스 정렬");
+                for (a,label) in [(Align::Left,"왼쪽"),(Align::CenterX,"가로 중앙"),(Align::Right,"오른쪽"),(Align::Top,"위"),(Align::CenterY,"세로 중앙"),(Align::Bottom,"아래")]{
+                    if ui.small_button(label).clicked(){alignment=Some(a);}
+                }
+            });
             clamp(l,cw,ch);
-            if action!=0{self.drag=None;self.rendered.clear();match action{
+            if let Some(a)=alignment{align(l,cw,ch,a);}
+            if action!=0{self.finish_gesture();self.rendered.clear();match action{
                 1=>{self.layout.layers.swap(i,i+1);self.selected=Some(i+1);},
                 -1=>{self.layout.layers.swap(i,i-1);self.selected=Some(i-1);},
+                3=>{match self.layout.duplicate(i){Ok(j)=>self.selected=Some(j),Err(e)=>self.notice=Some(format!("{e:#}"))}},
                 _=>{self.layout.layers.remove(i);self.selected=None;},
             }}
+            if self.gesture_before.is_none(){self.history.record(before,&self.layout);}
         }
         if let Some(a)=&self.assets{
             if !a.issues.is_empty(){ui.collapsing(format!("텍스처 진단 {}개",a.issues.len()),|ui|{for e in &a.issues{ui.colored_label(Color32::YELLOW,e);}});}
@@ -246,6 +321,22 @@ impl Workspace{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn history_bounded_noop_and_redo_invalidation(){
+        let mut l=Layout::default();let mut h=History::default();
+        h.record(l.clone(),&l);assert!(h.undo.is_empty());
+        for n in 1..=40{let before=l.clone();l.resize(n,180);h.record(before,&l);}
+        assert_eq!(h.undo.len(),HISTORY_LIMIT);
+        assert!(h.undo(&mut l));assert_eq!(l.w,39);assert!(h.redo(&mut l));assert_eq!(l.w,40);
+        assert!(h.undo(&mut l));let old=l.clone();l.resize(90,90);h.record(old,&l);assert!(!h.redo(&mut l));
+    }
+    #[test]fn duplicate_alignment_and_grid_bounds(){
+        let mut l=Layout::default();let i=l.add("assets/mod/textures/gui/sprites/button.png".into()).unwrap();
+        let j=l.duplicate(i).unwrap();assert_eq!(j,1);assert_eq!(l.layers[j].name,l.layers[i].name);
+        align(&mut l.layers[j],l.w,l.h,Align::Right);align(&mut l.layers[j],l.w,l.h,Align::Bottom);
+        assert_eq!(l.layers[j].x+l.layers[j].w,l.w);assert_eq!(l.layers[j].y+l.layers[j].h,l.h);
+        assert_eq!(snapped(13.,100,8),16);assert_eq!(snapped(97.,99,8),96);assert_eq!(snapped(999.,99,8),99);
+        assert_eq!(snapped(-20.,99,8),0);assert!(l.validate().is_ok());
+    }
     #[test]fn geometry_and_path_validation(){
         let mut l=Layout::default();let name="assets/minecraft/textures/gui/sprites/widget/button.png";
         for _ in 0..MAX_LAYERS{l.add(name.into()).unwrap();}
