@@ -50,17 +50,17 @@ impl Selection{
     }
 }
 impl Pixel{
-    fn selection_copy(&self,clipboard:&mut Clipboard)->bool{
+    pub(super) fn selection_copy(&self,clipboard:&mut Clipboard)->bool{
         let Some(q)=self.selection.region else{return false;};
         let Some(image)=q.crop(&self.stack.layers[self.stack.active].pixels)else{return false;};
         clipboard.image=Some(image);true
     }
-    fn selection_erase(&mut self)->bool{
+    pub(super) fn selection_erase(&mut self)->bool{
         if !self.stack.editable(){return false;}
         let Some(q)=self.selection.region.filter(|q|q.fits(self.stack.dims()))else{return false;};
         self.snapshot();q.erase(self.stack.active_mut());self.last=None;true
     }
-    fn selection_paste(&mut self,clipboard:&Clipboard)->bool{
+    pub(super) fn selection_paste(&mut self,clipboard:&Clipboard)->bool{
         if !self.stack.editable(){return false;}
         let Some(image)=clipboard.image.as_ref()else{return false;};
         let (w,h)=image.dimensions();let dims=self.stack.dims();

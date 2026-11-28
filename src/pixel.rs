@@ -9,6 +9,8 @@ mod pixel_selection;
 mod pixel_shapes;
 #[path="pixel_palette.rs"]
 mod pixel_palette;
+#[path="pixel_shortcuts.rs"]
+mod pixel_shortcuts;
 pub use pixel_palette::Palette;
 pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
@@ -77,12 +79,12 @@ fn trim(history:&mut Vec<Stack>){
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -197,6 +199,7 @@ impl Pixel{
             ui.add(egui::Slider::new(&mut self.zoom,0.25..=40.).logarithmic(true).text("배율"));ui.checkbox(&mut self.grid,"격자");
         });
         self.shape_toolbar(ui);
+        ui.collapsing("캔버스 단축키",|ui|{ui.weak("캔버스를 클릭한 뒤 사용 · B 연필 / E 지우개 / G 채우기 / I 스포이드 / M 선택 / V 이동 / L 직선 / R 사각형 / O 타원 · Ctrl+A/C/X/V/Z/Y/D · Delete · Esc");});
         ui.horizontal_wrapped(|ui|{
             if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("실행 취소")).clicked(){changed|=self.restore(false);}
             if ui.add_enabled(!self.redo.is_empty(),egui::Button::new("다시 실행")).clicked(){changed|=self.restore(true);}
@@ -220,6 +223,8 @@ impl Pixel{
         let mut stroke_changed=false;
         egui::ScrollArea::both().id_salt("canvas").show(ui,|ui|{
             let(rect,r)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
+            if ui.is_enabled()&&(r.clicked_by(egui::PointerButton::Primary)||r.is_pointer_button_down_on()&&ui.input(|i|i.pointer.primary_pressed())){r.request_focus();}
+            if self.canvas_shortcuts(ui,&r,clipboard){stroke_changed=true;ui.ctx().request_repaint();return;}
             painter.rect_filled(rect,0.,Color32::from_gray(75));let step=(self.zoom*2.).max(8.);
             let cols=(rect.width()/step).ceil()as usize;let rows=(rect.height()/step).ceil()as usize;
             if cols.saturating_mul(rows)<30000{for y in 0..rows{for x in 0..cols{if (x+y)%2==0{
