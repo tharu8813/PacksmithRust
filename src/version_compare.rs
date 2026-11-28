@@ -2,7 +2,7 @@
 use crate::{catalog::{self,Entry},core::{Project,Vanilla,Version}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32};
-use std::{collections::BTreeSet,sync::{Arc,mpsc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
+use std::{collections::{BTreeSet,BTreeMap},sync::{Arc,mpsc,atomic::{AtomicBool,AtomicUsize,Ordering}},time::Duration};
 const MAX_ENTRIES:usize=200_000;
 const BYTE_BUDGET:u64=2*1024*1024*1024;
 const PAGE:usize=80;
@@ -18,7 +18,16 @@ impl Change{
     fn index(self)->usize{match self{Self::Added=>0,Self::Removed=>1,Self::Changed=>2,Self::Same=>3,Self::Unknown=>4,Self::Custom=>5}}
 }
 struct Row{name:String,change:Change,modified:bool,source:bool,reason:Option<String>}
-struct Report{source:String,target:String,source_format:Option<(u32,u32)>,target_format:Option<(u32,u32)>,rows:Vec<Row>,counts:[usize;6],read:u64}
+const MAX_CANDIDATES:usize=8;
+const RENAME_BUDGET:u64=512*1024*1024;
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+enum Evidence{Exact,DirectoryPattern,Filename}
+impl Evidence{fn label(self)->&'static str{match self{Self::Exact=>"해시 동일",Self::DirectoryPattern=>"경로 규칙",Self::Filename=>"파일명 일치"}}}
+struct Candidate{path:String,evidence:Evidence,occupied:bool}
+struct Suggestion{candidates:Vec<Candidate>,total:usize,unique:bool}
+#[derive(Default)]
+struct Renames{by_source:BTreeMap<String,Suggestion>,unknown:usize,read:u64}
+struct Report{source:String,target:String,source_format:Option<(u32,u32)>,target_format:Option<(u32,u32)>,rows:Vec<Row>,counts:[usize;6],read:u64,renames:Renames}
 fn compare<F>(source:&BTreeSet<String>,target:&BTreeSet<String>,overrides:&BTreeSet<String>,mut fingerprint:F,progress:&AtomicUsize,cancel:&AtomicBool)->Result<(Vec<Row>,[usize;6])>
 where F:FnMut(bool,&str)->Result<(u64,String)>{
     if source.is_empty()||target.is_empty(){bail!("Both vanilla catalogs must be prepared");}
@@ -48,6 +57,70 @@ where F:FnMut(bool,&str)->Result<(u64,String)>{
     }
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}Ok((rows,counts))
 }
+// Only removed -> added paths. Namespaces and resource kinds must agree.
+fn identity(path:&str)->Option<(&str,&str,&str)>{
+    let (ns,rest)=path.strip_prefix("assets/")?.split_once('/')?;
+    let (kind,tail)=rest.split_once('/')?;
+    if ns.is_empty()||tail.is_empty(){return None;}
+    Some((ns,kind,tail))
+}
+fn suffix(path:&str)->&str{if path.ends_with(".png.mcmeta"){".png.mcmeta"}else{path.rsplit_once('.').map(|(_,e)|e).unwrap_or("")}}
+fn pattern(path:&str)->Option<String>{
+    let (ns,kind,tail)=identity(path)?;
+    let (dir,rest)=tail.split_once('/')?;
+    let new=match(kind,dir){("textures","blocks")=>"block",("textures","block")=>"blocks",("textures","items")=>"item",("textures","item")=>"items",_=>return None};
+    Some(format!("assets/{ns}/{kind}/{new}/{rest}"))
+}
+type Fingerprint=(u64,String);
+type MatchKey=(String,String,String,Fingerprint);
+fn match_key(name:&str,f:Fingerprint)->Option<MatchKey>{
+    let (ns,kind,_)=identity(name)?;Some((ns.into(),kind.into(),suffix(name).into(),f))
+}
+type FilenameKey=(String,String,String);
+fn filename_key(name:&str)->Option<FilenameKey>{
+    let (ns,kind,tail)=identity(name)?;
+    Some((ns.into(),kind.into(),tail.rsplit('/').next()?.into()))
+}
+#[derive(Default)]
+struct Bucket{paths:Vec<String>,total:usize}
+impl Bucket{fn add(&mut self,path:&str){self.total+=1;if self.paths.len()<MAX_CANDIDATES{self.paths.push(path.into());}}}
+fn infer<F:FnMut(bool,&str)->Result<Fingerprint>>(rows:&[Row],overrides:&BTreeSet<String>,mut fingerprint:F,cancel:&AtomicBool)->Result<Renames>{
+    let mut exact:BTreeMap<MatchKey,Bucket>=BTreeMap::new();
+    let mut filenames:BTreeMap<FilenameKey,Bucket>=BTreeMap::new();
+    let mut added=BTreeSet::new();let mut result=Renames::default();
+    for row in rows.iter().filter(|r|r.change==Change::Added){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        added.insert(row.name.as_str());
+        if let Some(key)=filename_key(&row.name){filenames.entry(key).or_default().add(&row.name);}
+        match fingerprint(true,&row.name){
+            Ok(f)=>{if let Some(k)=match_key(&row.name,f){exact.entry(k).or_default().add(&row.name);}},
+            Err(_)=>result.unknown+=1,
+        }
+    }
+    // Count every removed source in each hash bucket, not just edited paths.
+    let mut sources:BTreeMap<MatchKey,usize>=BTreeMap::new();let mut removed=Vec::new();
+    for row in rows.iter().filter(|r|r.change==Change::Removed){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let k=match fingerprint(false,&row.name){Ok(f)=>match_key(&row.name,f),Err(_)=>{result.unknown+=1;None}};
+        if let Some(k)=&k{*sources.entry(k.clone()).or_default()+=1;}
+        removed.push((row,k));
+    }
+    for (row,key) in removed{
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let mut candidates=Vec::new();
+        let (total,unique)=if let Some((k,b))=key.as_ref().and_then(|k|exact.get(k).map(|b|(k,b))){
+            for path in &b.paths{candidates.push(Candidate{path:path.clone(),evidence:Evidence::Exact,occupied:overrides.contains(path)});}
+            (b.total,b.total==1&&sources.get(k)==Some(&1)&&result.unknown==0)
+        }else if let Some(path)=pattern(&row.name).filter(|p|added.contains(p.as_str())){
+            candidates.push(Candidate{occupied:overrides.contains(&path),path,evidence:Evidence::DirectoryPattern});(1,false)
+        }else if let Some(b)=filename_key(&row.name).and_then(|k|filenames.get(&k)){
+            for path in &b.paths{candidates.push(Candidate{path:path.clone(),evidence:Evidence::Filename,occupied:overrides.contains(path)});}
+            (b.total,false)
+        }else{(0,false)};
+        if total>0{result.by_source.insert(row.name.clone(),Suggestion{candidates,total,unique});}
+    }
+    Ok(result)
+}
 fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,cancel:&AtomicBool)->Result<Report>{
     if target==p.meta.version{bail!("Choose a different target version");}
     let other=Vanilla::open(&p.vanilla.cache,target)?;
@@ -55,11 +128,14 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     let mut budget=BYTE_BUDGET;
     let (rows,counts)=compare(&p.vanilla.ready.files,&other.ready.files,overrides,
         |right,name|if right{other.compare_fingerprint(name,&mut budget,cancel)}else{p.vanilla.compare_fingerprint(name,&mut budget,cancel)},progress,cancel)?;
-    Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget})
+    let mut rename_budget=RENAME_BUDGET;
+    let mut renames=infer(&rows,overrides,|right,name|if right{other.compare_fingerprint(name,&mut rename_budget,cancel)}else{p.vanilla.compare_fingerprint(name,&mut rename_budget,cancel)},cancel)?;
+    renames.read=RENAME_BUDGET-rename_budget;
+    Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames})
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Report>,pending:Option<Pending>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize}
+pub struct Panel{target:String,report:Option<Report>,pending:Option<Pending>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
     pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;}
@@ -105,9 +181,12 @@ impl Panel{
         ui.label(format!("{} ({:?}) → {} ({:?})",r.source,r.source_format,r.target,r.target_format));
         ui.weak(format!("{}개 경로 · 실제 파일 해시 읽기 {} MiB · 외부 에셋은 인덱스 해시",r.rows.len(),r.read.div_ceil(1024*1024)));
         ui.horizontal_wrapped(|ui|{for c in Change::ALL{ui.label(format!("{} {}",c.label(),r.counts[c.index()]));}});
+        let unique=r.renames.by_source.values().filter(|s|s.unique).count();
+        ui.weak(format!("이동 후보 {}개 경로 · 유일 해시 후보 {} · 해시 확인 실패 {} · 추가 읽기 {} MiB",r.renames.by_source.len(),unique,r.renames.unknown,r.renames.read.div_ceil(1024*1024)));
+        ui.weak("후보는 바닐라 기준 추정이며 실제 이름 변경을 보증하지 않습니다. 파일 이동 없음.");
         ui.horizontal_wrapped(|ui|{
             let mut changed=ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("경로 검색")).changed();
-            changed|=ui.checkbox(&mut self.modified_only,"팩 수정본만").changed();
+            changed|=ui.checkbox(&mut self.modified_only,"팩 수정본만").changed();changed|=ui.checkbox(&mut self.renames_only,"이동 후보만").changed();
             egui::ComboBox::from_id_salt("compare-kind").selected_text(self.filter.map(Change::label).unwrap_or("전체 상태")).show_ui(ui,|ui|{
                 changed|=ui.selectable_value(&mut self.filter,None,"전체 상태").changed();
                 for c in Change::ALL{changed|=ui.selectable_value(&mut self.filter,Some(c),c.label()).changed();}
@@ -115,7 +194,7 @@ impl Panel{
             if changed{self.page=0;}
         });
         let q=self.search.to_lowercase();
-        let filtered:Vec<_>=r.rows.iter().filter(|row|(!self.modified_only||row.modified)&&self.filter.is_none_or(|c|row.change==c)&&row.name.to_lowercase().contains(&q)).collect();
+        let filtered:Vec<_>=r.rows.iter().filter(|row|(!self.modified_only||row.modified)&&(!self.renames_only||r.renames.by_source.contains_key(&row.name))&&self.filter.is_none_or(|c|row.change==c)&&row.name.to_lowercase().contains(&q)).collect();
         let max=filtered.len().saturating_sub(1)/PAGE;self.page=self.page.min(max);
         ui.horizontal(|ui|{
             if ui.add_enabled(self.page>0,egui::Button::new("이전")).clicked(){self.page-=1;}
@@ -131,6 +210,17 @@ impl Panel{
                     ui.label(&row.name);
                 });
                 if let Some(e)=&row.reason{ui.weak(e);}
+                if let Some(s)=r.renames.by_source.get(&row.name){
+                    ui.collapsing(format!("이동 후보 {}개{}",s.total,if s.unique{" · 유일 해시 후보"}else{" · 확인 필요"}),|ui|{
+                        for c in &s.candidates{
+                            ui.horizontal_wrapped(|ui|{
+                                ui.label(c.evidence.label());ui.label(&c.path);
+                                if c.occupied{ui.colored_label(Color32::YELLOW,"대상 경로에 팩 수정본 존재");}
+                            });
+                        }
+                        if s.total>s.candidates.len(){ui.weak(format!("외 {}개 후보 생략",s.total-s.candidates.len()));}
+                    });
+                }
             }
         });
         open
@@ -148,6 +238,34 @@ mod tests{
         },&AtomicUsize::new(0),&AtomicBool::new(false)).unwrap();
         assert_eq!(counts,[1,1,1,1,1,1]);assert_eq!(rows.iter().filter(|r|r.modified).count(),3);
         assert!(rows.iter().find(|r|r.change==Change::Unknown).unwrap().reason.is_some());
+    }
+    fn rename_row(path:&str,change:Change)->Row{Row{name:path.into(),change,modified:false,source:change==Change::Removed,reason:None}}
+    #[test]fn unique_and_ambiguous_exact_candidates(){
+        let a="assets/minecraft/textures/block/old.png";let b="assets/minecraft/textures/block/new.png";let c="assets/minecraft/textures/block/other.png";
+        let mut rows=vec![rename_row(a,Change::Removed),rename_row(b,Change::Added)];
+        let overrides=BTreeSet::from([b.to_owned()]);
+        let r=infer(&rows,&overrides,|_,_|Ok((1,"hash".into())),&AtomicBool::new(false)).unwrap();
+        assert!(r.by_source[a].unique);assert!(r.by_source[a].candidates[0].occupied);
+        rows.push(rename_row(c,Change::Added));
+        let r=infer(&rows,&overrides,|_,_|Ok((1,"hash".into())),&AtomicBool::new(false)).unwrap();
+        assert!(!r.by_source[a].unique);assert_eq!(r.by_source[a].total,2);
+        rows.pop();rows.push(rename_row(c,Change::Removed));
+        let r=infer(&rows,&overrides,|_,_|Ok((1,"hash".into())),&AtomicBool::new(false)).unwrap();
+        assert!(!r.by_source[a].unique);
+    }
+    #[test]fn path_rule_and_unknown_never_confirmed(){
+        let a="assets/minecraft/textures/blocks/a.png";let b="assets/minecraft/textures/block/a.png";
+        let rows=vec![rename_row(a,Change::Removed),rename_row(b,Change::Added)];
+        let r=infer(&rows,&BTreeSet::new(),|_,_|bail!("unavailable"),&AtomicBool::new(false)).unwrap();
+        assert_eq!(r.unknown,2);assert!(!r.by_source[a].unique);assert_eq!(r.by_source[a].candidates[0].evidence,Evidence::DirectoryPattern);
+        assert!(infer(&rows,&BTreeSet::new(),|_,_|bail!("unexpected"),&AtomicBool::new(true)).is_err());
+    }
+    #[test]fn candidate_cap_and_namespace_isolation(){
+        let a="assets/minecraft/textures/block/old.png";let mut rows=vec![rename_row(a,Change::Removed)];
+        for i in 0..12{rows.push(rename_row(&format!("assets/minecraft/textures/block/{i}.png"),Change::Added));}
+        rows.push(rename_row("assets/mod/textures/block/old.png",Change::Added));
+        let r=infer(&rows,&BTreeSet::new(),|_,_|Ok((1,"hash".into())),&AtomicBool::new(false)).unwrap();
+        assert_eq!(r.by_source[a].total,12);assert_eq!(r.by_source[a].candidates.len(),MAX_CANDIDATES);
     }
     #[test]fn cancels_and_rejects_unprepared_catalog(){
         let a=names(&["same"]);let empty=BTreeSet::new();
