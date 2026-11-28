@@ -179,7 +179,7 @@ impl Panel{
         if self.pending.is_some()||WORKER.load(Ordering::Acquire){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(r)=&self.report else{return None;};
-        ui.collapsing("레거시 HUD 아틀라스 변환",|ui|self.atlas_view.show(ui,&r.atlas));
+        ui.collapsing("레거시 GUI 아틀라스 변환",|ui|self.atlas_view.show(ui,&r.atlas));
         ui.label(format!("{} ({:?}) → {} ({:?})",r.source,r.source_format,r.target,r.target_format));
         ui.weak(format!("{}개 경로 · 실제 파일 해시 읽기 {} MiB · 외부 에셋은 인덱스 해시",r.rows.len(),r.read.div_ceil(1024*1024)));
         ui.horizontal_wrapped(|ui|{for c in Change::ALL{ui.label(format!("{} {}",c.label(),r.counts[c.index()]));}});

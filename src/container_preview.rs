@@ -69,11 +69,14 @@ impl Overlay{
     fn size(self)->(u32,u32){match self{Self::Flame=>(14,14),Self::Arrow=>(24,16)}}
     fn label(self)->&'static str{match self{Self::Flame=>"불꽃",Self::Arrow=>"진행 화살표"}}
     fn modern_path(self,kind:Kind)->String{format!("assets/minecraft/textures/gui/sprites/container/{}/{}.png",kind.file(),self.file())}
+    fn legacy_region(self)->(u32,u32,u32,u32){
+        let (y,w,h)=match self{Self::Flame=>(0,14,14),Self::Arrow=>(14,24,16)};(176,y,w,h)
+    }
     fn legacy_crop(self,im:&RgbaImage)->Result<RgbaImage>{
         let (w,h)=im.dimensions();
         if w==0||w!=h||w%256!=0{bail!("Invalid legacy furnace atlas");}
-        let k=w/256;let (y,a,b)=match self{Self::Flame=>(0,14,14),Self::Arrow=>(14,24,16)};
-        Ok(image::imageops::crop_imm(im,176*k,y*k,a*k,b*k).to_image())
+        let k=w/256;let (x,y,a,b)=self.legacy_region();
+        Ok(image::imageops::crop_imm(im,x*k,y*k,a*k,b*k).to_image())
     }
     // Quantize in logical pixels; source UV crops instead of stretching.
     fn crop(self,percent:u32)->Option<(Rect,Rect)>{
@@ -93,6 +96,12 @@ impl Overlay{
             }
         }
     }
+}
+pub(crate) fn migration_regions()->Vec<(String,String,(u32,u32,u32,u32))>{
+    let mut out=vec![];
+    for kind in [Kind::Furnace,Kind::BlastFurnace,Kind::Smoker]{
+        for overlay in Overlay::ALL{out.push((kind.path(),overlay.modern_path(kind),overlay.legacy_region()));}
+    }out
 }
 fn modern_overlays(kind:Kind,names:&BTreeSet<String>)->bool{
     // Do not fall back to legacy UVs for missing modern sprites.
