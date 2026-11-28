@@ -4,7 +4,8 @@ use crate::{animation::{self,Animation},core::Project};
 use eframe::egui::{self,Color32,TextureHandle,Ui};
 use image::RgbaImage;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{path::{Path,PathBuf},io::{Cursor,Read,Write}};
+use anyhow::{bail,Context,Result as AnyResult};
 const MAX_FRAME_PIXELS:u64=1024*1024;
 const MAX_WORK_PIXELS:u64=4*1024*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -73,7 +74,7 @@ struct PreviewKey{grid:Grid,revision:u64,src:u32,dst:u32}
 #[derive(Default)]
 pub(super) struct Sheet{
     source:Option<(PathBuf,String)>,local:Option<Result<Option<Value>,String>>,
-    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,
+    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,io:FrameIo,
 }
 impl Sheet{
     fn invalidate(&mut self){self.preview=None;self.a=None;self.b=None;}
@@ -139,8 +140,140 @@ impl Pixel{
                 if ui.add_enabled(can&&s.confirm,egui::Button::new("원본 비우기")).clicked(){op=Some(Op::Clear);}
             });
             if let Some(op)=op{changed=self.edit_cells(g,s.src,s.dst,s.all,op);s.confirm=false;s.invalidate();}
-            ui.weak("프레임 슬롯 추가/삭제와 .mcmeta 인덱스 재배치는 별도 작업에서 지원할 예정입니다.");
+            ui.separator();
+            changed|=self.frame_io_ui(ui,project,name,g,s.src,s.dst,&mut s.io);
+            if changed{s.invalidate();}
+            ui.weak("슬롯 수 변경은 프레임 슬롯 추가 / 삭제 패널에서 처리합니다.");
         });self.sheet=s;changed
+    }
+}
+const MAX_INPUT_BYTES:usize=32*1024*1024;
+const MAX_INPUT_PIXELS:u64=4*1024*1024;
+fn read_frame(path:&Path)->AnyResult<RgbaImage>{
+    let mut bytes=vec![];
+    let f=std::fs::File::open(path)?;
+    if !f.metadata()?.is_file()||f.metadata()?.len()>MAX_INPUT_BYTES as u64{bail!("PNG exceeds input size limit");}
+    f.take(MAX_INPUT_BYTES as u64+1).read_to_end(&mut bytes)?;
+    if bytes.len()>MAX_INPUT_BYTES{bail!("PNG exceeds input size limit");}
+    let (w,h)=image::ImageReader::with_format(Cursor::new(&bytes),image::ImageFormat::Png).into_dimensions()?;
+    if w==0||h==0||w>4096||h>4096||w as u64*h as u64>MAX_INPUT_PIXELS{bail!("PNG exceeds input dimension limit");}
+    let im=image::load_from_memory_with_format(&bytes,image::ImageFormat::Png)?.to_rgba8();
+    if im.dimensions()!=(w,h){bail!("PNG dimensions changed during decoding");}
+    Ok(im)
+}
+fn prepare_frame(im:&RgbaImage,g:Grid,resize:bool)->AnyResult<RgbaImage>{
+    if g.w==0||g.h==0||g.w as u64*g.h as u64>MAX_FRAME_PIXELS{bail!("Frame size exceeds edit limit");}
+    if im.width()==0||im.height()==0{bail!("Empty source frame");}
+    if im.dimensions()==(g.w,g.h){return Ok(im.clone());}
+    if !resize{bail!("Source dimensions differ; enable nearest-neighbor resizing explicitly");}
+    // Integer nearest-neighbor sampling preserves exact RGBA, including hidden RGB.
+    Ok(RgbaImage::from_fn(g.w,g.h,|x,y|{
+        let sx=((2*x as u64+1)*im.width()as u64/(2*g.w as u64))as u32;
+        let sy=((2*y as u64+1)*im.height()as u64/(2*g.h as u64))as u32;
+        *im.get_pixel(sx.min(im.width()-1),sy.min(im.height()-1))
+    }))
+}
+fn encode_frame(im:&RgbaImage)->AnyResult<Vec<u8>>{
+    let mut out=Cursor::new(vec![]);
+    image::DynamicImage::ImageRgba8(im.clone()).write_to(&mut out,image::ImageFormat::Png)?;
+    Ok(out.into_inner())
+}
+fn export_frame(project:&Path,path:&Path,im:&RgbaImage)->AnyResult<()>{
+    // Export is never allowed to replace an existing file or write into the project.
+    // Canonicalize parent before creating the temporary file, including junctions.
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    let root=project.canonicalize()?;
+    if parent.starts_with(&root){bail!("Export outside the project directory");}
+    let name=path.file_name().context("Missing output filename")?;
+    let dest=parent.join(name);
+    if dest.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("png")){bail!("Choose a .png filename");}
+    let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
+    tmp.write_all(&encode_frame(im)?)?;tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dest).context("Could not create output PNG (existing file is not overwritten)")?;
+    Ok(())
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct ImportKey{grid:Grid,revision:u64,active:usize,dst:u32}
+struct ImportDraft{key:ImportKey,name:String,image:RgbaImage,preview:Option<TextureHandle>}
+#[derive(Default)]
+struct FrameIo{
+    draft:Option<ImportDraft>,resize:bool,raw_export:bool,notice:Option<String>,
+}
+impl Pixel{
+    fn import_key(&self,g:Grid,dst:u32)->ImportKey{ImportKey{grid:g,revision:self.stack.revision,active:self.stack.active,dst}}
+    fn import_frame(&mut self,key:ImportKey,im:&RgbaImage)->bool{
+        let g=key.grid;
+        if key!=self.import_key(g,key.dst)||!permitted(&self.stack,g,false)||im.dimensions()!=(g.w,g.h){return false;}
+        let Some(q)=g.cell(key.dst)else{return false;};
+        let layer=&self.stack.layers[self.stack.active].pixels;
+        if !im.enumerate_pixels().any(|(x,y,p)|p!=layer.get_pixel(q.x+x,q.y+y)){return false;}
+        self.snapshot();q.write(self.stack.active_mut(),im);
+        self.selection.clear();self.selection.region=Some(q);self.last=None;self.changed();true
+    }
+    fn extract_frame(&self,g:Grid,index:u32,raw:bool)->AnyResult<RgbaImage>{
+        if !g.matches(&self.stack)||g.w as u64*g.h as u64>MAX_FRAME_PIXELS{bail!("Frame exceeds export limit");}
+        let q=g.cell(index).context("Invalid frame index")?;
+        q.crop(if raw{&self.stack.layers[self.stack.active].pixels}else{&self.image}).context("Cannot extract frame")
+    }
+    fn frame_io_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,g:Grid,src:u32,dst:u32,state:&mut FrameIo)->bool{
+        let key=self.import_key(g,dst);
+        if state.draft.as_ref().is_some_and(|d|d.key!=key){
+            state.draft=None;state.notice=Some("편집 상태 또는 대상 슬롯이 바뀌어 가져오기 미리보기를 폐기했습니다.".into());
+        }
+        let mut changed=false;
+        ui.strong("개별 프레임 PNG");
+        ui.horizontal_wrapped(|ui|{
+            ui.checkbox(&mut state.raw_export,"활성 레이어만 내보내기");
+            if ui.add_enabled(g.w as u64*g.h as u64<=MAX_FRAME_PIXELS,egui::Button::new(format!("#{src} PNG 내보내기"))).clicked(){
+                let stem=name.rsplit('/').next().unwrap_or("texture.png").strip_suffix(".png").unwrap_or("texture");
+                if let Some(path)=rfd::FileDialog::new().add_filter("PNG",&["png"]).set_file_name(format!("{stem}-frame-{src}.png")).save_file(){
+                    state.notice=Some(match self.extract_frame(g,src,state.raw_export).and_then(|im|export_frame(&project.dir,&path,&im)){
+                        Ok(())=>format!("프레임 #{src} 내보내기 완료"),
+                        Err(e)=>format!("내보내기 실패: {e:#}")
+                    });
+                }
+            }
+            if ui.add_enabled(permitted(&self.stack,g,false),egui::Button::new(format!("#{dst} PNG 가져오기"))).clicked(){
+                if let Some(path)=rfd::FileDialog::new().add_filter("PNG",&["png"]).pick_file(){
+                    state.draft=None;
+                    match read_frame(&path){
+                        Ok(image)=>{
+                            state.notice=None;state.resize=false;
+                            state.draft=Some(ImportDraft{key,name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),image,preview:None});
+                        },
+                        Err(e)=>state.notice=Some(format!("가져오기 실패: {e:#}"))
+                    }
+                }
+            }
+        });
+        ui.weak("내보내기는 프로젝트 외부의 새 PNG 파일만 허용 · 현재 편집 이미지 기준");
+        let mut discard=false;let mut apply=None;
+        if let Some(d)=&mut state.draft{
+            ui.label(format!("{} · {} × {} → {} × {} px · 대상 #{}",d.name,d.image.width(),d.image.height(),g.w,g.h,dst));
+            let mismatch=d.image.dimensions()!=(g.w,g.h);
+            if mismatch{
+                ui.checkbox(&mut state.resize,"프레임 크기에 맞춰 최근접 리사이즈 (비율 변경 가능)");
+            }
+            if d.preview.is_none(){
+                let q=Region{x:0,y:0,w:d.image.width(),h:d.image.height()};
+                pixel_effects::upload(ui,&mut d.preview,"frame-import",&pixel_effects::sample(&d.image,q));
+            }
+            if let Some(t)=&d.preview{pixel_effects::show_texture(ui,t,96.);}
+            ui.weak("원본 파일 미리보기 · 적용 시 활성 레이어 대상 슬롯만 RGBA 교체 · 다른 레이어/메타데이터 유지");
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(permitted(&self.stack,g,false)&&(!mismatch||state.resize),egui::Button::new("대상 슬롯 덮어쓰기 (실행 취소 1회)")).clicked(){apply=Some(prepare_frame(&d.image,g,state.resize));}
+                if ui.button("취소").clicked(){discard=true;}
+            });
+        }
+        if let Some(result)=apply{
+            state.notice=Some(match result{
+                Ok(im)=>{changed=self.import_frame(key,&im);discard=true;if changed{"프레임 가져오기 완료 · 저장 필요".into()}else{"변경 없음 또는 편집 상태 불일치".into()}},
+                Err(e)=>format!("가져오기 실패: {e:#}")
+            });
+        }
+        if discard{state.draft=None;state.resize=false;}
+        if let Some(n)=&state.notice{ui.label(n);}
+        changed
     }
 }
 #[cfg(test)]
@@ -175,5 +308,44 @@ mod tests{
     #[test]fn frame_selection_clips_existing_brush(){
         let mut p=fixture();let old=p.image.clone();p.select_cell(grid(),0);p.brush=3;p.color=[255,0,0,255];p.mark(1,0);p.changed();
         assert_eq!(p.image.get_pixel(1,0).0,[255,0,0,255]);assert_eq!(p.image.get_pixel(2,0),old.get_pixel(2,0));assert_eq!(p.image.get_pixel(1,1),old.get_pixel(1,1));
+    }
+
+    #[test]fn frame_png_roundtrip_preserves_hidden_rgb(){
+        let im=RgbaImage::from_fn(2,1,|x,_|Rgba([12,34,x as u8,if x==0{0}else{128}]));
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("f.png");
+        std::fs::write(&path,encode_frame(&im).unwrap()).unwrap();
+        assert_eq!(read_frame(&path).unwrap(),im);
+        std::fs::write(&path,b"not png").unwrap();assert!(read_frame(&path).is_err());
+    }
+    #[test]fn resize_requires_opt_in_and_preserves_rgba(){
+        let im=RgbaImage::from_pixel(1,1,Rgba([1,2,3,0]));
+        assert!(prepare_frame(&im,grid(),false).is_err());
+        let out=prepare_frame(&im,grid(),true).unwrap();
+        assert_eq!(out,RgbaImage::from_pixel(2,1,Rgba([1,2,3,0])));
+    }
+    #[test]fn import_is_local_undoable_and_does_not_modify_other_layers(){
+        let mut p=fixture();let before=p.image.clone();
+        let mut layer=Layer::new("hidden".into(),RgbaImage::from_pixel(4,2,Rgba([7;4])));layer.visible=false;p.stack.layers.push(layer);
+        let old=p.stack.layers[1].pixels.clone();
+        let im=RgbaImage::from_pixel(2,1,Rgba([9,8,7,128]));
+        assert!(p.import_frame(p.import_key(grid(),3),&im));assert_eq!(p.image.get_pixel(2,1).0,[9,8,7,128]);assert_eq!(p.image.get_pixel(0,0),before.get_pixel(0,0));assert_eq!(p.stack.layers[1].pixels,old);
+        assert!(!p.import_frame(p.import_key(grid(),3),&im));assert_eq!(p.undo.len(),1);assert!(p.restore(false));assert_eq!(p.image,before);
+    }
+    #[test]fn stale_import_and_locked_layer_rejected(){
+        let mut p=fixture();let key=p.import_key(grid(),0);let im=RgbaImage::new(2,1);
+        p.stack.layers[0].locked=true;assert!(!p.import_frame(key,&im));
+        p.stack.layers[0].locked=false;p.snapshot();assert!(!p.import_frame(key,&im));assert!(!p.import_frame(p.import_key(grid(),5),&im));
+    }
+    #[test]fn composite_and_raw_export_are_distinct(){
+        let mut p=fixture();let raw=p.extract_frame(grid(),0,true).unwrap();
+        p.stack.layers.push(Layer::new("top".into(),RgbaImage::from_pixel(4,2,Rgba([255,0,0,255]))));p.changed();
+        assert_eq!(p.extract_frame(grid(),0,true).unwrap(),raw);
+        assert_eq!(p.extract_frame(grid(),0,false).unwrap(),RgbaImage::from_pixel(2,1,Rgba([255,0,0,255])));
+    }
+    #[test]fn export_refuses_project_and_existing_targets(){
+        let dir=tempfile::tempdir().unwrap();let root=dir.path().join("project");std::fs::create_dir(&root).unwrap();
+        let im=RgbaImage::new(2,1);assert!(export_frame(&root,&root.join("inside.png"),&im).is_err());
+        let out=dir.path().join("out.png");export_frame(&root,&out,&im).unwrap();assert_eq!(read_frame(&out).unwrap(),im);
+        assert!(export_frame(&root,&out,&RgbaImage::from_pixel(2,1,Rgba([255;4]))).is_err());assert_eq!(read_frame(&out).unwrap(),im);
     }
 }
