@@ -252,6 +252,33 @@ impl Preview{
         self.open=open;
         WorkbenchAction{edit:list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform)),document}
     }
+    pub fn show_state(&mut self,ctx:&egui::Context,plan:&crate::blockstate::Plan,mesh:&Mesh,enabled:bool){
+        if !self.open{return;}
+        self.upload(ctx);let mut open=self.open;
+        egui::Window::new("블록 상태 3D 미리보기").id(egui::Id::new("blockstate_composite"))
+            .default_size([720.,550.]).min_width(340.).open(&mut open).show(ctx,|ui|{
+                ui.strong(&plan.source);
+                ui.weak(format!("읽기 전용 스냅샷 · 시드 {} · {}개 모델",plan.seed,plan.parts.len()));
+                ui.weak(plan.state.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join(", "));
+                ui.weak("상태나 리소스 수정 후 분석기에서 미리보기를 다시 생성하세요.");
+                if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 미리보기 · 진단 확인");}
+                ui.add_enabled_ui(enabled,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
+                        ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
+                    });
+                    self.viewport_ui(ui,mesh,false,enabled);
+                });
+                if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
+                ui.collapsing("모델 및 진단",|ui|{
+                    egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{
+                        for part in &plan.parts{ui.label(format!("{} · X {}° Y {}° · UV lock {}",part.path,part.x,part.y,part.uvlock));}
+                        for issue in mesh.issues.iter().chain(&self.prepared.issues){ui.colored_label(Color32::YELLOW,issue);}
+                    });
+                });
+            });
+        self.open=open;
+    }
     fn inspector_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool,enabled:bool,source:&mut crate::texture_browser::Source<'_>,command:&mut Option<crate::element_edit::Command>,list_command:&mut Option<crate::element_edit::ListCommand>){
         ui.horizontal_wrapped(|ui|{
             ui.selectable_value(&mut self.inspector,Inspector::Elements,"요소");
