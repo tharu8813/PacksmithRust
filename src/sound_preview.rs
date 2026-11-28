@@ -1,9 +1,9 @@
 //! Bounded Ogg Vorbis inspection and explicit audio playback.
 use anyhow::{bail,Context,Result};
-use eframe::egui::{self,Color32,Pos2,Stroke,Vec2};
+use eframe::egui::{self,Color32,Pos2,Stroke,Vec2,Ui};
 use rodio::{OutputStream,OutputStreamHandle,Sink,Source};
 use lewton::inside_ogg::OggStreamReader;
-use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 const MAX_INPUT:usize=32*1024*1024;
 const MAX_SAMPLES:u64=24_000_000;
 const MAX_PACKETS:usize=1_000_000;
@@ -431,7 +431,29 @@ fn read_recovery(path:&std::path::Path,source:[u8;20],cancel:&AtomicBool)->Resul
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     Ok(Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate,wave:wave.finish()},revision:1})
 }
-enum RecoveryResult{Saved,Restored(Snapshot)}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RecoveryAction{SaveManual,SaveAuto,RestoreManual,RestoreAuto,DeleteManual,DeleteAuto}
+impl RecoveryAction{
+    fn automatic(self)->bool{matches!(self,Self::SaveAuto|Self::RestoreAuto|Self::DeleteAuto)}
+    fn restore(self)->bool{matches!(self,Self::RestoreManual|Self::RestoreAuto)}
+    fn save(self)->bool{matches!(self,Self::SaveManual|Self::SaveAuto)}
+}
+const AUTO_DELAY:Duration=Duration::from_secs(5);
+#[derive(Default)]
+struct AutoCheckpoint{enabled:bool,observed:Option<(u64,Instant)>,attempted:bool}
+impl AutoCheckpoint{
+    fn observe(&mut self,revision:Option<u64>,now:Instant)->bool{
+        let revision=revision.filter(|r|*r!=0);
+        if !self.enabled||revision.is_none(){self.observed=None;self.attempted=false;return false;}
+        let revision=revision.unwrap();
+        if self.observed.is_none_or(|(r,_)|r!=revision){
+            self.observed=Some((revision,now));self.attempted=false;
+        }
+        !self.attempted&&self.observed.is_some_and(|(_,t)|now.saturating_duration_since(t)>=AUTO_DELAY)
+    }
+    fn reset(&mut self){self.observed=None;self.attempted=false;}
+}
+enum RecoveryResult{Saved(bool),Restored(Snapshot),Deleted(bool)}
 struct RecoveryPending{rx:mpsc::Receiver<Result<RecoveryResult>>,cancel:Arc<AtomicBool>,lease:Option<DraftLease>}
 struct EditPending{rx:mpsc::Receiver<Result<Option<Snapshot>>>,cancel:Arc<AtomicBool>}
 type DecodeResult=Result<(Analysis,Vec<i16>)>;
@@ -443,9 +465,10 @@ pub struct Preview{
     draft:Option<Draft>,edit_pending:Option<EditPending>,gain:u32,confirm_discard:bool,
     encode_pending:Option<EncodePending>,encoded:Option<Encoded>,quality:u32,confirm_encode:bool,
     recovery:Option<RecoveryPending>,recovery_notice:Option<String>,confirm_checkpoint:bool,source_fingerprint:Option<[u8;20]>,
+    auto_checkpoint:AutoCheckpoint,confirm_delete_checkpoint:bool,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false,encode_pending:None,encoded:None,quality:5,confirm_encode:false,recovery:None,recovery_notice:None,confirm_checkpoint:false,source_fingerprint:None}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false,encode_pending:None,encoded:None,quality:5,confirm_encode:false,recovery:None,recovery_notice:None,confirm_checkpoint:false,source_fingerprint:None,auto_checkpoint:Default::default(),confirm_delete_checkpoint:false}}
 }
 impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.encode_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.recovery{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
@@ -571,26 +594,38 @@ impl Preview{
         if self.encoded_for_save().is_ok_and(|encoded|encoded==bytes){
             let e=self.encoded.take().unwrap();
             self.reset_edit_view();self.draft=None;self.result=Some(e.analysis);
-            self.confirm_encode=false;self.confirm_discard=false;self.error=None;self.source_fingerprint=None;self.recovery_notice=None;self.confirm_checkpoint=false;
+            self.confirm_encode=false;self.confirm_discard=false;self.error=None;self.source_fingerprint=None;self.recovery_notice=None;self.confirm_checkpoint=false;self.auto_checkpoint.reset();self.confirm_delete_checkpoint=false;
         }
     }
-    fn start_recovery(&mut self,ui:&Ui,project:&crate::core::Project,name:&str,bytes:&[u8],restore:bool)->Result<()>{
+    fn start_recovery(&mut self,ui:&Ui,project:&crate::core::Project,name:&str,bytes:&[u8],action:RecoveryAction)->Result<()>{
         if self.busy(){bail!("Audio worker is busy");}
         if bytes.len()>MAX_INPUT{bail!("Source OGG exceeds size limit");}
-        let path=project.sound_draft_path(name,bytes)?;
+        let path=project.sound_draft_path(name,bytes,action.automatic())?;
         let fingerprint=source_hash(bytes);
-        let snapshot=if restore{
+        let snapshot=if action.restore(){
             if self.draft.is_some(){bail!("Discard current draft before restoring");}None
-        }else{Some(self.draft.as_ref().filter(|d|d.current.revision!=0).context("No changed PCM draft")?.current.clone())};
+        }else if action.save(){Some(self.draft.as_ref().filter(|d|d.current.revision!=0).context("No changed PCM draft")?.current.clone())}else{None};
         let lease=Lease::acquire().context("Other audio work is active")?;
-        let draft_lease=if restore{Some(DraftLease::acquire().context("Another audio draft is active")?)}else{None};
-        let overwrite=self.confirm_checkpoint;
-        self.stop_playback();self.recovery_notice=None;self.error=None;self.confirm_checkpoint=false;
+        let draft_lease=if action.restore(){Some(DraftLease::acquire().context("Another audio draft is active")?)}else{None};
+        let overwrite=action==RecoveryAction::SaveAuto||self.confirm_checkpoint;
+        if action.restore(){self.stop_playback();}
+        self.recovery_notice=None;self.error=None;
+        if action==RecoveryAction::SaveManual{self.confirm_checkpoint=false;}
+        if !action.save()&&!action.restore(){self.confirm_delete_checkpoint=false;}
         let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ui.ctx().clone();
         std::thread::Builder::new().name("sound-draft-recovery".into()).spawn(move||{
-            let result=match snapshot{
-                Some(s)=>write_recovery(&path,fingerprint,&s,overwrite,&cancel).map(|_|RecoveryResult::Saved),
-                None=>read_recovery(&path,fingerprint,&cancel).map(RecoveryResult::Restored),
+            let result=if let Some(s)=snapshot{
+                write_recovery(&path,fingerprint,&s,overwrite,&cancel).map(|_|RecoveryResult::Saved(action.automatic()))
+            }else if action.restore(){
+                read_recovery(&path,fingerprint,&cancel).map(RecoveryResult::Restored)
+            }else{
+                (||->Result<RecoveryResult>{
+                    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                    match std::fs::remove_file(&path){
+                        Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into()),
+                    }
+                    Ok(RecoveryResult::Deleted(action.automatic()))
+                })()
             };let _=tx.send(result);drop(lease);ctx.request_repaint();
         })?;
         self.recovery=Some(RecoveryPending{rx,cancel:flag,lease:draft_lease});Ok(())
@@ -601,7 +636,8 @@ impl Preview{
         let p=self.recovery.take().unwrap();
         if p.cancel.load(Ordering::Relaxed){return;}
         match result{
-            Ok(RecoveryResult::Saved)=>{self.recovery_notice=Some("PCM 복구 체크포인트 저장 완료".into());},
+            Ok(RecoveryResult::Saved(auto))=>{self.recovery_notice=Some(if auto{"자동 PCM 체크포인트 저장 완료"}else{"수동 PCM 체크포인트 저장 완료"}.into());},
+            Ok(RecoveryResult::Deleted(auto))=>{self.recovery_notice=Some(if auto{"자동 체크포인트 삭제 완료"}else{"수동 체크포인트 삭제 완료"}.into());},
             Ok(RecoveryResult::Restored(s))=>{
                 if let Some(lease)=p.lease{
                     self.draft=Some(Draft{current:s,undo:vec![],redo:vec![],next_revision:2,_lease:lease});
@@ -816,7 +852,7 @@ impl Preview{
                     });
                 });
             });
-            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.encoded=None;self.confirm_discard=false;self.confirm_encode=false;}
+            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.encoded=None;self.confirm_discard=false;self.confirm_encode=false;self.auto_checkpoint.reset();}
             else if history!=0{
                 if let Some(d)=&mut self.draft{if history<0{d.undo();}else{d.redo();}}
                 self.sync_draft();
@@ -838,23 +874,38 @@ impl Preview{
             }
         }
         ui.separator();ui.strong("PCM 복구 체크포인트");
-        ui.weak("명시적으로 저장한 초안만 다음 실행에서 복원할 수 있습니다. 리소스팩에는 포함되지 않습니다.");
+        ui.weak("수동/자동 복구본은 별도 저장됩니다. 리소스팩에는 포함되지 않습니다.");
         if bytes.len()<=MAX_INPUT{
             let fingerprint=*self.source_fingerprint.get_or_insert_with(||source_hash(bytes));
             let mut action=None;
-            let busy=self.busy();let has_draft=self.draft.is_some();let dirty=self.draft.as_ref().is_some_and(|d|d.current.revision!=0);
-            // No per-frame hashing or filesystem probing: worker validates the path and source on action.
+            let busy=self.busy();let has_draft=self.draft.is_some();let revision=self.draft.as_ref().map(|d|d.current.revision);
+            let dirty=revision.is_some_and(|r|r!=0);
             ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal_wrapped(|ui|{
-                    if ui.add_enabled(dirty,egui::Button::new("체크포인트 저장")).clicked(){action=Some(false);}
-                    if ui.add_enabled(!has_draft,egui::Button::new("체크포인트 복원")).clicked(){action=Some(true);}
-                    ui.checkbox(&mut self.confirm_checkpoint,"기존 체크포인트 덮어쓰기 허용");
+                    if ui.add_enabled(dirty,egui::Button::new("수동 저장")).clicked(){action=Some(RecoveryAction::SaveManual);}
+                    if ui.add_enabled(!has_draft,egui::Button::new("수동 복원")).clicked(){action=Some(RecoveryAction::RestoreManual);}
+                    if ui.add_enabled(!has_draft,egui::Button::new("자동 복원")).clicked(){action=Some(RecoveryAction::RestoreAuto);}
+                    ui.checkbox(&mut self.confirm_checkpoint,"수동 복구본 덮어쓰기 허용");
+                });
+                if ui.checkbox(&mut self.auto_checkpoint.enabled,"이 탭 자동 체크포인트 (5초 후, 기존 자동 복구본 교체)").changed(){self.auto_checkpoint.reset();}
+                ui.collapsing("복구본 정리",|ui|{
+                    ui.checkbox(&mut self.confirm_delete_checkpoint,"현재 원본에 연결된 복구본 삭제 확인");
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(self.confirm_delete_checkpoint,egui::Button::new("수동 복구본 삭제")).clicked(){action=Some(RecoveryAction::DeleteManual);}
+                        if ui.add_enabled(self.confirm_delete_checkpoint,egui::Button::new("자동 복구본 삭제")).clicked(){action=Some(RecoveryAction::DeleteAuto);self.auto_checkpoint.enabled=false;self.auto_checkpoint.reset();}
+                    });
                 });
             });
-            if let Some(restore)=action{if let Err(e)=self.start_recovery(ui,project,name,bytes,restore){self.error=Some(format!("{e:#}"));}}
+            let due=self.auto_checkpoint.observe(revision,Instant::now());
+            if action.is_none()&&!busy&&due&&!WORKER.load(Ordering::Acquire){action=Some(RecoveryAction::SaveAuto);}
+            if let Some(action)=action{
+                if action==RecoveryAction::SaveAuto{self.auto_checkpoint.attempted=true;}
+                if let Err(e)=self.start_recovery(ui,project,name,bytes,action){self.error=Some(format!("{e:#}"));}
+            }
+            if self.auto_checkpoint.enabled&&dirty&&!self.auto_checkpoint.attempted{ui.ctx().request_repaint_after(Duration::from_millis(250));}
             if let Some(n)=&self.recovery_notice{ui.label(n);}
             if self.recovery.is_some(){ui.spinner();ui.label("체크포인트 처리 중");}
-            ui.weak(format!("원본 식별자 {:02x}{:02x}{:02x}{:02x} · 원본 내용이 달라지면 다른 체크포인트로 취급",fingerprint[0],fingerprint[1],fingerprint[2],fingerprint[3]));
+            ui.weak(format!("원본 식별자 {:02x}{:02x}{:02x}{:02x} · 자동 저장은 활성 탭에서만 동작",fingerprint[0],fingerprint[1],fingerprint[2],fingerprint[3]));
         }
         ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 편집 후 파형 재분석 · 저장 전 원본 OGG 유지");
     }
@@ -992,6 +1043,18 @@ mod tests{
         let s=fixture();assert!(encode_snapshot(&s,11,&AtomicBool::new(false)).is_err());
         assert!(encode_snapshot(&s,5,&AtomicBool::new(true)).is_err());
         let mut sink=BoundedOgg(vec![0;MAX_INPUT]);assert!(std::io::Write::write(&mut sink,&[1]).is_err());assert_eq!(sink.0.len(),MAX_INPUT);
+    }
+    #[test]fn auto_checkpoint_debounces_and_never_repeats_same_revision(){
+        let t=Instant::now();let mut a=AutoCheckpoint::default();
+        assert!(!a.observe(Some(1),t));a.enabled=true;
+        assert!(!a.observe(Some(1),t));assert!(!a.observe(Some(1),t+Duration::from_secs(4)));
+        assert!(a.observe(Some(1),t+AUTO_DELAY));a.attempted=true;
+        assert!(!a.observe(Some(1),t+Duration::from_secs(20)));
+        assert!(!a.observe(Some(2),t+Duration::from_secs(20)));
+        assert!(a.observe(Some(2),t+Duration::from_secs(25)));
+        assert!(!a.observe(Some(0),t+Duration::from_secs(26)));
+        assert!(!a.observe(Some(1),t+Duration::from_secs(27)));
+        assert!(RecoveryAction::SaveAuto.automatic());assert!(!RecoveryAction::SaveManual.automatic());
     }
     #[test]fn recovery_round_trip_source_and_checksum_guards(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("draft.pcm");let source=source_hash(b"source");let c=AtomicBool::new(false);let s=fixture();
