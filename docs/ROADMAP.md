@@ -81,13 +81,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #61, Windows CI passed): metadata-aware frame-local generic and LabPBR normal sampling, preserved physical sheet layout and masks, external PNG export. See docs/PBR_ANIMATION.md.
 - Merged (PR #62, Windows CI passed): new animated PBR companion PNG + exact source metadata publication with recoverable pair journal and no-clobber guards. See docs/PBR_ANIMATION_PUBLICATION.md.
 - Merged (PR #63, Windows CI passed): guarded existing animated PBR pair replacement with exact inspected baselines, pair backups and recoverable journal. See docs/PBR_ANIMATION_UPDATE.md.
-- Source implemented (CI pending): standalone CPU LabPBR material sphere with interactive light, normal/AO/roughness/F0/metal/emission response and flat comparison. See docs/PBR_MATERIAL_PREVIEW.md.
-- Planned: existing model viewport PBR integration and GPU shading; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #64, Windows CI passed): standalone CPU LabPBR material sphere with interactive light, normal/AO/roughness/F0/metal/emission response and flat comparison. See docs/PBR_MATERIAL_PREVIEW.md.
+- Source implemented (CI pending): bounded raw static LabPBR companion preparation and channel inspector shared by model/state/item viewports. See docs/PBR_VIEWPORT_MATERIALS.md.
+- Planned: GPU material binding and tangent-space shading, animated companion synchronization; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #63)
+## Initial regression tests (Windows CI passed through PR #64)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
