@@ -103,12 +103,7 @@ fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>>(names:&BTreeSet<String>,available
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         let result=(||->Result<Asset>{
             if !sprite(name)||!available.contains(name){bail!("Missing or invalid sprite");}
-            let meta=format!("{name}.mcmeta");
-            let scaling=if available.contains(&meta){
-                let b=read(&meta,MAX_FILE)?;let v:serde_json::Value=serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&b))?;
-                if v.get("animation").is_some(){bail!("Animated sprite unsupported");}
-                gui_scaling::parse(&v)?
-            }else{Scaling::default()};
+            let scaling=gui_scaling::read_scaling(name,available,&mut read)?;
             let b=read(name,MAX_ASSETS)?;let image=hud_preview::decode(&b)?;
             let n=image.as_raw().len()as u64;if used.saturating_add(n)>MAX_ASSETS{bail!("Workspace source texture budget exceeded");}
             used+=n;Ok(Asset{image,scaling})
