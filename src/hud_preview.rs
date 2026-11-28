@@ -41,7 +41,7 @@ fn crop_legacy(im:&RgbaImage,s:Spec)->Result<RgbaImage>{
     let (w,h)=im.dimensions();if w!=h||w<256||w%256!=0{bail!("Legacy atlas must be square 256x256 or integer HD multiple");}
     let k=w/256;let (x,y,a,b)=s.region;Ok(image::imageops::crop_imm(im,x*k,y*k,a*k,b*k).to_image())
 }
-fn decode(b:&[u8])->Result<RgbaImage>{
+pub(crate) fn decode(b:&[u8])->Result<RgbaImage>{
     let (w,h)=image::ImageReader::with_format(Cursor::new(b),image::ImageFormat::Png).into_dimensions()?;
     if w==0||h==0||w as u64*h as u64>MAX_PIXELS{bail!("HUD PNG pixel limit exceeded");}
     Ok(image::load_from_memory_with_format(b,image::ImageFormat::Png)?.to_rgba8())
