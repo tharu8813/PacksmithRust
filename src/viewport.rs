@@ -103,12 +103,13 @@ pub struct Preview{
     delete_confirm:Option<(usize,serde_json::Value)>,
     pending_selection:Option<(Vec<serde_json::Value>,Option<usize>)>,
     uv:Option<crate::uv_edit::Draft>,
+    faces:crate::face_edit::Panel,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default()}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
-    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;self.faces=Default::default();}
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
     pub fn finish_selection(&mut self,elements:&[serde_json::Value]){if let Some((expected,selection))=self.pending_selection.take(){if expected.as_slice()==elements{self.selected=selection.filter(|i|*i<elements.len());}}}
     pub fn replace(&mut self,prepared:Prepared){
@@ -154,6 +155,10 @@ impl Preview{
                 let uv_dirty=self.uv.as_ref().is_some_and(|d|d.dirty());
                 self.transform_ui(ui,editable,can_select&&enabled&&!uv_dirty,&mut command);
                 self.uv_ui(ui,editable,resolved,can_select&&enabled,&mut command);
+                let clean=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement))&&!self.uv.as_ref().is_some_and(|d|d.dirty());
+                if let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e))){
+                    self.faces.show(ui,index,element,can_select&&enabled&&clean,&mut command);
+                }else{self.faces=Default::default();}
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
                 let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));

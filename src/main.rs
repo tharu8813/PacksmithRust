@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -292,7 +292,15 @@ if let Some((name,resolved,baked))=&self.resolved_model{
             let Content::Json{value,undo,redo}=&mut doc.content else{anyhow::bail!("Not a model document");};
             let before=value.clone();
             let changed=match command{
-                element_edit::Action::Transform(command)=>element_edit::apply(value,&command)?,
+                element_edit::Action::Transform(command)=>{
+                    let changed=element_edit::apply(value,&command)?;
+                    if changed{
+                        if let Some(elements)=value.get("elements").and_then(Value::as_array){
+                            self.preview.select_after_refresh(element_edit::ListResult{elements:elements.clone(),selection:Some(command.index)});
+                        }
+                    }
+                    changed
+                },
                 element_edit::Action::List(command)=>match element_edit::apply_list(value,&command)?{
                     Some(result)=>{self.preview.select_after_refresh(result);true},
                     None=>false,
