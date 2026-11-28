@@ -3,7 +3,7 @@
 use crate::mesh::Mesh;
 use eframe::{egui,egui_glow,glow::{self,HasContext}};
 use std::{sync::{Arc,Mutex},collections::BTreeMap};
-const STRIDE:usize=20;
+const STRIDE:usize=24;
 #[derive(Clone,Default,Debug)]
 pub struct MaterialMaps{pub normal:Option<Arc<image::RgbaImage>>,pub specular:Option<Arc<image::RgbaImage>>}
 impl MaterialMaps{
@@ -16,14 +16,19 @@ impl MaterialMaps{
 pub struct Lighting{
     pub azimuth:i32,pub elevation:i32,pub intensity:u32,pub ambient:u32,
     pub environment:Environment,pub reflection:u32,pub wetness:u32,pub scattering:u32,
+    pub parallax:u32,pub parallax_quality:ParallaxQuality,
 }
 #[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
 pub enum Environment{#[default] Studio,Outdoor,Neutral}
 impl Environment{
     fn uniform(self)->i32{match self{Self::Studio=>0,Self::Outdoor=>1,Self::Neutral=>2}}
 }
-impl Default for Lighting{fn default()->Self{Self{azimuth:-35,elevation:40,intensity:100,ambient:25,environment:Environment::Studio,reflection:0,wetness:0,scattering:0}}}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub enum ParallaxQuality{Low,#[default] Medium,High}
+impl ParallaxQuality{fn steps(self)->i32{match self{Self::Low=>8,Self::Medium=>16,Self::High=>24}}}
+impl Default for Lighting{fn default()->Self{Self{azimuth:-35,elevation:40,intensity:100,ambient:25,environment:Environment::Studio,reflection:0,wetness:0,scattering:0,parallax:0,parallax_quality:Default::default()}}}
 impl Lighting{
+    fn parallax_scale(self)->f32{self.parallax.min(100)as f32*0.0008}
     fn effects(self)->[f32;3]{[self.reflection.min(200)as f32/100.,self.wetness.min(100)as f32/100.,self.scattering.min(100)as f32/100.]}
 }
 type V3=[f32;3];
@@ -39,6 +44,14 @@ fn tangent_frame(p:[V3;3],uv:[[f32;2];3],normal:V3)->Option<(V3,V3,V3)>{
     let t=unit(std::array::from_fn(|i|t[i]-dot(t,n)*n[i]))?;
     let b=unit(std::array::from_fn(|i|b[i]-dot(b,n)*n[i]-dot(b,t)*t[i]))?;
     Some((n,t,b))
+}
+fn uv_bounds(mesh:&Mesh,ids:&[u32])->[f32;4]{
+    let mut bounds:[f32;4]=[1.,1.,0.,0.];
+    for &id in ids{
+        let uv=mesh.vertices[id as usize].uv.map(|x|x.clamp(0.,1.));
+        for i in 0..2{bounds[i]=bounds[i].min(uv[i]);bounds[i+2]=bounds[i+2].max(uv[i]);}
+    }
+    bounds
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub enum AlphaMode{Opaque,Cutout,Translucent}
@@ -85,6 +98,7 @@ pub fn packet_selected(mesh:&Mesh,center:[f32;3],diameter:f32,scale:[f32;2],rota
     for surface in &mesh.surfaces{
         let Some(ids)=mesh.indices.get(surface.first_index..surface.first_index+6)else{continue;};
         if ids.iter().any(|&i|i as usize>=mesh.vertices.len()){continue;}
+        let bounds=uv_bounds(mesh,ids);
         let n=rotate(mesh.vertices[ids[0]as usize].normal);
         if !two_sided&&n[2]<=0.00001{continue;}
         let Some((tex,mode))=texture(surface.texture.as_deref())else{continue;};
@@ -106,6 +120,7 @@ pub fn packet_selected(mesh:&Mesh,center:[f32;3],diameter:f32,scale:[f32;2],rota
                 if let Some((n,t,b))=basis{
                     data[at+10..at+13].copy_from_slice(&n);data[at+13..at+16].copy_from_slice(&t);data[at+16..at+19].copy_from_slice(&b);data[at+19]=1.;
                 }
+                data[at+20..at+24].copy_from_slice(&bounds);
             }
             dst.extend_from_slice(&data);
             if mode==AlphaMode::Translucent{
@@ -135,11 +150,13 @@ layout(location=5) in vec3 normal;
 layout(location=6) in vec3 tangent;
 layout(location=7) in vec3 bitangent;
 layout(location=8) in float material_enabled;
+layout(location=9) in vec4 uv_bounds;
 out vec3 v_normal;
 out vec3 v_tangent;
 out vec3 v_bitangent;
 out float v_material_enabled;
-void main(){gl_Position=vec4(pos,1.0);v_uv=uv;v_shade=shade;v_bary=bary;v_selected=selected;v_normal=normal;v_tangent=tangent;v_bitangent=bitangent;v_material_enabled=material_enabled;}
+flat out vec4 v_uv_bounds;
+void main(){gl_Position=vec4(pos,1.0);v_uv=uv;v_shade=shade;v_bary=bary;v_selected=selected;v_normal=normal;v_tangent=tangent;v_bitangent=bitangent;v_material_enabled=material_enabled;v_uv_bounds=uv_bounds;}
 "#;
 const FRAGMENT:&str=r#"
 in vec2 v_uv;
@@ -171,6 +188,7 @@ in vec3 v_normal;
 in vec3 v_tangent;
 in vec3 v_bitangent;
 in float v_material_enabled;
+flat in vec4 v_uv_bounds;
 uniform sampler2D normal_map;
 uniform sampler2D specular_map;
 uniform int has_normal;
@@ -182,6 +200,8 @@ uniform int environment_mode;
 uniform float environment_strength;
 uniform float wetness;
 uniform float scattering_strength;
+uniform float parallax_scale;
+uniform int parallax_steps;
 // Analytic studio/sky radiance, not a captured HDR environment or prefiltered IBL.
 vec3 environment_radiance(vec3 r,float rough){
     float up=clamp(r.y*0.5+0.5,0.0,1.0);
@@ -203,10 +223,39 @@ vec3 environment_radiance(vec3 r,float rough){
 }
 vec3 to_linear(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c));}
 vec3 to_srgb(vec3 c){c=clamp(c,0.0,1.0);return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));}
-vec3 material_light(vec3 albedo){
+// A=255 is the highest surface. March from the top plane into the material.
+// Bound displacement to the face's UV rectangle, not the entire atlas.
+vec2 material_uv(vec2 uv){
+    if(v_material_enabled<0.5||has_normal==0||parallax_scale<=0.0)return uv;
+    vec2 span=v_uv_bounds.zw-v_uv_bounds.xy;
+    if(min(span.x,span.y)<=0.00001||v_normal.z<=0.12)return uv;
+    vec2 ray=vec2(v_tangent.z,v_bitangent.z)/max(v_normal.z,0.12);
+    float len=length(ray);
+    if(len<0.00001)return uv;
+    vec2 offset=ray*(min(len,2.0)/len)*parallax_scale*span;
+    int steps=clamp(parallax_steps,8,24);
+    float dz=1.0/float(steps);
+    vec2 delta=offset*dz;
+    vec2 pos=uv,previous=uv;
+    float depth=0.0;
+    float height_depth=1.0-texture(normal_map,pos).a;
+    float before=height_depth;
+    for(int i=0;i<24;i++){
+        if(i>=steps||depth>=height_depth)break;
+        before=height_depth-depth;previous=pos;
+        pos-=delta;depth+=dz;
+        if(any(lessThan(pos,v_uv_bounds.xy))||any(greaterThan(pos,v_uv_bounds.zw)))return uv;
+        height_depth=1.0-texture(normal_map,pos).a;
+    }
+    if(depth<=0.0)return uv;
+    float after=depth-height_depth;
+    float weight=clamp(before/max(before+after,0.000001),0.0,1.0);
+    return clamp(mix(previous,pos,weight),v_uv_bounds.xy,v_uv_bounds.zw);
+}
+vec3 material_light(vec3 albedo,vec2 sample_uv){
     if(v_material_enabled<0.5||(has_normal==0&&has_specular==0))return albedo*v_shade;
-    vec4 nm=has_normal!=0?texture(normal_map,v_uv):vec4(128.0/255.0,128.0/255.0,1.0,1.0);
-    vec4 sm=has_specular!=0?texture(specular_map,v_uv):vec4(75.0/255.0,10.0/255.0,0.0,1.0);
+    vec4 nm=has_normal!=0?texture(normal_map,sample_uv):vec4(128.0/255.0,128.0/255.0,1.0,1.0);
+    vec4 sm=has_specular!=0?texture(specular_map,sample_uv):vec4(75.0/255.0,10.0/255.0,0.0,1.0);
     vec2 xy=clamp((nm.rg*255.0-128.0)/127.0,-1.0,1.0);
     float z=sqrt(max(0.0,1.0-dot(xy,xy)));
     vec3 n=normalize(v_tangent*xy.x+v_bitangent*xy.y+v_normal*z);
@@ -243,7 +292,18 @@ vec3 material_light(vec3 albedo){
 }
 "#;
 fn pbr_fragment()->String{
-    FRAGMENT.replace("void main(){",&format!("{PBR_FUNCTIONS}\nvoid main(){{")).replace("clamp(t.rgb/max(t.a,0.001),0.0,1.0)*v_shade","material_light(clamp(t.rgb/max(t.a,0.001),0.0,1.0))")
+    FRAGMENT.replace("void main(){",&format!("{PBR_FUNCTIONS}\nvoid main(){{")).replace("vec3 rgb=clamp(t.rgb/max(t.a,0.001),0.0,1.0)*v_shade;",r#"
+    // Original albedo determines coverage, alpha pass, and picking.
+    // Only fully opaque samples may use displaced color/material coordinates.
+    vec2 sample_uv=v_uv;
+    vec4 sample_color=t;
+    if(t.a>=0.999){
+        vec2 candidate=material_uv(v_uv);
+        vec4 displaced=texture(tex,candidate);
+        if(displaced.a>=0.999){sample_uv=candidate;sample_color=displaced;}
+    }
+    vec3 rgb=material_light(clamp(sample_color.rgb/max(sample_color.a,0.001),0.0,1.0),sample_uv);
+    "#)
 }
 struct RawTextures{maps:MaterialMaps,normal:Option<glow::Texture>,specular:Option<glow::Texture>}
 impl RawTextures{
@@ -295,7 +355,7 @@ impl Gpu{
         let vao=match gl.create_vertex_array(){Ok(x)=>x,Err(e)=>{gl.delete_program(program);return Err(e)}};
         let vbo=match gl.create_buffer(){Ok(x)=>x,Err(e)=>{gl.delete_vertex_array(vao);gl.delete_program(program);return Err(e)}};
         gl.bind_vertex_array(Some(vao));gl.bind_buffer(glow::ARRAY_BUFFER,Some(vbo));
-        for (loc,n,offset) in [(0,3,0),(1,2,12),(2,1,20),(3,3,24),(4,1,36),(5,3,40),(6,3,52),(7,3,64),(8,1,76)]{
+        for (loc,n,offset) in [(0,3,0),(1,2,12),(2,1,20),(3,3,24),(4,1,36),(5,3,40),(6,3,52),(7,3,64),(8,1,76),(9,4,80)]{
             gl.enable_vertex_attrib_array(loc);
             gl.vertex_attrib_pointer_f32(loc,n,glow::FLOAT,false,(STRIDE*4)as i32,offset);
         }
@@ -350,6 +410,8 @@ impl Gpu{
             gl.uniform_1_f32(gl.get_uniform_location(program,"environment_strength").as_ref(),reflection);
             gl.uniform_1_f32(gl.get_uniform_location(program,"wetness").as_ref(),wetness);
             gl.uniform_1_f32(gl.get_uniform_location(program,"scattering_strength").as_ref(),scattering);
+            gl.uniform_1_f32(gl.get_uniform_location(program,"parallax_scale").as_ref(),s.parallax_scale());
+            gl.uniform_1_i32(gl.get_uniform_location(program,"parallax_steps").as_ref(),s.parallax_quality.steps());
         }
         gl.active_texture(glow::TEXTURE0);
         let alpha_pass=gl.get_uniform_location(program,"alpha_pass");
@@ -512,6 +574,24 @@ mod tests{
         for token in ["environment_radiance(reflected,rough)","blue<=64.0","blue>=65.0","metal?0.0:pore*wetness","base*emission","color=vec4(rgb*alpha,alpha)"]{assert!(f.contains(token),"{token}");}
         assert!(!FRAGMENT.contains("environment_strength"));
         assert!(!FRAGMENT.contains("scattering_strength"));
+    }
+    #[test]fn parallax_is_opt_in_and_bounded(){
+        assert_eq!(Lighting::default().parallax_scale(),0.);
+        let l=Lighting{parallax:999,..Default::default()};
+        assert!((l.parallax_scale()-0.08).abs()<1e-6);
+        assert_eq!([ParallaxQuality::Low.steps(),ParallaxQuality::Medium.steps(),ParallaxQuality::High.steps()],[8,16,24]);
+    }
+    #[test]fn uv_rectangle_is_shared_by_both_face_triangles(){
+        let mut m=fixture();
+        for v in &mut m.vertices{v.uv=[0.25+v.uv[0]*0.5,0.125+v.uv[1]*0.25];}
+        let p=packet(&m,[0.;3],1.,[1.;2],|x|x,false,false,|_|Some((egui::TextureId::Managed(0),AlphaMode::Opaque)));
+        assert!(p.data.chunks_exact(STRIDE).all(|v|v[20..24]==[0.25,0.125,0.75,0.375]));
+    }
+    #[test]fn parallax_shader_preserves_coverage_and_bounds(){
+        let f=pbr_fragment();
+        for token in ["1.0-texture(normal_map,pos).a","i<24","v_normal.z<=0.12","lessThan(pos,v_uv_bounds.xy)","if(displaced.a>=0.999)","texture(normal_map,sample_uv)","texture(specular_map,sample_uv)","color=vec4(rgb*alpha,alpha)"]{assert!(f.contains(token),"{token}");}
+        assert!(f.find("if(alpha_pass==0").unwrap()<f.find("vec2 candidate=material_uv(v_uv)").unwrap());
+        assert!(!FRAGMENT.contains("parallax_scale"));
     }
     #[test]fn selected_element_flag_is_per_vertex(){
         let p=packet_selected(&fixture(),[0.;3],1.,[1.;2],|x|x,false,true,|_|Some((egui::TextureId::Managed(0),AlphaMode::Opaque)),Some(1));
