@@ -17,9 +17,47 @@ fn direction(d:Direction,x:u64,y:u64)->Direction{
     let n=rotate(n,x,y);
     if n[0]>0.5{Direction::East}else if n[0]< -0.5{Direction::West}else if n[1]>0.5{Direction::Up}else if n[1]< -0.5{Direction::Down}else if n[2]>0.5{Direction::South}else{Direction::North}
 }
+/// Texture-space tangent basis matching the cuboid baker's corner convention.
+/// U follows top-left -> top-right; V follows top-left -> bottom-left.
+fn basis(d:Direction)->([f32;3],[f32;3]){
+    let c=d.corners([0.;3],[1.;3]);
+    (std::array::from_fn(|i|c[3][i]-c[0][i]),std::array::from_fn(|i|c[1][i]-c[0][i]))
+}
+fn dot(a:[f32;3],b:[f32;3])->f32{a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
+/// Convert the old face's UV plane to the rotated face's canonical UV plane.
+/// The pivot is the texture center, not the center of a cropped UV rectangle.
+/// Use the nominal face direction even for locally rotated cuboids.
+fn locked_uv(uv:[f32;2],face:Direction,x:u64,y:u64)->[f32;2]{
+    let (u,v)=basis(face);
+    let (new_u,new_v)=basis(direction(face,x,y));
+    let ru=rotate(u,x,y);let rv=rotate(v,x,y);
+    let a=uv[0]-0.5;let b=uv[1]-0.5;
+    [0.5+dot(new_u,ru)*a+dot(new_u,rv)*b,0.5+dot(new_v,ru)*a+dot(new_v,rv)*b]
+}
+fn apply_uv_lock(mesh:&mut Mesh,x:u64,y:u64)->Result<()>{
+    if x==0&&y==0{return Ok(());}
+    // Each baked surface owns exactly four vertices and six indices.
+    // Reject malformed or shared vertices rather than transform a vertex twice.
+    let mut seen=vec![false;mesh.vertices.len()];
+    for s in &mesh.surfaces{
+        let end=s.first_index.checked_add(6).context("Invalid face index range")?;
+        let idx=mesh.indices.get(s.first_index..end).context("Invalid face index range")?;
+        if idx[0]!=idx[3]||idx[2]!=idx[4]{bail!("Invalid baked quad");}
+        for j in [idx[0],idx[1],idx[2],idx[5]]{
+            let j=j as usize;
+            let used=seen.get_mut(j).context("Invalid face vertex index")?;
+            if *used{bail!("Shared or repeated vertex in baked quad");}
+            *used=true;
+            let vertex=&mut mesh.vertices[j];
+            vertex.uv=locked_uv(vertex.uv,s.direction,x,y);
+        }
+    }
+    Ok(())
+}
 fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
     if out.surfaces.len()+part.surfaces.len()>MAX_SURFACES{bail!("Composite surface limit exceeded");}
     if ![0,90,180,270].contains(&p.x)||![0,90,180,270].contains(&p.y){bail!("Invalid state rotation");}
+    if p.uvlock{apply_uv_lock(&mut part,p.x,p.y)?;}
     let vertex_offset=u32::try_from(out.vertices.len())?;
     let index_offset=out.indices.len();
     for v in &mut part.vertices{
@@ -37,9 +75,6 @@ fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
     }
     out.complete&=part.complete;
     for issue in part.issues.into_iter().take(128usize.saturating_sub(out.issues.len())){out.issues.push(format!("{}: {issue}",p.path));}
-    if p.uvlock&&(p.x!=0||p.y!=0){
-        out.complete=false;if out.issues.len()<128{out.issues.push(format!("{}: UV lock correction not implemented",p.path));}
-    }
     out.vertices.extend(part.vertices);out.indices.extend(part.indices.into_iter().map(|i|i+vertex_offset));out.surfaces.extend(part.surfaces);
     Ok(())
 }
@@ -87,9 +122,55 @@ mod tests{
         assert_eq!(out.bounds,Some(([0.,0.,0.],[1.,0.,0.])));
         assert_eq!(out.vertices[4].normal,[1.,0.,0.]);
     }
-    #[test]fn uvlock_is_explicit_partial_and_preserves_uv(){
-        let mut out=Mesh{complete:true,..Default::default()};
-        append(&mut out,fixture(),&part(90,0,true),0).unwrap();
-        assert!(!out.complete);assert_eq!(out.vertices[0].uv,[0.,0.]);assert!(!out.issues.is_empty());
+    #[test]fn unlocked_and_locked_uv_are_independent_of_geometry(){
+        let mut f=fixture();f.surfaces[0].direction=Direction::Up;
+        f.vertices[0].uv=[0.125,0.25];f.vertices[1].uv=[0.125,0.75];
+        f.vertices[2].uv=[0.5,0.75];f.vertices[3].uv=[0.5,0.25];
+        let mut locked=Mesh{complete:true,..Default::default()};
+        append(&mut locked,f,&part(0,90,true),0).unwrap();
+        let mut f=fixture();f.surfaces[0].direction=Direction::Up;
+        f.vertices[0].uv=[0.125,0.25];
+        let mut unlocked=Mesh{complete:true,..Default::default()};
+        append(&mut unlocked,f,&part(0,90,false),0).unwrap();
+        assert!(locked.complete);assert!(locked.issues.is_empty());
+        assert_eq!(locked.vertices[0].uv,[0.75,0.125]);
+        assert_eq!(locked.vertices[1].uv,[0.25,0.125]);
+        assert_eq!(locked.vertices[2].uv,[0.25,0.5]);
+        assert_eq!(unlocked.vertices[0].uv,[0.125,0.25]);
+        assert_eq!(locked.vertices[0].position,unlocked.vertices[0].position);
+    }
+    #[test]fn uv_lock_all_faces_and_quarter_turns_match_canonical_corners(){
+        let corners_uv=[[0.,0.],[0.,1.],[1.,1.],[1.,0.]];
+        for face in [Direction::Down,Direction::Up,Direction::North,Direction::South,Direction::West,Direction::East]{
+            for x in [0,90,180,270]{for y in [0,90,180,270]{
+                let before=face.corners([0.;3],[1.;3]);
+                let after=direction(face,x,y).corners([0.;3],[1.;3]);
+                for (j,point) in before.into_iter().enumerate(){
+                    let target=rotate(point.map(|n|n-0.5),x,y).map(|n|n+0.5);
+                    let k=after.iter().position(|p|*p==target).unwrap();
+                    assert_eq!(locked_uv(corners_uv[j],face,x,y),corners_uv[k],"{face:?}, {x}, {y}");
+                }
+            }}
+        }
+    }
+    #[test]fn side_y_rotation_does_not_twist_texture(){
+        for face in [Direction::North,Direction::South,Direction::East,Direction::West]{
+            assert_eq!(locked_uv([0.125,0.625],face,0,90),[0.125,0.625]);
+        }
+        assert_eq!(locked_uv([0.125,0.625],Direction::Down,0,90),[0.625,0.875]);
+    }
+    #[test]fn mirrored_rotated_and_out_of_range_uv_stay_unclamped(){
+        let mut mesh=fixture();mesh.surfaces[0].direction=Direction::Up;
+        // Already rotated/mirrored vertex assignments from the baker.
+        let uv=[[0.75,0.25],[-0.25,0.25],[-0.25,1.25],[0.75,1.25]];
+        for (v,uv) in mesh.vertices.iter_mut().zip(uv){v.uv=uv;}
+        apply_uv_lock(&mut mesh,0,90).unwrap();
+        assert_eq!(mesh.vertices.iter().map(|v|v.uv).collect::<Vec<_>>(),vec![[0.75,0.75],[0.75,-0.25],[-0.25,-0.25],[-0.25,0.75]]);
+    }
+    #[test]fn malformed_quad_is_rejected(){
+        let mut mesh=fixture();mesh.indices[5]=0;
+        assert!(apply_uv_lock(&mut mesh,0,90).is_err());
+        let mut mesh=fixture();mesh.surfaces[0].first_index=usize::MAX;
+        assert!(apply_uv_lock(&mut mesh,0,90).is_err());
     }
 }

@@ -22,7 +22,7 @@ impl Direction{
         Self::Down=>[0.,-1.,0.],Self::Up=>[0.,1.,0.],Self::North=>[0.,0.,-1.],
         Self::South=>[0.,0.,1.],Self::West=>[-1.,0.,0.],Self::East=>[1.,0.,0.]}}
     // Top-left, bottom-left, bottom-right, top-right viewed from outside.
-    fn corners(self,a:V3,b:V3)->[V3;4]{
+    pub(crate) fn corners(self,a:V3,b:V3)->[V3;4]{
         let [x,y,z]=a;let [X,Y,Z]=b;
         match self{
             Self::Down=>[[x,y,Z],[x,y,z],[X,y,z],[X,y,Z]],

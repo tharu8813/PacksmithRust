@@ -226,7 +226,7 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         if let Err(e)=&planned{ui.weak(e.to_string());}
         if let Ok(p)=planned{
             ui.label(format!("합성 대상 {}개",p.parts.len()));
-            if p.parts.iter().any(|p|p.uvlock){ui.colored_label(Color32::YELLOW,"UV Lock 보정은 아직 지원하지 않습니다.");}
+            if p.parts.iter().any(|p|p.uvlock){ui.weak("UV Lock 보정 사용 · 실제 게임과의 일치 여부는 검증 필요");}
             if ui.button("현재 블록 상태 3D 미리보기").clicked(){*composite=Some(p);}
         }
         let filter_id=ui.id().with((name,"matched_only"));
