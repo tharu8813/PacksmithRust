@@ -15,6 +15,8 @@ mod pixel_palette;
 mod pixel_shortcuts;
 #[path="pixel_effects.rs"]
 mod pixel_effects;
+#[path="pixel_filters.rs"]
+mod pixel_filters;
 pub use pixel_palette::Palette;
 pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
@@ -83,12 +85,12 @@ fn trim(history:&mut Vec<Stack>){
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,filters:pixel_filters::Filters,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default()}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -219,6 +221,7 @@ impl Pixel{
         if changed{self.changed();}
         if self.palette_ui(ui,palette,project){self.changed();changed=true;}
         if self.effects_ui(ui){self.changed();changed=true;}
+        if self.filters_ui(ui){self.changed();changed=true;}
         ui.label(format!("{} × {} px · RGBA · 레이어 {}개",self.image.width(),self.image.height(),self.stack.layers.len()));
         if self.refresh{
             let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
