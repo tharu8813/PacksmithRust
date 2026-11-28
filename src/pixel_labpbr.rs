@@ -76,16 +76,18 @@ mod masks;
 mod store;
 #[path="pixel_labpbr_companion.rs"]
 mod companion;
+#[path="pixel_labpbr_preview.rs"]
+mod material_preview;
 #[derive(Default)]
 pub(super) struct Lab{
     params:Material,output:Option<RgbaImage>,texture:Option<TextureHandle>,channel:usize,
     preview_key:Option<usize>,notice:Option<String>,mask:masks::Mask,mask_enabled:bool,alternate:Material,
     normal_mask:masks::Mask,normal_mask_enabled:bool,normal_alternate:masks::NormalOverride,
-    store_overwrite:bool,store_replace:bool,store_notice:Option<String>,companions:companion::Companions,
+    store_overwrite:bool,store_replace:bool,store_notice:Option<String>,companions:companion::Companions,material_view:material_preview::View,
 }
 impl Lab{
     pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;self.companions=Default::default();}
-    pub(super) fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
+    pub(super) fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;self.material_view.clear();}
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str],grid:FrameSize,valid:bool,publish_meta:Option<&serde_json::Value>)->bool{
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
             let before=self.params;
@@ -181,6 +183,7 @@ impl Lab{
             }
             if let Some(n)=&self.notice{ui.label(n);}
         });
+        self.material_preview_ui(ui,im,grid,valid);
         let suffix=if self.params.kind==Kind::Normal{"n"}else{"s"};
         self.companions.show(ui,project,name,im,saved,open_names,suffix,self.output.as_ref(),publish_meta)
     }
