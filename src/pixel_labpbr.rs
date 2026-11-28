@@ -2,13 +2,15 @@
 use super::{generate,height,Map,Params,MAX_PIXELS};
 use crate::{core::Project,pixel::{pixel_effects,pixel_selection::Region,pixel_sheet}};
 use anyhow::{bail,Result};
+use serde::{Serialize,Deserialize};
 use eframe::egui::{self,Color32,TextureHandle,Ui};
 use image::{Rgba,RgbaImage};
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 enum Kind{#[default] Normal,Specular}
-#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 enum Blue{#[default] Porosity,Scattering}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Material{
     kind:Kind,strength:u32,invert:bool,wrap:bool,ao:u8,height_from_luma:bool,
     roughness:u8,metal:bool,f0:u8,metal_id:u8,blue:Blue,porosity:u8,scattering:u8,
@@ -69,14 +71,17 @@ fn specular_controls(ui:&mut Ui,p:&mut Material){
 }
 #[path="pixel_labpbr_mask.rs"]
 mod masks;
+#[path="pixel_labpbr_store.rs"]
+mod store;
 #[derive(Default)]
 pub(super) struct Lab{
     params:Material,output:Option<RgbaImage>,texture:Option<TextureHandle>,channel:usize,
     preview_key:Option<usize>,notice:Option<String>,mask:masks::Mask,mask_enabled:bool,alternate:Material,
     normal_mask:masks::Mask,normal_mask_enabled:bool,normal_alternate:masks::NormalOverride,
+    store_overwrite:bool,store_replace:bool,store_notice:Option<String>,
 }
 impl Lab{
-    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;}
+    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;}
     fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>){
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
@@ -138,6 +143,7 @@ impl Lab{
             }
             ui.weak("합성 이미지 기준 · 투명 픽셀은 중립 재질 · A는 투명도가 아닙니다.");
             ui.weak("애니메이션 프레임 경계 분리 및 게임 내 렌더링은 미지원.");
+            if allowed{self.store_ui(ui,project,name,im);}
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
             if ui.add_enabled(allowed,egui::Button::new("LabPBR 맵 생성")).clicked(){
                 self.clear_output();

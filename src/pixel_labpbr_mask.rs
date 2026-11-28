@@ -13,6 +13,19 @@ pub(super) struct Mask{
 }
 impl Mask{
     pub(super) fn reset(&mut self){*self=Self::default();}
+    pub(super) fn snapshot(&self,im:&RgbaImage)->Result<Vec<u8>>{
+        validate_mask(im,self)?;
+        if self.dims.is_none(){return Ok(vec![]);}
+        if self.bits.iter().all(|&v|v==0){return Ok(vec![]);}
+        Ok(self.bits.clone())
+    }
+    pub(super) fn from_snapshot(im:&RgbaImage,bits:Vec<u8>)->Result<Self>{
+        let(w,h)=im.dimensions();
+        if w==0||h==0||w as u64*h as u64>MAX_PIXELS{bail!("Invalid mask source size");}
+        if bits.is_empty(){return Ok(Self::default());}
+        if bits.len()!=(w*h)as usize||bits.iter().zip(im.pixels()).any(|(&v,p)|v>1||v==1&&p[3]==0){bail!("Invalid stored mask bits");}
+        Ok(Self{dims:Some((w,h)),bits,..Self::default()})
+    }
     fn ensure(&mut self,im:&RgbaImage)->bool{
         let(w,h)=im.dimensions();
         if w==0||h==0||w as u64*h as u64>MAX_PIXELS{return false;}
@@ -193,7 +206,8 @@ impl Mask{
         changed
     }
 }
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct NormalOverride{
     pub(super) ao_enabled:bool,pub(super) ao:u8,
     pub(super) height_enabled:bool,pub(super) luma:bool,pub(super) fixed_height:u8,

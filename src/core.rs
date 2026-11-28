@@ -171,6 +171,14 @@ impl Project {
         check_import_backup(&self.dir)?;
         joined(&self.dir,".packsmith-palette.json")
     }
+    pub fn pbr_path(&self,name:&str,version:&str)->Result<PathBuf>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        safe_path(name)?;
+        if !name.starts_with("assets/")||name.split('/').nth(2)!=Some("textures")||!name.ends_with(".png"){bail!("PBR storage requires a texture PNG");}
+        if version.len()!=40||!version.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)){bail!("Invalid PBR source fingerprint");}
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        joined(&self.dir,&format!(".packsmith-pbr/{key}/{version}.json"))
+    }
     pub fn layer_path(&self,name:&str,png:&[u8])->Result<PathBuf>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         safe_path(name)?;
