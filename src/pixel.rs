@@ -5,6 +5,8 @@ use std::{collections::VecDeque,sync::Arc};
 mod layer_store;
 #[path="pixel_selection.rs"]
 mod pixel_selection;
+#[path="pixel_shapes.rs"]
+mod pixel_shapes;
 pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
 const LIVE_BYTES:usize=128*1024*1024;
@@ -68,16 +70,16 @@ fn trim(history:&mut Vec<Stack>){
     // Conservative logical byte accounting even when Arc snapshots share memory.
     while history.len()>HISTORY_STEPS||history.iter().map(Stack::bytes).sum::<usize>()>HISTORY_BYTES{history.remove(0);}
 }
-#[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick,Select,Move}
+#[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick,Select,Move,Line,Rectangle,RectangleFilled,Ellipse,EllipseFilled}
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -86,7 +88,7 @@ impl Pixel{
         self.stack.layers.len()!=1||self.stack.layers[0].opacity!=255||!self.stack.layers[0].visible||self.stack.layers[0].locked||self.stack.layers[0].name!="원본"
     }
     fn snapshot(&mut self){
-        self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
+        self.shape=None;self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
         self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
     }
     fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;}
@@ -94,7 +96,7 @@ impl Pixel{
         let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
         let Some(stack)=from.pop()else{return false;};
         to.push(std::mem::replace(&mut self.stack,stack));trim(to);
-        (self.width,self.height)=self.stack.dims();self.last=None;self.selection.clear();self.changed();true
+        (self.width,self.height)=self.stack.dims();self.last=None;self.selection.clear();self.shape=None;self.changed();true
     }
     fn layer_ui(&mut self,ui:&mut Ui)->bool{
         let mut changed=false;
@@ -105,7 +107,7 @@ impl Pixel{
                 for i in (0..self.stack.layers.len()).rev(){
                     let layer=&self.stack.layers[i];
                     ui.horizontal_wrapped(|ui|{
-                        if ui.selectable_label(active==i,&layer.name).clicked(){self.stack.active=i;self.last=None;self.selection.cancel_gesture();}
+                        if ui.selectable_label(active==i,&layer.name).clicked(){self.stack.active=i;self.last=None;self.selection.cancel_gesture();self.shape=None;}
                         ui.weak(format!("{} · {} · {}%",if layer.visible{"표시"}else{"숨김"},if layer.locked{"잠금"}else{"편집"},(layer.opacity as u32*100+127)/255));
                     });
                 }
@@ -185,12 +187,13 @@ impl Pixel{
         let mut changed=false;
         ui.horizontal_wrapped(|ui|{
             for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드"),(Tool::Select,"영역 선택"),(Tool::Move,"영역 이동")]{
-                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;self.selection.cancel_gesture();}
+                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;self.selection.cancel_gesture();self.shape=None;}
             }
             ui.separator();ui.color_edit_button_srgba_unmultiplied(&mut self.color);
             ui.add(egui::Slider::new(&mut self.brush,1..=16).text("브러시"));
             ui.add(egui::Slider::new(&mut self.zoom,0.25..=40.).logarithmic(true).text("배율"));ui.checkbox(&mut self.grid,"격자");
         });
+        self.shape_toolbar(ui);
         ui.horizontal_wrapped(|ui|{
             if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("실행 취소")).clicked(){changed|=self.restore(false);}
             if ui.add_enabled(!self.redo.is_empty(),egui::Button::new("다시 실행")).clicked(){changed|=self.restore(true);}
@@ -223,7 +226,10 @@ impl Pixel{
                 for x in 0..=self.image.width(){let x=rect.left()+x as f32*self.zoom;painter.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],(0.5f32,Color32::from_black_alpha(90)));}
                 for y in 0..=self.image.height(){let y=rect.top()+y as f32*self.zoom;painter.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],(0.5f32,Color32::from_black_alpha(90)));}
             }
-            if matches!(self.tool,Tool::Select|Tool::Move){
+            if pixel_shapes::is_shape(self.tool){
+                stroke_changed|=self.shape_canvas(ui,rect,&r);
+                self.last=None;
+            }else if matches!(self.tool,Tool::Select|Tool::Move){
                 stroke_changed|=self.selection_canvas(ui,rect,&r);
                 self.last=None;
             }else if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p))&&(self.stack.editable()||self.tool==Tool::Pick){
