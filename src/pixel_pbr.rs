@@ -4,6 +4,8 @@ use crate::core::Project;
 use eframe::egui::{self,Color32,TextureHandle,Ui};
 use image::{Rgba,RgbaImage};
 use anyhow::{bail,Result};
+#[path="pixel_labpbr.rs"]
+mod lab;
 const MAX_PIXELS:u64=1024*1024;
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum Map{Height,#[default] Normal}
@@ -44,10 +46,11 @@ fn generate(im:&RgbaImage,p:Params)->Result<RgbaImage>{
 }
 #[derive(Default)]
 pub(super) struct Pbr{
-    params:Params,output:Option<RgbaImage>,texture:Option<TextureHandle>,notice:Option<String>,
+    params:Params,output:Option<RgbaImage>,texture:Option<TextureHandle>,notice:Option<String>,lab:lab::Lab,
 }
 impl Pbr{
-    pub(super) fn invalidate(&mut self){self.output=None;self.texture=None;self.notice=None;}
+    pub(super) fn invalidate(&mut self){self.clear_generic();self.lab.invalidate();}
+    fn clear_generic(&mut self){self.output=None;self.texture=None;self.notice=None;}
 }
 impl Pixel{
     pub(crate) fn pbr_ui(&mut self,ui:&mut Ui,project:&Project,name:&str){
@@ -68,13 +71,13 @@ impl Pixel{
                     ui.checkbox(&mut s.params.wrap,"반복 타일 경계");
                 });
             }
-            if before!=s.params{s.invalidate();}
+            if before!=s.params{s.clear_generic();}
             ui.weak("현재 합성 이미지의 밝기 기반 추정 · 투명도 유지 · 일반 RGB/그레이스케일 PNG");
-            ui.weak("시트 전체를 처리합니다. 애니메이션 프레임 경계 분리 및 LabPBR 채널 패킹은 미지원.");
+            ui.weak("시트 전체를 처리합니다. 이 기본 맵은 LabPBR 채널 패킹이 아닙니다.");
             let(w,h)=self.image.dimensions();let allowed=w>0&&h>0&&w as u64*h as u64<=MAX_PIXELS;
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
             if ui.add_enabled(allowed,egui::Button::new("미리보기 생성")).clicked(){
-                s.invalidate();
+                s.clear_generic();
                 match generate(&self.image,s.params){
                     Ok(out)=>{
                         let q=Region{x:0,y:0,w,h};
@@ -99,6 +102,7 @@ impl Pixel{
             }
             if let Some(n)=&s.notice{ui.label(n);}
         });
+        self.pbr.lab.show(ui,project,name,&self.image);
     }
 }
 #[cfg(test)]
