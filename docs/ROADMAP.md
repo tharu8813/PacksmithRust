@@ -60,14 +60,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #40, Windows CI passed): canvas-focused keyboard commands, Shift aspect/angle constraints and bounded 1–16px outline width. See docs/PIXEL_SHORTCUTS.md.
 - Merged (PR #41, Windows CI passed): active-layer image adjustments and bounded before/after preview. See docs/PIXEL_EFFECTS.md.
 - Merged (PR #42, Windows CI passed): exact non-mutating selection move composite preview with bounded fallback. See docs/PIXEL_MOVE_PREVIEW.md.
-- Source implemented (CI pending): alpha-aware spatial filters, exact native-resolution cached preview and bounded application. See docs/PIXEL_FILTERS.md.
-- Source implemented (CI pending): RGB median-cut/project palette quantization, Floyd–Steinberg and Bayer dithering. See docs/PIXEL_QUANTIZE.md.
-- Planned: PNG animation sheet frame editing, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #43, Windows CI passed): alpha-aware spatial filters, exact native-resolution cached preview and bounded application. See docs/PIXEL_FILTERS.md.
+- Merged (PR #44, Windows CI passed): RGB median-cut/project palette quantization, Floyd–Steinberg and Bayer dithering. See docs/PIXEL_QUANTIZE.md.
+- Source implemented (CI pending): fixed-grid animation source frame selection, copy/swap/clear and native layer editing. See docs/PIXEL_SHEET.md.
+- Planned: structural sheet slot insertion/deletion with coordinated metadata/history/save, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #42)
+## Initial regression tests (Windows CI passed through PR #44)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
