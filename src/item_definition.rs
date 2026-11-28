@@ -16,7 +16,7 @@ enum Kind{
     Range{property:String,scale:f32,entries:Vec<(f32,Node)>,fallback:Option<Box<Node>>},
 }
 #[derive(Debug)]
-struct Node{path:String,kind:Kind,params:String,transformation:bool,tints:bool}
+struct Node{path:String,kind:Kind,params:String,transformation:bool,tints:Option<Value>}
 fn resource_type(v:&Value)->Result<&str>{
     let s=v["type"].as_str().context("Missing node type")?;
     Ok(s.strip_prefix("minecraft:").unwrap_or(s))
@@ -75,7 +75,7 @@ fn parse(v:&Value,path:String,depth:usize,budget:&mut usize)->Result<Node>{
         _=>Kind::Unsupported(ty.into()),
     };
     let params=o.iter().filter(|(k,_)|!matches!(k.as_str(),"type"|"property"|"model"|"models"|"on_true"|"on_false"|"cases"|"entries"|"fallback"|"scale"|"base"|"tints"|"transformation")).map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join(" · ").chars().take(500).collect();
-    Ok(Node{path,kind,params,transformation:v.get("transformation").is_some(),tints:v.get("tints").is_some()})
+    Ok(Node{path,kind,params,transformation:v.get("transformation").is_some(),tints:v.get("tints").cloned()})
 }
 fn definition(root:&Value)->Result<Node>{
     if !root.is_object(){bail!("Item definition must be an object");}
@@ -128,7 +128,7 @@ fn node_ui(ui:&mut egui::Ui,n:&Node,inputs:&mut Inputs,active:&BTreeSet<String>,
         ui.horizontal_wrapped(|ui|{ui.strong(label);ui.weak(&n.path);if active.contains(&n.path){ui.colored_label(Color32::LIGHT_GREEN,"선택 경로");}});
         if !n.params.is_empty(){ui.weak(&n.params);}
         if n.transformation{ui.weak("transformation 있음 · 변환 렌더링 미지원");}
-        if n.tints{ui.weak("tints 있음 · 색상 렌더링 미지원");}
+        if let Some(tints)=&n.tints{if matches!(&n.kind,Kind::Model(_)){crate::item_tint::controls(ui,&n.path,tints,inputs);}else{ui.weak("일반 모델 이외의 tint 속성은 미지원");}}
         match &n.kind{
             Kind::Model(p)=>{ui.label(p);},
             Kind::Empty=>{ui.weak("표시할 모델 없음");},
@@ -191,7 +191,7 @@ pub struct Selection{
 }
 pub struct Request{pub selection:Selection,pub open:bool}
 #[derive(Debug)]
-pub struct Plan{pub source:String,pub context:Option<crate::display_edit::Context>,pub paths:Vec<String>,pub issues:Vec<String>}
+pub struct Plan{pub source:String,pub context:Option<crate::display_edit::Context>,pub paths:Vec<String>,pub tints:Vec<crate::item_tint::Colors>,pub issues:Vec<String>}
 fn contextual_inputs(node:&Node,inputs:&mut Inputs,context:Option<crate::display_edit::Context>){
     if let Some(c)=context{
         if let Kind::Select{property,..}=&node.kind{
@@ -214,20 +214,22 @@ fn contextual_inputs(node:&Node,inputs:&mut Inputs,context:Option<crate::display
         _=>{}
     }
 }
-fn active_issues(node:&Node,active:&BTreeSet<String>,issues:&mut Vec<String>){
+fn active_issues(node:&Node,active:&BTreeSet<String>,inputs:&Inputs,tints:&mut Vec<crate::item_tint::Colors>,issues:&mut Vec<String>){
     if !active.contains(&node.path){return;}
     if node.transformation{issues.push(format!("{}: item-definition transformation unsupported",node.path));}
-    if node.tints{issues.push(format!("{}: tint computation unsupported",node.path));}
+    if matches!(&node.kind,Kind::Model(_)){
+        tints.push(crate::item_tint::resolve(&node.path,node.tints.as_ref(),inputs,issues));
+    }else if node.tints.is_some(){issues.push(format!("{}: tint on non-model node unsupported",node.path));}
     match &node.kind{
-        Kind::Composite(nodes)=>for n in nodes{active_issues(n,active,issues);},
-        Kind::Condition{yes,no,..}=>{active_issues(yes,active,issues);active_issues(no,active,issues);},
+        Kind::Composite(nodes)=>for n in nodes{active_issues(n,active,inputs,tints,issues);},
+        Kind::Condition{yes,no,..}=>{active_issues(yes,active,inputs,tints,issues);active_issues(no,active,inputs,tints,issues);},
         Kind::Select{cases,fallback,..}=>{
-            for (_,n) in cases{active_issues(n,active,issues);}
-            if let Some(n)=fallback{active_issues(n,active,issues);}
+            for (_,n) in cases{active_issues(n,active,inputs,tints,issues);}
+            if let Some(n)=fallback{active_issues(n,active,inputs,tints,issues);}
         },
         Kind::Range{entries,fallback,..}=>{
-            for (_,n) in entries{active_issues(n,active,issues);}
-            if let Some(n)=fallback{active_issues(n,active,issues);}
+            for (_,n) in entries{active_issues(n,active,inputs,tints,issues);}
+            if let Some(n)=fallback{active_issues(n,active,inputs,tints,issues);}
         },
         _=>{}
     }
@@ -238,8 +240,8 @@ pub fn resolve_selection(root:&Value,selection:&Selection)->Result<Plan>{
     let mut inputs=if root==selection.expected.as_ref(){selection.inputs.clone()}else{Inputs::new()};
     contextual_inputs(&node,&mut inputs,selection.context);
     let mut leaves=Vec::new();let mut active=BTreeSet::new();evaluate(&node,&inputs,&mut leaves,&mut active);
-    let mut plan=Plan{source:selection.source.clone(),context:selection.context,paths:Vec::new(),issues:Vec::new()};
-    active_issues(&node,&active,&mut plan.issues);
+    let mut plan=Plan{source:selection.source.clone(),context:selection.context,paths:Vec::new(),tints:Vec::new(),issues:Vec::new()};
+    active_issues(&node,&active,&inputs,&mut plan.tints,&mut plan.issues);
     for leaf in leaves{
         match leaf{
             Leaf::Model(path)=>{if plan.paths.len()>=32{bail!("Item preview supports at most 32 active model leaves");}plan.paths.push(path);},
@@ -294,7 +296,7 @@ pub fn show(ui:&mut egui::Ui,project:&Path,name:&str,root:&Value,entries:&[Entry
                 }
             }
         });
-        ui.weak("통합 미리보기는 선택된 일반/generated 모델을 합성합니다. tint, transformation 및 특수 렌더러는 미지원입니다.");
+        ui.weak("통합 미리보기: 일반/generated 모델, 고정 색상과 수동 tint 값 지원 · transformation 및 특수 렌더러 미지원");
     });
 }
 #[cfg(test)]
@@ -340,7 +342,7 @@ mod tests{
         let root=json!({"model":{"type":"composite","models":[{"type":"select","property":"minecraft:display_context","cases":[{"when":"gui","model":{"type":"model","model":"item/gui"}}],"fallback":{"type":"empty"}},{"type":"model","model":"item/base","tints":[{"type":"constant","value":0}]}]}});
         let s=Selection{source:"item".into(),inputs:Inputs::new(),context:Some(crate::display_edit::Context::Gui),expected:std::sync::Arc::new(root.clone())};
         let p=resolve_selection(&root,&s).unwrap();
-        assert_eq!(p.paths,vec!["assets/minecraft/models/item/gui.json","assets/minecraft/models/item/base.json"]);assert_eq!(p.issues.len(),1);
+        assert_eq!(p.paths,vec!["assets/minecraft/models/item/gui.json","assets/minecraft/models/item/base.json"]);assert!(p.issues.is_empty());assert_eq!(p.tints,vec![vec![],vec![Some([0,0,0])]]);
     }
     #[test]fn preview_ignores_stale_manual_inputs_and_keeps_empty_distinct(){
         let root=json!({"model":{"type":"condition","property":"x","on_true":{"type":"model","model":"item/a"},"on_false":{"type":"empty"}}});
