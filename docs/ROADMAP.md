@@ -65,14 +65,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #45, Windows CI passed): fixed-grid animation source frame selection, copy/swap/clear and native layer editing. See docs/PIXEL_SHEET.md.
 - Merged (PR #46, Windows CI passed): explicit paired animation save with checksummed recovery journal and guarded project mutations. See docs/ANIMATION_PAIR_SAVE.md.
 - Merged (PR #47, Windows CI passed): bounded structural sheet insert/duplicate/delete with immediate paired save and history reset. See docs/ANIMATION_STRUCTURE.md.
-- Source implemented (CI pending): bounded session-local structural pair undo/redo, conservative stale-state and saved-baseline checks. See docs/ANIMATION_HISTORY.md.
+- Merged (PR #48, Windows CI passed): bounded session-local structural pair undo/redo, conservative stale-state and saved-baseline checks. See docs/ANIMATION_HISTORY.md.
 - Source implemented (CI pending): individual frame PNG import/export with explicit resize, preview and undo. See docs/ANIMATION_FRAME_IO.md.
-- Planned: multi-PNG sheet assembly, frame thumbnail navigation, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): multi-PNG sheet assembly with explicit order, frame dimensions/timing and paired structural history. See docs/ANIMATION_BATCH.md.
+- Planned: frame thumbnail navigation, batch export, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #47)
+## Initial regression tests (Windows CI passed through PR #48)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
