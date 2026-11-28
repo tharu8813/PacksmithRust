@@ -163,9 +163,9 @@ impl Project {
     pub fn overrides(&self)->Result<BTreeSet<String>> {let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
-    pub fn save(&self,n:&str,b:&[u8])->Result<()>{atomic(&joined(&self.pack(),n)?,b)}
-    pub fn revert(&self,n:&str)->Result<()>{if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
-    pub fn export(&self,out:&Path)->Result<()> {let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
+    pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
+    pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
+    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
         let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")); if out.starts_with(self.pack())||parent.canonicalize().is_ok_and(|p|self.pack().canonicalize().is_ok_and(|pack|p.starts_with(pack))){bail!("Export outside the pack folder");}fs::create_dir_all(parent)?;let mut tmp=tempfile::NamedTempFile::new_in(parent)?;{let mut z=ZipWriter::new(tmp.as_file_mut());for n in names{z.start_file(&n,SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;io::copy(&mut fs::File::open(joined(&self.pack(),&n)?)?,&mut z)?;}z.finish()?;}tmp.as_file().sync_all()?;tmp.persist(out)?;Ok(())}
     pub fn import_zip(&self, path: &Path) -> Result<()> {
         check_import_backup(&self.dir)?;
@@ -270,6 +270,9 @@ mod import_transaction_tests {
         assert!(Project::open(p.dir.clone(), &t.path().join("cache")).is_err());
         assert!(p.import_zip(&t.path().join("missing.zip")).is_err());
         assert!(backup.join("pack.mcmeta").is_file());
+        assert!(p.save("assets/a/test.json", b"{}").is_err());
+        assert!(p.revert("assets/a/test.json").is_err());
+        assert!(p.export(&t.path().join("out.zip")).is_err());
         assert!(!p.pack().exists());
     }
 }
