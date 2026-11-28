@@ -68,7 +68,16 @@ fn apply_sheet_structure(&mut self,i:usize,request:pixel::SheetRequest)->Result<
     if self.docs[i].dirty()||self.docs[mi].dirty(){bail!("Save both documents before changing frame slots");}
     let Content::Pixel(pixel)=&self.docs[i].content else{bail!("Expected PNG");};
     let Content::Json{value,..}=&self.docs[mi].content else{bail!("Expected metadata");};
-    let (draft,new_meta)=pixel.structural_draft(value,request)?;
+    // Never silently overwrite an externally changed saved baseline.
+    for index in [i,mi]{
+        use std::io::Read;
+        let d=&self.docs[index];
+        let path=project.local(&d.name).context("Saved animation resource unavailable; reopen the project")?;
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(d.saved.len() as u64+1).read_to_end(&mut bytes)?;
+        if bytes!=d.saved{bail!("Animation resource changed on disk; reopen both tabs before structural editing");}
+    }
+    let (draft,new_meta)=pixel.structural_history_draft(value,request)?;
     let mut png=Cursor::new(vec![]);
     image::DynamicImage::ImageRgba8(draft.image.clone()).write_to(&mut png,image::ImageFormat::Png)?;
     let png=png.into_inner();let meta=serde_json::to_vec_pretty(&new_meta)?;
