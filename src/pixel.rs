@@ -1,13 +1,274 @@
 use eframe::egui::{self,Color32,TextureHandle,TextureOptions,Vec2,Ui};
 use image::{Rgba,RgbaImage};
-use std::collections::VecDeque;
+use std::{collections::VecDeque,sync::Arc};
+const MAX_LAYERS:usize=32;
+const LIVE_BYTES:usize=128*1024*1024;
+const HISTORY_BYTES:usize=128*1024*1024;
+const HISTORY_STEPS:usize=32;
+
+#[derive(Clone,Debug)]
+struct Layer{
+    name:String,visible:bool,locked:bool,opacity:u8,pixels:Arc<RgbaImage>,
+}
+impl Layer{
+    fn new(name:String,pixels:RgbaImage)->Self{Self{name,visible:true,locked:false,opacity:255,pixels:Arc::new(pixels)}}
+}
+#[derive(Clone,Debug)]
+struct Stack{layers:Vec<Layer>,active:usize,revision:u64}
+impl Stack{
+    fn new(image:RgbaImage)->Self{Self{layers:vec![Layer::new("원본".into(),image)],active:0,revision:0}}
+    fn dims(&self)->(u32,u32){self.layers[0].pixels.dimensions()}
+    fn bytes(&self)->usize{self.layers.iter().map(|l|l.pixels.as_raw().len()).sum()}
+    fn allowed(w:u32,h:u32,n:usize)->bool{
+        w>0&&h>0&&w<=4096&&h<=4096&&n>0&&n<=MAX_LAYERS&&(w as u64*h as u64*4*n as u64)<=LIVE_BYTES as u64
+    }
+    fn can_add(&self)->bool{let(w,h)=self.dims();Self::allowed(w,h,self.layers.len()+1)}
+    fn editable(&self)->bool{let l=&self.layers[self.active];l.visible&&!l.locked}
+    fn active_mut(&mut self)->&mut RgbaImage{Arc::make_mut(&mut self.layers[self.active].pixels)}
+    fn composite(&self)->RgbaImage{compose(&self.layers,self.dims())}
+    fn merge_down(&mut self)->bool{
+        let i=self.active;if i==0||!self.layers[i].visible||!self.layers[i-1].visible||self.layers[i].locked||self.layers[i-1].locked{return false;}
+        let image=compose(&self.layers[i-1..=i],self.dims());
+        let name=self.layers[i-1].name.clone();
+        self.layers[i-1]=Layer::new(name,image);self.layers.remove(i);self.active=i-1;true
+    }
+}
+// Integer straight-alpha source-over with round-to-nearest, including alpha.
+fn over(dst:&mut Rgba<u8>,src:Rgba<u8>){
+    let sa=src[3]as u32;let da=dst[3]as u32;
+    if sa==0{return;}if sa==255||da==0{*dst=src;return;}
+    let a=sa*255+da*(255-sa);
+    for k in 0..3{
+        let c=src[k]as u32*sa*255+dst[k]as u32*da*(255-sa);
+        dst[k]=((c+a/2)/a)as u8;
+    }
+    dst[3]=((a+127)/255)as u8;
+}
+fn compose(layers:&[Layer],dims:(u32,u32))->RgbaImage{
+    let mut visible=layers.iter().filter(|l|l.visible&&l.opacity>0);
+    let Some(first)=visible.next()else{return RgbaImage::new(dims.0,dims.1);};
+    // A lone opaque-opacity layer is a byte-exact copy, including hidden RGB.
+    let mut image=first.pixels.as_ref().clone();
+    if first.opacity!=255{for p in image.pixels_mut(){p[3]=((p[3]as u16*first.opacity as u16+127)/255)as u8;}}
+    for layer in visible{
+        for (dst,src) in image.pixels_mut().zip(layer.pixels.pixels()){
+            if src[3]==0{continue;}
+            let mut p=*src;p[3]=((p[3]as u16*layer.opacity as u16+127)/255)as u8;
+            if p[3]!=0{over(dst,p);}
+        }
+    }
+    image
+}
+fn trim(history:&mut Vec<Stack>){
+    // Conservative logical byte accounting even when Arc snapshots share memory.
+    while history.len()>HISTORY_STEPS||history.iter().map(Stack::bytes).sum::<usize>()>HISTORY_BYTES{history.remove(0);}
+}
 #[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick}
-pub struct Pixel{pub image:RgbaImage,tex:Option<TextureHandle>,refresh:bool,tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,undo:Vec<RgbaImage>,redo:Vec<RgbaImage>,width:u32,height:u32}
-impl Pixel{pub fn new(image:RgbaImage)->Self{let (width,height)=image.dimensions();Self{image,tex:None,refresh:true,tool:Tool::Pen,color:[255,255,255,255],zoom:12.0,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height}}
-fn snapshot(&mut self){self.undo.push(self.image.clone());while self.undo.len()>32||self.undo.iter().map(|x|x.as_raw().len()).sum::<usize>()>128*1024*1024{self.undo.remove(0);}self.redo.clear();}
-fn mark(&mut self,x:u32,y:u32){let color=if self.tool==Tool::Eraser{[0;4]}else{self.color};let r=(self.brush as i32-1)/2;for yy in 0..self.brush as i32{for xx in 0..self.brush as i32{let (a,b)=(x as i32+xx-r,y as i32+yy-r);if a>=0&&b>=0&&(a as u32)<self.image.width()&&(b as u32)<self.image.height(){self.image.put_pixel(a as u32,b as u32,Rgba(color));}}}}
-fn fill(&mut self,x:u32,y:u32){let old=*self.image.get_pixel(x,y);let new=Rgba(self.color);if old==new{return;}let mut q=VecDeque::from([(x,y)]);self.image.put_pixel(x,y,new);while let Some((x,y))=q.pop_front(){for (a,b) in [(x.wrapping_sub(1),y),(x+1,y),(x,y.wrapping_sub(1)),(x,y+1)]{if a<self.image.width()&&b<self.image.height()&&*self.image.get_pixel(a,b)==old{self.image.put_pixel(a,b,new);q.push_back((a,b));}}}}
-pub fn ui(&mut self,ui:&mut Ui)->bool{let mut changed=false;ui.horizontal_wrapped(|ui|{for (tool,name) in [(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드")]{ui.selectable_value(&mut self.tool,tool,name);}ui.separator();ui.color_edit_button_srgba_unmultiplied(&mut self.color);ui.add(egui::Slider::new(&mut self.brush,1..=16).text("브러시"));ui.add(egui::Slider::new(&mut self.zoom,0.25..=40.0).logarithmic(true).text("배율"));ui.checkbox(&mut self.grid,"격자");});ui.horizontal_wrapped(|ui|{if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("실행 취소")).clicked(){if let Some(x)=self.undo.pop(){self.redo.push(std::mem::replace(&mut self.image,x));self.refresh=true;changed=true;}}if ui.add_enabled(!self.redo.is_empty(),egui::Button::new("다시 실행")).clicked(){if let Some(x)=self.redo.pop(){self.undo.push(std::mem::replace(&mut self.image,x));self.refresh=true;changed=true;}}if ui.button("90° 회전").clicked(){self.snapshot();self.image=image::imageops::rotate90(&self.image);self.refresh=true;changed=true;}if ui.button("좌우 반전").clicked(){self.snapshot();image::imageops::flip_horizontal_in_place(&mut self.image);self.refresh=true;changed=true;}if ui.button("상하 반전").clicked(){self.snapshot();image::imageops::flip_vertical_in_place(&mut self.image);self.refresh=true;changed=true;}ui.label("크기");ui.add(egui::DragValue::new(&mut self.width).range(1..=4096));ui.add(egui::DragValue::new(&mut self.height).range(1..=4096));if ui.button("리사이즈").clicked(){self.snapshot();self.image=image::imageops::resize(&self.image,self.width,self.height,image::imageops::FilterType::Nearest);self.refresh=true;changed=true;}});ui.label(format!("{} × {} px · RGBA",self.image.width(),self.image.height()));if self.refresh{let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width() as usize,self.image.height() as usize],self.image.as_raw());if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ui.ctx().load_texture("pixel-editor",im,TextureOptions::NEAREST));}self.refresh=false;}
-let size=Vec2::new(self.image.width() as f32*self.zoom,self.image.height() as f32*self.zoom);egui::ScrollArea::both().id_salt("canvas").show(ui,|ui|{let (rect,r)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());let painter=ui.painter_at(rect);painter.rect_filled(rect,0.0,Color32::from_gray(75));let step=(self.zoom*2.0).max(8.0);let cols=(rect.width()/step).ceil() as usize;let rows=(rect.height()/step).ceil() as usize;if cols*rows<30000{for y in 0..rows{for x in 0..cols{if (x+y)%2==0{let p=rect.min+Vec2::new(x as f32*step,y as f32*step);painter.rect_filled(egui::Rect::from_min_size(p,Vec2::splat(step)).intersect(rect),0.0,Color32::from_gray(125));}}}}if let Some(t)=&self.tex{painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.0,1.0)),Color32::WHITE);}if self.grid&&self.zoom>=6.0&&self.image.width()+self.image.height()<1500{for x in 0..=self.image.width(){let x=rect.left()+x as f32*self.zoom;painter.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],(0.5,Color32::from_black_alpha(90)));}for y in 0..=self.image.height(){let y=rect.top()+y as f32*self.zoom;painter.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],(0.5,Color32::from_black_alpha(90)));}}
-if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p)){let p=r.interact_pointer_pos().unwrap();let x=(((p.x-rect.left())/self.zoom) as u32).min(self.image.width()-1);let y=(((p.y-rect.top())/self.zoom) as u32).min(self.image.height()-1);if self.last.is_none()&&self.tool!=Tool::Pick{self.snapshot();}match self.tool{Tool::Pick=>{self.color=self.image.get_pixel(x,y).0;},Tool::Fill=>{if self.last.is_none(){self.fill(x,y);self.refresh=true;changed=true;}},_=>{let (a,b)=self.last.unwrap_or((x,y));let steps=a.abs_diff(x).max(b.abs_diff(y)).max(1);for i in 0..=steps{let t=i as f32/steps as f32;let px=(a as f32+(x as f32-a as f32)*t).round() as u32;let py=(b as f32+(y as f32-b as f32)*t).round() as u32;self.mark(px,py);}self.refresh=true;changed=true;}}self.last=Some((x,y));ui.ctx().request_repaint();}else{self.last=None;}});changed}
+pub struct Pixel{
+    pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
+    tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,
+}
+impl Pixel{
+    pub fn new(image:RgbaImage)->Self{
+        let(width,height)=image.dimensions();
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0}
+    }
+    pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
+    pub fn layer_dirty(&self)->bool{self.stack.revision!=self.saved_revision}
+    pub fn has_editable_layers(&self)->bool{
+        self.stack.layers.len()!=1||self.stack.layers[0].opacity!=255||!self.stack.layers[0].visible||self.stack.layers[0].locked||self.stack.layers[0].name!="원본"
+    }
+    fn snapshot(&mut self){
+        self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
+        self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
+    }
+    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;}
+    fn restore(&mut self,redo:bool)->bool{
+        let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
+        let Some(stack)=from.pop()else{return false;};
+        to.push(std::mem::replace(&mut self.stack,stack));trim(to);
+        (self.width,self.height)=self.stack.dims();self.last=None;self.changed();true
+    }
+    fn layer_ui(&mut self,ui:&mut Ui)->bool{
+        let mut changed=false;
+        egui::CollapsingHeader::new("레이어").default_open(true).show(ui,|ui|{
+            ui.weak("위쪽 레이어가 앞에 표시됩니다. PNG 저장은 합성 결과만 저장하며 레이어 구조는 현재 탭에서만 유지됩니다.");
+            let active=self.stack.active;
+            egui::ScrollArea::vertical().id_salt("pixel_layer_list").max_height(144.).show(ui,|ui|{
+                for i in (0..self.stack.layers.len()).rev(){
+                    let layer=&self.stack.layers[i];
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.selectable_label(active==i,&layer.name).clicked(){self.stack.active=i;self.last=None;}
+                        ui.weak(format!("{} · {} · {}%",if layer.visible{"표시"}else{"숨김"},if layer.locked{"잠금"}else{"편집"},(layer.opacity as u32*100+127)/255));
+                    });
+                }
+            });
+            let i=self.stack.active;let layer=&self.stack.layers[i];
+            let mut visible=layer.visible;let mut locked=layer.locked;let mut opacity=layer.opacity;let mut name=layer.name.clone();
+            let mut edit=false;
+            ui.horizontal_wrapped(|ui|{
+                edit|=ui.checkbox(&mut visible,"표시").changed();
+                edit|=ui.checkbox(&mut locked,"잠금").changed();
+                edit|=ui.add(egui::Slider::new(&mut opacity,0..=255).text("불투명도")).changed();
+                edit|=ui.add(egui::TextEdit::singleline(&mut name).desired_width(110.).char_limit(80)).changed();
+            });
+            if edit{
+                self.snapshot();let layer=&mut self.stack.layers[i];layer.visible=visible;layer.locked=locked;layer.opacity=opacity;layer.name=name;changed=true;self.last=None;
+            }
+            let mut op=0;
+            let len=self.stack.layers.len();
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(self.stack.can_add(),egui::Button::new("+ 레이어")).clicked(){op=1;}
+                if ui.add_enabled(self.stack.can_add(),egui::Button::new("복제")).clicked(){op=2;}
+                if ui.add_enabled(i+1<len,egui::Button::new("위로")).clicked(){op=3;}
+                if ui.add_enabled(i>0,egui::Button::new("아래로")).clicked(){op=4;}
+                if ui.add_enabled(len>1&&!self.stack.layers[i].locked,egui::Button::new("삭제")).clicked(){op=5;}
+                let merge=i>0&&self.stack.layers[i].visible&&self.stack.layers[i-1].visible&&!self.stack.layers[i].locked&&!self.stack.layers[i-1].locked;
+                if ui.add_enabled(merge,egui::Button::new("아래와 병합")).clicked(){op=6;}
+            });
+            if op!=0{
+                self.snapshot();self.last=None;changed=true;
+                match op{
+                    1=>{let(w,h)=self.stack.dims();self.stack.layers.insert(i+1,Layer::new(format!("레이어 {}",len+1),RgbaImage::new(w,h)));self.stack.active=i+1;},
+                    2=>{let mut copy=self.stack.layers[i].clone();copy.name=format!("{} 복제",copy.name);self.stack.layers.insert(i+1,copy);self.stack.active=i+1;},
+                    3=>{self.stack.layers.swap(i,i+1);self.stack.active=i+1;},
+                    4=>{self.stack.layers.swap(i,i-1);self.stack.active=i-1;},
+                    5=>{self.stack.layers.remove(i);self.stack.active=i.min(len-2);},
+                    6=>{self.stack.merge_down();},
+                    _=>{}
+                }
+            }
+            if !self.stack.can_add(){ui.weak("레이어 수 / 128 MiB 편집 이미지 한도 도달");}
+            if !self.stack.editable(){ui.colored_label(Color32::YELLOW,"선택 레이어가 숨겨져 있거나 잠겨 있어 그릴 수 없습니다.");}
+        });changed
+    }
+    fn mark(&mut self,x:u32,y:u32){
+        let color=if self.tool==Tool::Eraser{[0;4]}else{self.color};
+        let r=(self.brush as i32-1)/2;let brush=self.brush;let image=self.stack.active_mut();
+        for yy in 0..brush as i32{for xx in 0..brush as i32{
+            let(a,b)=(x as i32+xx-r,y as i32+yy-r);
+            if a>=0&&b>=0&&(a as u32)<image.width()&&(b as u32)<image.height(){image.put_pixel(a as u32,b as u32,Rgba(color));}
+        }}
+    }
+    fn fill(&mut self,x:u32,y:u32){
+        let new=Rgba(self.color);let image=self.stack.active_mut();let old=*image.get_pixel(x,y);
+        if old==new{return;}
+        let mut q=VecDeque::from([(x,y)]);image.put_pixel(x,y,new);
+        while let Some((x,y))=q.pop_front(){for(a,b)in[(x.wrapping_sub(1),y),(x+1,y),(x,y.wrapping_sub(1)),(x,y+1)]{
+            if a<image.width()&&b<image.height()&&*image.get_pixel(a,b)==old{image.put_pixel(a,b,new);q.push_back((a,b));}
+        }}
+    }
+    fn canvas_transform(&mut self,op:u8)->bool{
+        let (w,h)=self.stack.dims();
+        let (nw,nh)=match op{1=>(h,w),4=>(self.width,self.height),_=>(w,h)};
+        if !Stack::allowed(nw,nh,self.stack.layers.len())||self.stack.layers.iter().any(|l|l.locked){return false;}
+        self.snapshot();
+        for layer in &mut self.stack.layers{
+            let image=layer.pixels.as_ref();
+            layer.pixels=Arc::new(match op{
+                1=>image::imageops::rotate90(image),
+                2=>image::imageops::flip_horizontal(image),
+                3=>image::imageops::flip_vertical(image),
+                _=>image::imageops::resize(image,nw,nh,image::imageops::FilterType::Nearest),
+            });
+        }
+        self.width=nw;self.height=nh;self.last=None;true
+    }
+    pub fn ui(&mut self,ui:&mut Ui)->bool{
+        let mut changed=false;
+        ui.horizontal_wrapped(|ui|{
+            for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드")]{
+                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;}
+            }
+            ui.separator();ui.color_edit_button_srgba_unmultiplied(&mut self.color);
+            ui.add(egui::Slider::new(&mut self.brush,1..=16).text("브러시"));
+            ui.add(egui::Slider::new(&mut self.zoom,0.25..=40.).logarithmic(true).text("배율"));ui.checkbox(&mut self.grid,"격자");
+        });
+        ui.horizontal_wrapped(|ui|{
+            if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("실행 취소")).clicked(){changed|=self.restore(false);}
+            if ui.add_enabled(!self.redo.is_empty(),egui::Button::new("다시 실행")).clicked(){changed|=self.restore(true);}
+            let unlocked=!self.stack.layers.iter().any(|l|l.locked);
+            for (op,label) in [(1,"전체 90° 회전"),(2,"전체 좌우 반전"),(3,"전체 상하 반전")]{
+                if ui.add_enabled(unlocked,egui::Button::new(label)).clicked(){changed|=self.canvas_transform(op);}
+            }
+            ui.label("캔버스 크기");ui.add(egui::DragValue::new(&mut self.width).range(1..=4096));ui.add(egui::DragValue::new(&mut self.height).range(1..=4096));
+            if ui.add_enabled(unlocked&&Stack::allowed(self.width,self.height,self.stack.layers.len()),egui::Button::new("전체 리사이즈")).clicked(){changed|=self.canvas_transform(4);}
+        });
+        changed|=self.layer_ui(ui);
+        if changed{self.changed();}
+        ui.label(format!("{} × {} px · RGBA · 레이어 {}개",self.image.width(),self.image.height(),self.stack.layers.len()));
+        if self.refresh{
+            let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
+            if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ui.ctx().load_texture("pixel-editor",im,TextureOptions::NEAREST));}self.refresh=false;
+        }
+        let size=Vec2::new(self.image.width()as f32*self.zoom,self.image.height()as f32*self.zoom);
+        let mut stroke_changed=false;
+        egui::ScrollArea::both().id_salt("canvas").show(ui,|ui|{
+            let(rect,r)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
+            painter.rect_filled(rect,0.,Color32::from_gray(75));let step=(self.zoom*2.).max(8.);
+            let cols=(rect.width()/step).ceil()as usize;let rows=(rect.height()/step).ceil()as usize;
+            if cols.saturating_mul(rows)<30000{for y in 0..rows{for x in 0..cols{if (x+y)%2==0{
+                let p=rect.min+Vec2::new(x as f32*step,y as f32*step);painter.rect_filled(egui::Rect::from_min_size(p,Vec2::splat(step)).intersect(rect),0.,Color32::from_gray(125));
+            }}}}
+            if let Some(t)=&self.tex{painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
+            if self.grid&&self.zoom>=6.&&self.image.width()+self.image.height()<1500{
+                for x in 0..=self.image.width(){let x=rect.left()+x as f32*self.zoom;painter.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],(0.5f32,Color32::from_black_alpha(90)));}
+                for y in 0..=self.image.height(){let y=rect.top()+y as f32*self.zoom;painter.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],(0.5f32,Color32::from_black_alpha(90)));}
+            }
+            if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p))&&(self.stack.editable()||self.tool==Tool::Pick){
+                let p=r.interact_pointer_pos().unwrap();
+                let x=(((p.x-rect.left())/self.zoom)as u32).min(self.image.width()-1);
+                let y=(((p.y-rect.top())/self.zoom)as u32).min(self.image.height()-1);
+                if self.last.is_none()&&self.tool!=Tool::Pick{self.snapshot();}
+                match self.tool{
+                    Tool::Pick=>self.color=self.image.get_pixel(x,y).0,
+                    Tool::Fill=>{if self.last.is_none(){self.fill(x,y);stroke_changed=true;}},
+                    _=>{let(a,b)=self.last.unwrap_or((x,y));let steps=a.abs_diff(x).max(b.abs_diff(y)).max(1);
+                        for i in 0..=steps{let t=i as f32/steps as f32;let px=(a as f32+(x as f32-a as f32)*t).round()as u32;let py=(b as f32+(y as f32-b as f32)*t).round()as u32;self.mark(px,py);}stroke_changed=true;}
+                }
+                self.last=Some((x,y));ui.ctx().request_repaint();
+            }else{self.last=None;}
+        });
+        if stroke_changed{self.changed();ui.ctx().request_repaint();}
+        changed||stroke_changed
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn solid(p:[u8;4])->RgbaImage{RgbaImage::from_pixel(1,1,Rgba(p))}
+    #[test]fn source_over_preserves_opaque_alpha_and_transparent_identity(){
+        for alpha in 0..=255u8{let mut dst=Rgba([255,0,0,255]);over(&mut dst,Rgba([0,0,255,alpha]));assert_eq!(dst.0,[255-alpha,0,alpha,255]);}
+        let mut dst=Rgba([1,2,3,0]);over(&mut dst,Rgba([4,5,6,127]));assert_eq!(dst.0,[4,5,6,127]);
+    }
+    #[test]fn one_layer_byte_exact_including_hidden_rgb(){let im=solid([12,34,56,0]);assert_eq!(Stack::new(im.clone()).composite(),im);}
+    #[test]fn visibility_opacity_order_and_alpha(){
+        let mut s=Stack::new(solid([255,0,0,255]));
+        let mut l=Layer::new("blue".into(),solid([0,0,255,255]));l.opacity=128;s.layers.push(l);
+        let p=s.composite().get_pixel(0,0).0;assert!((p[0]as i16-127).abs()<=1&&(p[2]as i16-128).abs()<=1);assert_eq!(p[3],255);
+        s.layers[1].visible=false;assert_eq!(s.composite().get_pixel(0,0).0,[255,0,0,255]);
+        s.layers[1].visible=true;s.layers.swap(0,1);assert_eq!(s.composite().get_pixel(0,0).0,[255,0,0,255]);
+        s.layers[0].visible=false;s.layers[1].visible=false;assert_eq!(s.composite().get_pixel(0,0).0,[0;4]);
+    }
+    #[test]fn snapshots_are_copy_on_write_and_undo_restores_revision(){
+        let mut p=Pixel::new(solid([1,2,3,255]));p.snapshot();p.stack.active_mut().put_pixel(0,0,Rgba([4,5,6,255]));p.changed();assert!(p.layer_dirty());
+        assert!(p.restore(false));assert_eq!(p.image.get_pixel(0,0).0,[1,2,3,255]);assert!(!p.layer_dirty());
+        assert!(p.restore(true));assert_eq!(p.image.get_pixel(0,0).0,[4,5,6,255]);p.mark_saved();assert!(!p.layer_dirty());
+    }
+    #[test]fn merge_down_matches_pair_and_rejects_locked(){
+        let mut s=Stack::new(solid([255,0,0,255]));s.layers.push(Layer::new("top".into(),solid([0,0,255,128])));s.active=1;
+        let expected=s.composite();s.layers[0].locked=true;assert!(!s.merge_down());s.layers[0].locked=false;
+        assert!(s.merge_down());assert_eq!(s.layers.len(),1);assert_eq!(s.composite(),expected);
+    }
+    #[test]fn dimensions_and_memory_limits(){
+        assert!(Stack::allowed(4096,4096,2));assert!(!Stack::allowed(4096,4096,3));assert!(!Stack::allowed(16,16,33));assert!(!Stack::allowed(0,16,1));
+        let mut p=Pixel::new(RgbaImage::new(2,3));p.stack.layers.push(Layer::new("two".into(),RgbaImage::new(2,3)));
+        assert!(p.canvas_transform(1));assert!(p.stack.layers.iter().all(|l|l.pixels.dimensions()==(3,2)));p.changed();assert_eq!(p.image.dimensions(),(3,2));
+        p.stack.layers[1].locked=true;assert!(!p.canvas_transform(1));
+    }
+    #[test]fn hidden_edit_tracks_revision_even_when_composite_unchanged(){
+        let mut p=Pixel::new(solid([1,2,3,255]));p.snapshot();let mut l=Layer::new("hidden".into(),solid([9,9,9,255]));l.visible=false;p.stack.layers.push(l);p.changed();
+        assert_eq!(p.image.get_pixel(0,0).0,[1,2,3,255]);assert!(p.layer_dirty());
+    }
 }
