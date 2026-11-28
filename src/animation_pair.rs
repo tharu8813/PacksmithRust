@@ -115,6 +115,12 @@ pub(super) fn save_new(dir:&Path,name:&str,png:&[u8],meta:&[u8])->Result<()>{
     publish(dir,&i)?;
     finish(dir,&i).context("New paired save interrupted; reopen project to recover. Journal retained unless both files verified.")
 }
+pub(super) fn replace_checked(dir:&Path,name:&str,png:&[u8],meta:&[u8],old_png:&[u8],old_meta:&[u8])->Result<()>{
+    let i=prepare(dir,name,png,meta)?;
+    if i.header.old_png.as_deref()!=Some(hash(old_png).as_str())||i.header.old_meta.as_deref()!=Some(hash(old_meta).as_str()){bail!("Animation pair changed before journal preparation");}
+    publish(dir,&i)?;
+    finish(dir,&i).context("Paired replacement interrupted; reopen project to recover. Journal retained unless both files verified.")
+}
 pub(super) fn recover(dir:&Path)->Result<()>{
     let Some(bytes)=read_optional(&path(dir)?,12+MAX_HEADER+MAX_PNG+MAX_META)?else{return Ok(());};
     let i=decode(&bytes).context("Cannot read animation journal; preserve it for inspection")?;
@@ -142,6 +148,17 @@ mod tests{
         let d=tempfile::tempdir().unwrap();let p=d.path().join("late.png");
         atomic(&p,b"external").unwrap();
         assert!(write_target(&p,b"new",&None).is_err());assert_eq!(fs::read(p).unwrap(),b"external");
+    }
+    #[test]fn checked_replacement_rejects_changed_baselines(){
+        let d=tempfile::tempdir().unwrap();let old=png(4,1);let new=png(4,2);
+        save_new(d.path(),NAME,&old,META).unwrap();
+        assert!(replace_checked(d.path(),NAME,&new,META,&new,META).is_err());
+        assert!(replace_checked(d.path(),NAME,&new,META,&old,b"changed").is_err());
+        assert!(check_clear(d.path()).is_ok());
+        let(a,b)=paths(d.path(),NAME).unwrap();assert_eq!(fs::read(&a).unwrap(),old);
+        let m=br#"{"animation":{"width":2,"height":2,"frames":[1,0]}}"#;
+        replace_checked(d.path(),NAME,&new,m,&old,META).unwrap();
+        assert_eq!(fs::read(a).unwrap(),new);assert_eq!(fs::read(b).unwrap(),m);
     }
     #[test]fn pair_save_and_cleanup(){
         let d=tempfile::tempdir().unwrap();let im=png(4,7);

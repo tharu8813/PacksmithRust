@@ -255,6 +255,50 @@ impl Project {
         animation_pair::save_new(&self.dir,&name,&png.into_inner(),&metadata)?;
         Ok(name)
     }
+    pub fn read_pbr_override_meta(&self,name:&str)->Result<Option<Vec<u8>>>{
+        let result=self.read_pbr_override(&format!("{name}.mcmeta"))?;
+        if result.as_ref().is_some_and(|v|v.len()>1024*1024){bail!("Companion metadata exceeds 1 MiB");}
+        Ok(result)
+    }
+    pub fn update_animated_pbr_companion(&self,source:&str,suffix:&str,saved:&[u8],expected_source_meta:&Value,expected_png:&[u8],expected_meta:&[u8],im:&image::RgbaImage)->Result<PathBuf>{
+        let name=pbr_companion_name(source,suffix)?;
+        self.validate_pbr_source_png(source,saved,im)?;
+        let metadata=self.pbr_animation_metadata(source,expected_source_meta,im)?;
+        let current=self.read_pbr_override(&name)?.context("Only project PNG overrides may be updated")?;
+        let current_meta=self.read_pbr_override_meta(&name)?.context("Only project metadata overrides may be updated")?;
+        if current!=expected_png||current_meta!=expected_meta{bail!("Companion pair changed; inspect again");}
+        let dims=image::ImageReader::with_format(io::Cursor::new(&current),image::ImageFormat::Png).into_dimensions()?;
+        if dims!=im.dimensions(){bail!("Existing companion dimensions differ");}
+        image::load_from_memory_with_format(&current,image::ImageFormat::Png)?;
+        let old_root:Value=serde_json::from_slice(current_meta.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&current_meta))?;
+        crate::animation::Animation::parse(&old_root,dims.0,dims.1)?.context("Existing companion has no animation section")?;
+        let mut png=io::Cursor::new(vec![]);
+        image::DynamicImage::ImageRgba8(im.clone()).write_to(&mut png,image::ImageFormat::Png)?;
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        let mut h=Sha1::new();h.update((current.len()as u64).to_le_bytes());h.update(&current);h.update(&current_meta);
+        let version=format!("{:x}",h.finalize());
+        let base=format!(".packsmith-pbr-backups/{key}/pairs/{version}");
+        for (file,bytes) in [("texture.png",current.as_slice()),("texture.png.mcmeta",current_meta.as_slice())]{
+            let relative=format!("{base}/{file}");
+            let path=joined(&self.dir,&relative)?;
+            let parent=path.parent().context("Missing backup directory")?;
+            fs::create_dir_all(parent)?;
+            let mut t=tempfile::NamedTempFile::new_in(parent)?;
+            t.write_all(bytes)?;t.as_file().sync_all()?;
+            match t.persist_noclobber(&path){
+                Ok(_)=>{},
+                Err(e) if e.error.kind()==io::ErrorKind::AlreadyExists=>{
+                    if read_pbr_bytes(&joined(&self.dir,&relative)?)?!=bytes{bail!("Existing pair backup differs");}
+                },
+                Err(e)=>return Err(e.into()),
+            }
+        }
+        self.validate_pbr_source_png(source,saved,im)?;
+        if self.pbr_animation_metadata(source,expected_source_meta,im)?!=metadata{bail!("Source metadata changed during preparation");}
+        if self.read_pbr_override(&name)?.as_deref()!=Some(expected_png)||self.read_pbr_override_meta(&name)?.as_deref()!=Some(expected_meta){bail!("Companion pair changed during preparation");}
+        animation_pair::replace_checked(&self.dir,&name,&png.into_inner(),&metadata,expected_png,expected_meta)?;
+        joined(&self.dir,&base)
+    }
     pub fn read_pbr_override(&self,name:&str)->Result<Option<Vec<u8>>>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         let path=joined(&self.pack(),name)?;
@@ -461,6 +505,57 @@ mod import_transaction_tests {
         assert!(p.create_animated_pbr_companion(n,"n",&src,&expected,&im).is_err());assert!(!p.pack().join(&name).exists());
         p.revert(&target_meta).unwrap();Arc::make_mut(&mut p.vanilla.ready).files.insert(target_meta);
         assert!(p.create_animated_pbr_companion(n,"n",&src,&expected,&im).is_err());assert!(animation_pair::check_clear(&p.dir).is_ok());
+    }
+    #[test]
+    fn animated_pbr_update_preserves_exact_old_pair_and_new_channels(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,4,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        let m1=br#"{"animation":{"width":2,"height":2,"frames":[0,1]}}"#;
+        let m2=br#"{ "animation":{"width":2,"height":2,"frames":[1,0],"frametime":4} }"#;
+        let v1:Value=serde_json::from_slice(m1).unwrap();let v2:Value=serde_json::from_slice(m2).unwrap();
+        p.save(&format!("{n}.mcmeta"),m1).unwrap();
+        let old=image::RgbaImage::from_pixel(2,4,image::Rgba([12,45,67,0]));
+        let name=p.create_animated_pbr_companion(n,"s",&src,&v1,&old).unwrap();
+        let bytes=p.read_pbr_override(&name).unwrap().unwrap();
+        p.save(&format!("{n}.mcmeta"),m2).unwrap();
+        let new=image::RgbaImage::from_pixel(2,4,image::Rgba([10,230,99,254]));
+        let backup=p.update_animated_pbr_companion(n,"s",&src,&v2,&bytes,m1,&new).unwrap();
+        assert_eq!(fs::read(backup.join("texture.png")).unwrap(),bytes);
+        assert_eq!(fs::read(backup.join("texture.png.mcmeta")).unwrap(),m1);
+        assert_eq!(image::open(p.pack().join(&name)).unwrap().to_rgba8(),new);
+        assert_eq!(p.read_pbr_override_meta(&name).unwrap().unwrap(),m2);
+        assert!(animation_pair::check_clear(&p.dir).is_ok());
+        assert!(p.update_animated_pbr_companion(n,"s",&src,&v2,&bytes,m1,&new).is_err());
+    }
+    #[test]
+    fn animated_pbr_update_rejects_stale_source_and_target_metadata(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,4,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        let meta=br#"{"animation":{"width":2,"height":2}}"#;let v:Value=serde_json::from_slice(meta).unwrap();
+        p.save(&format!("{n}.mcmeta"),meta).unwrap();
+        let name=p.create_animated_pbr_companion(n,"n",&src,&v,&im).unwrap();
+        let bytes=p.read_pbr_override(&name).unwrap().unwrap();
+        assert!(p.update_animated_pbr_companion(n,"n",b"stale",&v,&bytes,meta,&im).is_err());
+        assert!(p.update_animated_pbr_companion(n,"n",&src,&v,&bytes,b"stale",&im).is_err());
+        assert!(p.update_animated_pbr_companion(n,"n",&src,&json!({"animation":{}}),&bytes,meta,&im).is_err());
+        p.revert(&format!("{name}.mcmeta")).unwrap();
+        assert!(p.update_animated_pbr_companion(n,"n",&src,&v,&bytes,meta,&im).is_err());
+        assert_eq!(p.read_pbr_override(&name).unwrap().unwrap(),bytes);
+        assert!(animation_pair::check_clear(&p.dir).is_ok());
+    }
+    #[test]
+    fn animated_pbr_update_rejects_conflicting_backup(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,4,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        let meta=br#"{"animation":{"width":2,"height":2}}"#;let v:Value=serde_json::from_slice(meta).unwrap();
+        p.save(&format!("{n}.mcmeta"),meta).unwrap();let name=p.create_animated_pbr_companion(n,"n",&src,&v,&im).unwrap();
+        let bytes=p.read_pbr_override(&name).unwrap().unwrap();let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        let mut h=Sha1::new();h.update((bytes.len()as u64).to_le_bytes());h.update(&bytes);h.update(meta);let version=format!("{:x}",h.finalize());
+        let backup=p.dir.join(format!(".packsmith-pbr-backups/{key}/pairs/{version}/texture.png.mcmeta"));
+        atomic(&backup,b"wrong").unwrap();
+        assert!(p.update_animated_pbr_companion(n,"n",&src,&v,&bytes,meta,&im).is_err());
+        assert_eq!(fs::read(backup).unwrap(),b"wrong");assert_eq!(p.read_pbr_override(&name).unwrap().unwrap(),bytes);
+        assert_eq!(p.read_pbr_override_meta(&name).unwrap().unwrap(),meta);assert!(animation_pair::check_clear(&p.dir).is_ok());
     }
     #[test]
     fn pbr_update_backups_and_exact_channels(){
