@@ -5,7 +5,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R0 - Native foundation
 - Source implemented: VS Code Windows MSVC debug launch/attach, Cargo tasks and recommended extensions; local F5 and breakpoints unverified.
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #25. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #26. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -41,7 +41,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #23, Windows CI passed): transactional variant condition/candidate forms, model catalog selection, rotation/weight/UV lock, overlap and stale-edit checks. See docs/VARIANTS_EDITOR.md.
 - Merged (PR #24, Windows CI passed): nested multipart condition and candidate forms, rule duplication/order/delete, stale-array checks. See docs/MULTIPART_EDITOR.md.
 - Merged (PR #25, Windows CI passed): independent debounced state preview worker, live selection and document/dependency invalidation, stale-result gating. See docs/LIVE_STATE_PREVIEW.md.
-- Source implemented (CI pending): modern item definition branch inspector, manual condition/select/range inputs and original-model navigation. See docs/ITEM_DEFINITION.md.
+- Merged (PR #26, Windows CI passed): modern item definition branch inspector, manual condition/select/range inputs and original-model navigation. See docs/ITEM_DEFINITION.md.
+- Source implemented (CI pending): generated item sprite layer flattening, alpha boundary extrusion and preview-only texture integration. See docs/GENERATED_ITEM.md.
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
@@ -49,7 +50,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #25)
+## Initial regression tests (Windows CI passed through PR #26)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;mod blockstate;mod state_preview;mod variants_edit;mod multipart_edit;mod state_live;mod item_definition;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;mod blockstate;mod state_preview;mod variants_edit;mod multipart_edit;mod state_live;mod item_definition;mod generated_item;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -249,7 +249,7 @@ fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, requ
             if ui.button("3D 작업 공간 열기").clicked(){*request=Some(name.into());}
             ui.weak("분석 스냅샷 · 자동 갱신 시 열린 수정본 우선");
             if !m.complete {ui.colored_label(Color32::YELLOW,"일부 부모를 해석하지 못했습니다.");}
-            if let Some(b)=&m.builtin{ui.label(format!("내장 모델: {b} (기하 생성 미지원)"));}
+            if let Some(b)=&m.builtin{ui.label(format!("내장 모델: {b} · {}",if generated_item::supported(m){"텍스처 기반 생성 미리보기"}else{"기하 생성 미지원"}));}
             ui.label(format!("요소 {}개 · 텍스처 변수 {}개 · 표시 설정 {}개",m.elements.len(),m.textures.len(),m.display.len()));
             ui.label(format!("3D 메시: 정점 {}개 · 삼각형 {}개 · 면 {}개",baked.vertices.len(),baked.indices.len()/3,baked.surfaces.len()));
             if let Some((lo,hi))=baked.bounds{ui.weak(format!("모델 범위 (블록 단위): {:?} ~ {:?}",lo,hi));}

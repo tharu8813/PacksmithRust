@@ -68,7 +68,7 @@ impl Live{
         }
         false
     }
-    pub fn start(&mut self,ctx:&egui::Context,project:Project,root:String,value:Value,inputs:Inputs){
+    pub fn start(&mut self,ctx:&egui::Context,project:Project,root:String,value:Value,mut inputs:Inputs){
         if self.running.is_some(){return;}
         self.due=None;
         let generation=self.generation;
@@ -78,7 +78,7 @@ impl Live{
         std::thread::spawn(move||{
             let result=(||->anyhow::Result<Output>{
                 let model=model_resolver::resolve_with_overlays(&project,&root,&value,&inputs.models,&flag)?;
-                let mesh=mesh::bake(&model,&flag)?;
+                let mesh=crate::generated_item::bake_preview(&project,&root,&model,&mut inputs.textures,&flag)?;
                 let mut prepared=viewport::prepare_with_overlays(&project,&mesh,&inputs.textures,&flag)?;
                 if inputs.omitted>0{prepared.add_issue(format!("{} open edits exceeded snapshot limits; their saved versions may be shown",inputs.omitted));}
                 Ok(Output{name:root,model,mesh,prepared})

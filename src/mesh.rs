@@ -18,7 +18,7 @@ impl Direction{
     pub(crate) fn parse(s:&str)->Option<Self>{match s{
         "down"=>Some(Self::Down),"up"=>Some(Self::Up),"north"=>Some(Self::North),
         "south"=>Some(Self::South),"west"=>Some(Self::West),"east"=>Some(Self::East),_=>None}}
-    fn normal(self)->V3{match self{
+    pub(crate) fn normal(self)->V3{match self{
         Self::Down=>[0.,-1.,0.],Self::Up=>[0.,1.,0.],Self::North=>[0.,0.,-1.],
         Self::South=>[0.,0.,1.],Self::West=>[-1.,0.,0.],Self::East=>[1.,0.,0.]}}
     // Top-left, bottom-left, bottom-right, top-right viewed from outside.
@@ -53,8 +53,8 @@ pub struct Mesh{
     pub bounds:Option<(V3,V3)>,pub complete:bool,pub issues:Vec<String>,
 }
 impl Mesh{
-    fn issue(&mut self,msg:String){self.complete=false;if self.issues.len()<MAX_ISSUES{self.issues.push(msg);}}
-    fn vertex(&mut self,v:Vertex){
+    pub(crate) fn issue(&mut self,msg:String){self.complete=false;if self.issues.len()<MAX_ISSUES{self.issues.push(msg);}}
+    pub(crate) fn vertex(&mut self,v:Vertex){
         match &mut self.bounds{
             None=>self.bounds=Some((v.position,v.position)),
             Some((lo,hi))=>for i in 0..3{lo[i]=lo[i].min(v.position[i]);hi[i]=hi[i].max(v.position[i]);}
