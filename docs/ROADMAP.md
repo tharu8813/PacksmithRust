@@ -53,7 +53,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Source implemented (CI pending): in-memory pixel layer stack, alpha composition, layer properties and stack-wide undo. See docs/PIXEL_LAYERS.md.
-- Planned: persistent project-local layer storage, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): project-local versioned layer storage, integrity checks and restoration. See docs/LAYER_STORAGE.md.
+- Planned: selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.

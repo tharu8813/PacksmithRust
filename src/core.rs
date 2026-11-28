@@ -160,6 +160,19 @@ impl Project {
     pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{check_import_backup(&dir)?;let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; Ok(Self{dir,meta,vanilla})}
     pub fn create(dir:PathBuf,name:String,vanilla:Vanilla,format:(u32,u32))->Result<Self>{if dir.exists()&&fs::read_dir(&dir)?.next().is_some(){bail!("Select an empty project folder");} if name.trim().is_empty(){bail!("Project name is required");} let meta=ProjectMeta{name,version:vanilla.version.clone()}; write_json(&dir.join("pack/pack.mcmeta"),&metadata(format,&meta.name))?; write_json(&dir.join(".packsmith.json"),&meta)?; Ok(Self{dir,meta,vanilla})}
     pub fn pack(&self)->PathBuf{self.dir.join("pack")}
+    pub fn has_override(&self,name:&str)->Result<bool>{
+        Ok(joined(&self.pack(),name)?.is_file())
+    }
+    pub fn layer_path(&self,name:&str,png:&[u8])->Result<PathBuf>{
+        check_import_backup(&self.dir)?;
+        safe_path(name)?;
+        if !name.ends_with(".png"){bail!("Layer storage is only for PNG resources");}
+        // Keep each PNG version separate, so an interrupted PNG save cannot
+        // replace the layer data associated with the previous PNG version.
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        let version=format!("{:x}",Sha1::digest(png));
+        joined(&self.dir,&format!(".packsmith-layers/{key}/{version}.pslayers"))
+    }
     pub fn overrides(&self)->Result<BTreeSet<String>> {let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}

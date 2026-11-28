@@ -1,6 +1,8 @@
 use eframe::egui::{self,Color32,TextureHandle,TextureOptions,Vec2,Ui};
 use image::{Rgba,RgbaImage};
 use std::{collections::VecDeque,sync::Arc};
+#[path="layer_store.rs"]
+mod layer_store;
 const MAX_LAYERS:usize=32;
 const LIVE_BYTES:usize=128*1024*1024;
 const HISTORY_BYTES:usize=128*1024*1024;
@@ -74,6 +76,7 @@ impl Pixel{
         let(width,height)=image.dimensions();
         Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0}
     }
+    pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
     pub fn layer_dirty(&self)->bool{self.stack.revision!=self.saved_revision}
     pub fn has_editable_layers(&self)->bool{
@@ -93,7 +96,7 @@ impl Pixel{
     fn layer_ui(&mut self,ui:&mut Ui)->bool{
         let mut changed=false;
         egui::CollapsingHeader::new("레이어").default_open(true).show(ui,|ui|{
-            ui.weak("위쪽 레이어가 앞에 표시됩니다. PNG 저장은 합성 결과만 저장하며 레이어 구조는 현재 탭에서만 유지됩니다.");
+            ui.weak("위쪽 레이어가 앞에 표시됩니다. 저장하면 합성 PNG와 프로젝트 전용 레이어 데이터가 함께 저장됩니다.");
             let active=self.stack.active;
             egui::ScrollArea::vertical().id_salt("pixel_layer_list").max_height(144.).show(ui,|ui|{
                 for i in (0..self.stack.layers.len()).rev(){
