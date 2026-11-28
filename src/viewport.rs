@@ -4,6 +4,8 @@ use anyhow::{bail,Result};
 use eframe::egui::{self,Color32,ColorImage,Pos2,Rect,TextureHandle,TextureOptions,Vec2};
 use std::{collections::{BTreeMap,BTreeSet},path::Path,sync::atomic::{AtomicBool,Ordering}};
 
+#[path="viewport_material.rs"]
+mod materials;
 const MAX_TEXTURES:usize=64;
 const MAX_SOURCE_SIDE:u32=4096;
 const MAX_SOURCE_BYTES:u64=32*1024*1024;
@@ -15,6 +17,7 @@ pub struct Prepared{
     images:BTreeMap<String,ColorImage>,
     issues:Vec<String>,
     animated:BTreeMap<String,crate::animated_texture::Sprite>,
+    materials:materials::Prepared,
 }
 impl Prepared{pub fn add_issue(&mut self,issue:String){self.issues.push(issue);}}
 fn decode(path:&Path)->Result<ColorImage>{
@@ -65,7 +68,10 @@ pub fn prepare_animated(project:&Project,mesh:&Mesh,overlays:&BTreeMap<String,im
         }
         let decoded=if let Some(image)=overlays.get(name){Ok(preview_image(image))}else{project.local(name).ok_or_else(||anyhow::anyhow!("Texture not available locally")).and_then(|p|decode(&p))};
         match decoded{
-            Ok(image)=>{out.images.insert(name.clone(),image);}
+            Ok(image)=>{
+                out.materials.prepare_one(project,name,overlays,metadata,cancel);
+                out.images.insert(name.clone(),image);
+            }
             Err(e)=>{if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: {e}"));}}
         }
     }
@@ -148,8 +154,9 @@ pub struct Preview{
     display_context:Option<crate::display_edit::Context>,
     animation_clock:crate::animated_texture::Clock,
     animation_cursor:usize,
+    material_inspector:materials::Inspector,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0,material_inspector:Default::default()}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
@@ -157,7 +164,7 @@ impl Preview{
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
     pub fn finish_selection(&mut self,elements:&[serde_json::Value]){if let Some((expected,selection))=self.pending_selection.take(){if expected.as_slice()==elements{self.selected=selection.filter(|i|*i<elements.len());}}}
     pub fn replace(&mut self,prepared:Prepared){
-        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();self.animation_clock.reset();self.animation_cursor=0;
+        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();self.animation_clock.reset();self.animation_cursor=0;self.material_inspector=Default::default();
     }
     fn upload(&mut self,ctx:&egui::Context){
         // Bound uploads per frame; request another frame for outstanding textures.
@@ -282,6 +289,7 @@ impl Preview{
                     }
                 });
                 self.animation_controls(ui);
+                self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                 let transformed=if let Some(c)=self.display_context{
                     match crate::display_edit::effective(resolved,c){
                         Ok(t)=>Some(crate::display_edit::transform_mesh(mesh,t,c)),
@@ -358,6 +366,7 @@ impl Preview{
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
                     self.animation_controls(ui);
+                self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
@@ -386,6 +395,7 @@ impl Preview{
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
                     self.animation_controls(ui);
+                self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
