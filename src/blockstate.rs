@@ -87,6 +87,8 @@ fn choice(v:&Value)->Choice{
     let valid=v.is_object()&&target.is_some()&&x.is_some()&&y.is_some()&&uvlock.is_some()&&weight.is_some();
     Choice{model,target,x:x.unwrap_or(0),y:y.unwrap_or(0),uvlock:uvlock.unwrap_or(false),weight:weight.unwrap_or(0),valid}
 }
+pub(crate) fn valid_variant_key(key:&str)->bool{valid_condition(&variant(key))}
+pub(crate) fn valid_model_choice(value:&Value)->bool{choice(value).valid}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Kind{Variant,Multipart}
 struct Rule{kind:Kind,label:String,condition:Condition,choices:Vec<Choice>}
