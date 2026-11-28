@@ -13,8 +13,19 @@ impl MaterialMaps{
     }
 }
 #[derive(Clone,Copy,Debug)]
-pub struct Lighting{pub azimuth:i32,pub elevation:i32,pub intensity:u32,pub ambient:u32}
-impl Default for Lighting{fn default()->Self{Self{azimuth:-35,elevation:40,intensity:100,ambient:25}}}
+pub struct Lighting{
+    pub azimuth:i32,pub elevation:i32,pub intensity:u32,pub ambient:u32,
+    pub environment:Environment,pub reflection:u32,pub wetness:u32,pub scattering:u32,
+}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub enum Environment{#[default] Studio,Outdoor,Neutral}
+impl Environment{
+    fn uniform(self)->i32{match self{Self::Studio=>0,Self::Outdoor=>1,Self::Neutral=>2}}
+}
+impl Default for Lighting{fn default()->Self{Self{azimuth:-35,elevation:40,intensity:100,ambient:25,environment:Environment::Studio,reflection:0,wetness:0,scattering:0}}}
+impl Lighting{
+    fn effects(self)->[f32;3]{[self.reflection.min(200)as f32/100.,self.wetness.min(100)as f32/100.,self.scattering.min(100)as f32/100.]}
+}
 type V3=[f32;3];
 fn dot(a:V3,b:V3)->f32{a[0]*b[0]+a[1]*b[1]+a[2]*b[2]}
 fn unit(a:V3)->Option<V3>{let l=dot(a,a).sqrt();if !l.is_finite()||l<1e-7{None}else{Some(a.map(|x|x/l))}}
@@ -167,6 +178,29 @@ uniform int has_specular;
 uniform vec3 light_direction;
 uniform float light_intensity;
 uniform float ambient;
+uniform int environment_mode;
+uniform float environment_strength;
+uniform float wetness;
+uniform float scattering_strength;
+// Analytic studio/sky radiance, not a captured HDR environment or prefiltered IBL.
+vec3 environment_radiance(vec3 r,float rough){
+    float up=clamp(r.y*0.5+0.5,0.0,1.0);
+    vec3 sharp;vec3 blurred;
+    if(environment_mode==1){
+        sharp=mix(vec3(0.16,0.11,0.075),vec3(0.37,0.58,0.95),up);
+        float sun=pow(max(dot(r,normalize(vec3(-0.45,0.8,0.3))),0.0),96.0);
+        sharp+=vec3(2.0,1.7,1.2)*sun;
+        blurred=vec3(0.30,0.36,0.47);
+    }else if(environment_mode==2){
+        sharp=vec3(0.35);blurred=sharp;
+    }else{
+        float key=pow(max(dot(r,normalize(vec3(-0.55,0.65,0.5))),0.0),24.0);
+        float fill=pow(max(dot(r,normalize(vec3(0.8,0.2,0.5))),0.0),12.0);
+        sharp=vec3(0.07,0.08,0.10)+vec3(1.7,1.5,1.25)*key+vec3(0.55,0.75,1.1)*fill;
+        blurred=vec3(0.24,0.25,0.28);
+    }
+    return mix(sharp,blurred,clamp(rough,0.0,1.0));
+}
 vec3 to_linear(vec3 c){return mix(c/12.92,pow((c+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),c));}
 vec3 to_srgb(vec3 c){c=clamp(c,0.0,1.0);return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c));}
 vec3 material_light(vec3 albedo){
@@ -180,19 +214,32 @@ vec3 material_light(vec3 albedo){
     vec3 l=light_direction;
     vec3 halfv=l+view;vec3 h=length(halfv)>0.0001?normalize(halfv):view;
     float nl=max(dot(n,l),0.0),nv=max(dot(n,view),0.0),nh=max(dot(n,h),0.0),vh=clamp(dot(view,h),0.0,1.0);
-    float rough=max(pow(1.0-sm.r,2.0),0.08);
+    // LabPBR B: 0..64 porosity, 65..255 scattering. Never blend the two meanings.
+    float blue=floor(sm.b*255.0+0.5);
+    float pore=blue<=64.0?blue/64.0:0.0;
+    float scatter=blue>=65.0?(blue-65.0)/190.0:0.0;
+    bool metal=sm.g*255.0>=229.5;
+    float damp=metal?0.0:pore*wetness;
+    float rough=max(pow(1.0-sm.r,2.0)*mix(1.0,0.5,damp),0.08);
     float a2=pow(rough,4.0);
     float d=a2/max(3.14159265*pow(nh*nh*(a2-1.0)+1.0,2.0),0.00000001);
     float k=pow(rough+1.0,2.0)/8.0;
     float g=nl/(nl*(1.0-k)+k)*nv/(nv*(1.0-k)+k);
     vec3 base=to_linear(albedo);
-    bool metal=sm.g*255.0>=229.5;
-    vec3 f0=metal?base:vec3(sm.g);
+    vec3 material_base=base*mix(1.0,0.55,damp);
+    vec3 f0=metal?base:vec3(mix(sm.g,max(sm.g,0.04),damp));
     vec3 f=f0+(1.0-f0)*pow(1.0-vh,5.0);
-    vec3 diffuse=metal?vec3(0.0):base*(1.0-f)/3.14159265;
+    vec3 diffuse=metal?vec3(0.0):material_base*(1.0-f)/3.14159265;
     vec3 spec=min(d*g*f/max(4.0*nl*nv,0.00001),vec3(8.0));
     float emission=sm.a*255.0>=254.5?0.0:sm.a*255.0/254.0;
-    return to_srgb((diffuse+spec)*nl*light_intensity+base*(ambient*nm.b+emission));
+    vec3 reflected=reflect(-view,n);
+    vec3 env_f=f0+(1.0-f0)*pow(1.0-nv,5.0);
+    vec3 env=environment_radiance(reflected,rough)*env_f*environment_strength*nm.b;
+    // An optional backlight/wrap approximation, not volumetric transmission.
+    float back=max(-dot(n,l),0.0);
+    float wrap=max(0.0,(dot(n,l)+0.4)/1.4-nl);
+    vec3 subsurface=metal?vec3(0.0):material_base*scatter*scattering_strength*(0.30*back+0.20*wrap)*light_intensity;
+    return to_srgb((diffuse+spec)*nl*light_intensity+material_base*ambient*nm.b+base*emission+env+subsurface);
 }
 "#;
 fn pbr_fragment()->String{
@@ -298,6 +345,11 @@ impl Gpu{
             gl.uniform_3_f32(gl.get_uniform_location(program,"light_direction").as_ref(),az.sin()*el.cos(),el.sin(),az.cos()*el.cos());
             gl.uniform_1_f32(gl.get_uniform_location(program,"light_intensity").as_ref(),s.intensity as f32/100.);
             gl.uniform_1_f32(gl.get_uniform_location(program,"ambient").as_ref(),s.ambient as f32/100.);
+            let [reflection,wetness,scattering]=s.effects();
+            gl.uniform_1_i32(gl.get_uniform_location(program,"environment_mode").as_ref(),s.environment.uniform());
+            gl.uniform_1_f32(gl.get_uniform_location(program,"environment_strength").as_ref(),reflection);
+            gl.uniform_1_f32(gl.get_uniform_location(program,"wetness").as_ref(),wetness);
+            gl.uniform_1_f32(gl.get_uniform_location(program,"scattering_strength").as_ref(),scattering);
         }
         gl.active_texture(glow::TEXTURE0);
         let alpha_pass=gl.get_uniform_location(program,"alpha_pass");
@@ -447,6 +499,19 @@ mod tests{
     #[test]fn raw_map_identity_tracks_snapshot_not_pixel_alpha(){
         let im=Arc::new(image::RgbaImage::new(1,1));let a=MaterialMaps{normal:Some(im.clone()),specular:None};
         assert!(a.same(&a.clone()));assert!(!a.same(&MaterialMaps{normal:Some(Arc::new((*im).clone())),specular:None}));
+    }
+    #[test]fn optional_material_effects_default_off_and_clamp(){
+        assert_eq!(Lighting::default().effects(),[0.;3]);
+        let l=Lighting{reflection:999,wetness:999,scattering:999,..Default::default()};
+        assert_eq!(l.effects(),[2.,1.,1.]);
+        assert_ne!(Environment::Studio.uniform(),Environment::Outdoor.uniform());
+        assert_ne!(Environment::Outdoor.uniform(),Environment::Neutral.uniform());
+    }
+    #[test]fn shader_effects_stay_in_pbr_variant_and_keep_alpha(){
+        let f=pbr_fragment();
+        for token in ["environment_radiance(reflected,rough)","blue<=64.0","blue>=65.0","metal?0.0:pore*wetness","base*emission","color=vec4(rgb*alpha,alpha)"]{assert!(f.contains(token),"{token}");}
+        assert!(!FRAGMENT.contains("environment_strength"));
+        assert!(!FRAGMENT.contains("scattering_strength"));
     }
     #[test]fn selected_element_flag_is_per_vertex(){
         let p=packet_selected(&fixture(),[0.;3],1.,[1.;2],|x|x,false,true,|_|Some((egui::TextureId::Managed(0),AlphaMode::Opaque)),Some(1));

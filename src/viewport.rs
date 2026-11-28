@@ -227,6 +227,20 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.pbr_light.intensity,0..=300).text("광원 %"));
                 ui.add(egui::Slider::new(&mut self.pbr_light.ambient,0..=100).text("환경광 %"));
             });
+            ui.collapsing("환경 반사 및 추가 재질 효과",|ui|{
+                use crate::depth_preview::Environment;
+                let light=&mut self.pbr_light;
+                ui.horizontal_wrapped(|ui|{
+                    ui.selectable_value(&mut light.environment,Environment::Studio,"스튜디오");
+                    ui.selectable_value(&mut light.environment,Environment::Outdoor,"야외");
+                    ui.selectable_value(&mut light.environment,Environment::Neutral,"중립");
+                });
+                ui.add(egui::Slider::new(&mut light.reflection,0..=200).text("환경 반사 %"));
+                ui.add(egui::Slider::new(&mut light.wetness,0..=100).text("습윤도 (다공성) %"));
+                ui.add(egui::Slider::new(&mut light.scattering,0..=100).text("표면하 산란 근사 %"));
+                if ui.button("PBR 조명 초기화").clicked(){*light=Default::default();}
+                ui.weak("절차적 환경광 · 실제 HDR 환경 맵/볼륨 산란 아님 · 선택적 효과는 기본 꺼짐");
+            });
             ui.weak("LabPBR 근사 · 애니메이션 재질은 원본과 동기화 · 미연결 재질 및 조명 끈 면은 일반 렌더링");
         }
     }
