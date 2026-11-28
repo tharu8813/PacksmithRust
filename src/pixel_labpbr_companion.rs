@@ -1,11 +1,11 @@
-//! New companion publication and read-only raw channel inspection.
+//! Companion publication, raw channel inspection and guarded replacement.
 use super::{Project,preview,pixel_effects,pixel_sheet};
 use crate::core::pbr_companion_name;
 use eframe::egui::{self,TextureHandle,Ui};
 use image::RgbaImage;
 #[derive(Default)]
 pub(super) struct Companions{
-    inspected:Option<(String,RgbaImage)>,channel:usize,key:Option<usize>,tex:Option<TextureHandle>,notice:Option<String>,
+    inspected:Option<(String,RgbaImage)>,baseline:Option<(String,Vec<u8>)>,confirm:bool,channel:usize,key:Option<usize>,tex:Option<TextureHandle>,notice:Option<String>,
 }
 impl Companions{
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,source:&str,im:&RgbaImage,saved:Option<&[u8]>,open:&[&str],suffix:&str,draft:Option<&RgbaImage>)->bool{
@@ -26,10 +26,20 @@ impl Companions{
                     }
                     if is_open{ui.weak("편집 탭 열림");}
                     if ui.add_enabled(matches!(exists,Ok(true))&&!is_open,egui::Button::new("저장된 채널 확인")).clicked(){
-                        self.inspected=None;self.tex=None;self.key=None;
-                        let result=project.local(&name).ok_or_else(||anyhow::anyhow!("로컬 파일 없음")).and_then(|p|pixel_sheet::read_frame(&p));
+                        self.inspected=None;self.baseline=None;self.confirm=false;self.tex=None;self.key=None;
+                        let result=(||->anyhow::Result<(RgbaImage,Option<Vec<u8>>)>{
+                            if let Some(bytes)=project.read_pbr_override(&name)?{
+                                let dims=image::ImageReader::with_format(std::io::Cursor::new(&bytes),image::ImageFormat::Png).into_dimensions()?;
+                                if dims.0==0||dims.1==0||dims.0>4096||dims.1>4096||dims.0 as u64*dims.1 as u64>4*1024*1024{anyhow::bail!("PNG dimensions exceed inspector limit");}
+                                let data=image::load_from_memory_with_format(&bytes,image::ImageFormat::Png)?.to_rgba8();
+                                Ok((data,Some(bytes)))
+                            }else{
+                                let path=project.local(&name).ok_or_else(||anyhow::anyhow!("로컬 파일 없음"))?;
+                                Ok((pixel_sheet::read_frame(&path)?,None))
+                            }
+                        })();
                         match result{
-                            Ok(v)=>{self.notice=None;self.inspected=Some((name.clone(),v));},
+                            Ok((v,bytes))=>{self.notice=None;self.inspected=Some((name.clone(),v));self.baseline=bytes.map(|b|(name.clone(),b));},
                             Err(e)=>self.notice=Some(format!("읽기 실패: {e:#}")),
                         }
                     }
@@ -40,14 +50,29 @@ impl Companions{
             let no_meta=matches!(project.pbr_resource_exists(&format!("{source}.mcmeta")),Ok(false))&&!open.iter().any(|n|n.eq_ignore_ascii_case(&format!("{source}.mcmeta")));
             let target_closed=!open.iter().any(|n|n.eq_ignore_ascii_case(&name)||n.eq_ignore_ascii_case(&format!("{name}.mcmeta")));
             let enabled=absent&&no_meta&&target_closed&&saved.is_some()&&draft.is_some_and(|d|d.dimensions()==im.dimensions());
-            ui.weak("새 파일만 생성 · 원본 저장 후 생성 필요 · 애니메이션 미지원 · 일반 픽셀 편집기로 알파 데이터 수정 주의");
+            ui.weak("원본 저장 후 생성/갱신 · 애니메이션 미지원 · 일반 픽셀 편집기로 알파 데이터 수정 주의");
             if ui.add_enabled(enabled,egui::Button::new(format!("현재 생성 결과를 _{suffix}.png로 추가"))).clicked(){
                 if let (Some(bytes),Some(data))=(saved,draft){
                     match project.create_pbr_companion(source,suffix,bytes,data){
-                        Ok(n)=>{created=true;self.notice=Some(format!("추가 완료: {n}"));self.inspected=Some((n,data.clone()));self.key=None;self.tex=None;},
+                        Ok(n)=>{created=true;self.notice=Some(format!("추가 완료: {n}"));self.inspected=Some((n,data.clone()));self.baseline=None;self.confirm=false;self.key=None;self.tex=None;},
                         Err(e)=>self.notice=Some(format!("추가 실패: {e:#}")),
                     }
                 }
+            }
+            let target_meta_absent=matches!(project.pbr_resource_exists(&format!("{name}.mcmeta")),Ok(false));
+            let inspected_target=self.baseline.as_ref().is_some_and(|(n,_)|n==&name)&&self.inspected.as_ref().is_some_and(|(n,d)|n==&name&&d.dimensions()==im.dimensions());
+            let update_ready=inspected_target&&no_meta&&target_meta_absent&&target_closed&&saved.is_some()&&draft.is_some_and(|d|d.dimensions()==im.dimensions());
+            if !update_ready{self.confirm=false;}
+            ui.weak("기존 프로젝트 PNG 갱신은 대상 채널을 다시 확인한 뒤에만 가능. 이전 PNG는 프로젝트 백업에 보존됩니다.");
+            ui.add_enabled(update_ready,egui::Checkbox::new(&mut self.confirm,"확인한 기존 파일을 현재 생성 결과로 교체"));
+            if ui.add_enabled(update_ready&&self.confirm,egui::Button::new(format!("기존 _{suffix}.png 갱신"))).clicked(){
+                if let (Some(bytes),Some(data),Some((_,expected)))=(saved,draft,&self.baseline){
+                    match project.update_pbr_companion(source,suffix,bytes,expected,data){
+                        Ok(backup)=>{created=true;self.notice=Some(format!("갱신 완료 · 백업: {}",backup.display()));self.inspected=Some((name.clone(),data.clone()));self.key=None;self.tex=None;},
+                        Err(e)=>self.notice=Some(format!("갱신 실패: {e:#}")),
+                    }
+                }
+                self.confirm=false;self.baseline=None;
             }
             if let Some((name,data))=&self.inspected{
                 ui.label(format!("저장본 읽기 전용: {name} · {} × {}",data.width(),data.height()));
