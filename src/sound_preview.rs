@@ -1,6 +1,7 @@
-//! Read-only bounded Ogg Vorbis inspection. No audio device is opened here.
+//! Bounded Ogg Vorbis inspection and explicit audio playback.
 use anyhow::{bail,Context,Result};
-use eframe::egui::{self,Color32,Pos2,Rect,Stroke,Vec2};
+use eframe::egui::{self,Color32,Pos2,Stroke,Vec2};
+use rodio::{OutputStream,Sink,buffer::SamplesBuffer};
 use lewton::inside_ogg::OggStreamReader;
 use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
 const MAX_INPUT:usize=32*1024*1024;
@@ -54,60 +55,125 @@ impl Wave{
     fn finish(mut self)->Self{if self.filled>0{self.bins.push(self.current);self.filled=0;}self}
 }
 struct Analysis{rate:u32,wave:Wave}
+#[cfg(test)]
 fn analyze(bytes:Vec<u8>,cancel:&AtomicBool)->Result<Analysis>{
+    decode(bytes,cancel,false).map(|(a,_)|a)
+}
+fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<i16>)>{
     if bytes.len()>MAX_INPUT{bail!("OGG exceeds 32 MiB analysis limit");}
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     let mut reader=OggStreamReader::new(Cursor::new(bytes)).context("Invalid or unsupported Ogg Vorbis header")?;
     let rate=reader.ident_hdr.audio_sample_rate;
     let channels=reader.ident_hdr.audio_channels as usize;
     if !(1..=192_000).contains(&rate){bail!("Unsupported sample rate");}
+    if playback&&channels>2{bail!("Playback supports mono/stereo only; multichannel waveform analysis is available");}
     let serial=reader.stream_serial();
     let mut wave=Wave::new(channels)?;
+    let mut pcm=Vec::new();
     for _ in 0..MAX_PACKETS{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         let packet=reader.read_dec_packet_itl().context("Vorbis packet decode failed")?;
         if reader.stream_serial()!=serial{bail!("Chained Vorbis streams are not supported");}
         let Some(packet)=packet else{
             if wave.frames==0{bail!("No audio samples");}
-            return Ok(Analysis{rate,wave:wave.finish()});
+            return Ok((Analysis{rate,wave:wave.finish()},pcm));
         };
         wave.push(&packet,cancel)?;
+        if playback{pcm.try_reserve_exact(packet.len()).context("PCM allocation failed")?;pcm.extend_from_slice(&packet);}
     }
     bail!("OGG packet limit exceeded")
 }
-#[derive(Default)]
-pub struct Preview{
-    result:Option<Analysis>,error:Option<String>,
-    pending:Option<(mpsc::Receiver<Result<Analysis>>,Arc<AtomicBool>)>,
+struct Playback{
+    sink:Sink,
+    // Keep the output stream alive until the sink has stopped.
+    _stream:OutputStream,
 }
-impl Drop for Preview{fn drop(&mut self){if let Some((_,flag))=&self.pending{flag.store(true,Ordering::Relaxed);}}}
+impl Playback{
+    fn new(a:&Analysis,pcm:Vec<i16>,volume:u32)->Result<Self>{
+        let channels=a.wave.channels as u16;
+        if !(1..=2).contains(&channels)||pcm.is_empty()||pcm.len()as u64!=a.wave.frames*channels as u64{bail!("Invalid playback PCM");}
+        let (stream,handle)=OutputStream::try_default().context("No usable default audio output device")?;
+        let sink=Sink::try_new(&handle).context("Cannot create audio output")?;
+        sink.pause();
+        sink.set_volume(volume_gain(volume));
+        sink.append(SamplesBuffer::new(channels,a.rate,pcm));
+        sink.play();
+        Ok(Self{sink,_stream:stream})
+    }
+}
+impl Drop for Playback{fn drop(&mut self){self.sink.stop();}}
+fn volume_gain(percent:u32)->f32{percent.min(100)as f32/100.}
+type DecodeResult=Result<(Analysis,Vec<i16>)>;
+struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool}
+pub struct Preview{
+    result:Option<Analysis>,error:Option<String>,pending:Option<Pending>,
+    playback:Option<Playback>,volume:u32,position:f64,
+}
+impl Default for Preview{
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.}}
+}
+impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
-    fn start(&mut self,bytes:&[u8],ctx:&egui::Context){
+    pub fn stop_playback(&mut self){
+        self.playback=None;self.position=0.;
+        if let Some(p)=&self.pending{if p.playback{p.cancel.store(true,Ordering::Relaxed);}}
+    }
+    fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool){
         if self.pending.is_some(){return;}
         if bytes.len()>MAX_INPUT{self.error=Some("OGG 분석 한도: 32 MiB".into());return;}
         let Some(lease)=Lease::acquire()else{self.error=Some("다른 사운드 분석이 진행 중입니다. 완료 후 다시 시도하세요.".into());return;};
+        self.stop_playback();
         let bytes=bytes.to_vec();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ctx.clone();
         let result=std::thread::Builder::new().name("vorbis-analysis".into()).spawn(move||{
-            let result=analyze(bytes,&cancel);drop(lease);let _=tx.send(result);ctx.request_repaint();
+            let result=decode(bytes,&cancel,playback);drop(lease);let _=tx.send(result);ctx.request_repaint();
         });
-        match result{Ok(_)=>{self.pending=Some((rx,flag));self.error=None;self.result=None;},Err(e)=>self.error=Some(e.to_string())}
+        match result{Ok(_)=>{self.pending=Some(Pending{rx,cancel:flag,playback});self.error=None;if !playback{self.result=None;}},Err(e)=>self.error=Some(e.to_string())}
     }
     fn poll(&mut self){
-        let result=match self.pending.as_ref().map(|(rx,_)|rx.try_recv()){
-            Some(Ok(r))=>r,Some(Err(mpsc::TryRecvError::Disconnected))=>Err(anyhow::anyhow!("Audio analysis worker stopped")),_=>return,
+        let Some(p)=self.pending.as_ref()else{return;};
+        let result=match p.rx.try_recv(){
+            Ok(r)=>r,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Audio analysis worker stopped")),Err(mpsc::TryRecvError::Empty)=>return,
         };
+        let cancelled=p.cancel.load(Ordering::Relaxed);let play=p.playback;
         self.pending=None;
-        match result{Ok(a)=>{self.result=Some(a);self.error=None;},Err(e)=>self.error=Some(format!("{e:#}"))}
+        if cancelled{return;}
+        match result{
+            Ok((a,pcm))=>{
+                self.error=None;
+                if play{match Playback::new(&a,pcm,self.volume){Ok(p)=>self.playback=Some(p),Err(e)=>self.error=Some(format!("{e:#}"))}}
+                self.result=Some(a);
+            },
+            Err(e)=>self.error=Some(format!("{e:#}"))
+        }
     }
     pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8]){
         self.poll();
-        ui.strong("OGG 사운드 분석");
+        if let Some(p)=&self.playback{
+            self.position=p.sink.get_pos().as_secs_f64();
+            if p.sink.empty(){
+                self.position=self.result.as_ref().map(|a|a.wave.frames as f64/a.rate as f64).unwrap_or(0.);
+                self.playback=None;
+            }else if !p.sink.is_paused(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
+        }
+        ui.strong("OGG 사운드 미리보기");
         ui.weak(format!("원본 데이터 · {} bytes · 읽기 전용 분석",bytes.len()));
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("파형 분석")).clicked(){self.start(bytes,ui.ctx());}
-            if let Some((_,flag))=&self.pending{
+            if ui.add_enabled(self.pending.is_none()&&self.playback.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("파형 분석")).clicked(){self.start(bytes,ui.ctx(),false);}
+            if let Some(p)=&self.pending{
                 ui.spinner();
-                if ui.button("분석 취소").clicked(){flag.store(true,Ordering::Relaxed);}
+                if ui.button(if p.playback{"재생 준비 취소"}else{"분석 취소"}).clicked(){p.cancel.store(true,Ordering::Relaxed);}
+            }
+        });
+        ui.horizontal_wrapped(|ui|{
+            if let Some(p)=&self.playback{
+                if ui.button(if p.sink.is_paused(){"재개"}else{"일시정지"}).clicked(){
+                    if p.sink.is_paused(){p.sink.play();}else{p.sink.pause();}
+                    ui.ctx().request_repaint();
+                }
+            }else if ui.add_enabled(self.pending.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("재생")).clicked(){self.start(bytes,ui.ctx(),true);}
+            if ui.add_enabled(self.playback.is_some()||self.pending.as_ref().is_some_and(|p|p.playback),egui::Button::new("정지")).clicked(){self.stop_playback();}
+            if ui.add(egui::Slider::new(&mut self.volume,0..=100).text("볼륨 %")).changed(){
+                if let Some(p)=&self.playback{p.sink.set_volume(volume_gain(self.volume));}
             }
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
@@ -116,6 +182,7 @@ impl Preview{
         if let Some(a)=&self.result{
             let duration=a.wave.frames as f64/a.rate as f64;
             ui.label(format!("Vorbis · {} Hz · {} 채널 · {:.3}초 · {} PCM 프레임",a.rate,a.wave.channels,duration,a.wave.frames));
+            ui.label(format!("재생 위치 {:.2} / {:.2}초",self.position.clamp(0.,duration),duration));
             ui.weak(format!("피크 {:.1}% · 파형 버킷 {}개",a.wave.peak as f64/32768.*100.,a.wave.bins.len()));
             for ch in 0..a.wave.channels{
                 ui.label(format!("채널 {}",ch+1));
@@ -133,6 +200,8 @@ impl Preview{
                     let y1=mid-peak.high as f32/32768.*half;let y2=mid-peak.low as f32/32768.*half;
                     painter.line_segment([Pos2::new(px,y1),Pos2::new(px,y2)],Stroke::new(1.,Color32::from_rgb(85,170,220)));
                 }
+                let play_x=rect.left()+rect.width()*(self.position/duration).clamp(0.,1.)as f32;
+                painter.line_segment([Pos2::new(play_x,rect.top()),Pos2::new(play_x,rect.bottom())],Stroke::new(1.5,Color32::from_rgb(255,190,80)));
                 if let Some(pos)=ui.ctx().pointer_hover_pos().filter(|p|rect.contains(*p)){
                     let t=((pos.x-rect.left())/rect.width()).clamp(0.,1.);
                     let x=rect.left()+rect.width()*t;
@@ -142,7 +211,7 @@ impl Preview{
             }
             ui.horizontal(|ui|{ui.weak("0초");ui.allocate_space(Vec2::new((ui.available_width()-70.).max(0.),0.));ui.weak(format!("{duration:.2}초"));});
         }
-        ui.weak("재생 장치 연결 및 재생/편집 기능은 다음 단계입니다.");
+        ui.weak("기본 출력 장치 · 모노/스테레오 재생 · 탭 전환 시 정지 · 원본 파일 변경 없음");
     }
 }
 #[cfg(test)]
@@ -166,6 +235,17 @@ mod tests{
         assert!(w.push(&[1,2],&AtomicBool::new(true)).is_err());
         assert!(analyze(vec![1,2,3],&AtomicBool::new(false)).is_err());
         assert!(analyze(vec![],&AtomicBool::new(true)).is_err());
+    }
+    #[test]fn playback_volume_is_bounded_and_conservative(){
+        assert_eq!(volume_gain(0),0.);assert_eq!(volume_gain(50),0.5);assert_eq!(volume_gain(100),1.);assert_eq!(volume_gain(u32::MAX),1.);
+        let p=Preview::default();assert_eq!(p.volume,50);assert!(p.playback.is_none());
+    }
+    #[test]fn stop_cancels_pending_playback_but_not_analysis(){
+        let mut p=Preview::default();let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
+        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:true});p.position=1.;
+        p.stop_playback();assert!(flag.load(Ordering::Relaxed));assert_eq!(p.position,0.);
+        let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
+        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:false});p.stop_playback();assert!(!flag.load(Ordering::Relaxed));
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;
