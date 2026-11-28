@@ -88,13 +88,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #68, Windows CI passed): optional analytic environment reflection presets, roughness response, porosity wetness and subsurface backlight approximation. See docs/PBR_ENVIRONMENT.md.
 - Merged (PR #69, Windows CI passed): optional bounded parallax occlusion preview from LabPBR normal A, per-face UV bounds and original alpha coverage. See docs/PBR_PARALLAX.md.
 - Merged (PR #70, Windows CI passed): per-channel GPU texture reuse/subimage updates, single-pass packed animation sampling and disabled-effect shader guards. See docs/PBR_GPU_OPTIMIZATION.md.
-- Source implemented (CI pending): shared production GLSL files, desktop/ES shader validation and Mesa EGL framebuffer smoke checks. See docs/PBR_GL_SMOKE.md.
-- Planned: Windows hardware GUI integration, measured performance; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #71, Windows and Mesa GL CI passed): shared production GLSL files, desktop/ES shader validation and Mesa EGL framebuffer smoke checks. See docs/PBR_GL_SMOKE.md.
+- Source implemented (CI pending): bounded asynchronous Ogg Vorbis analysis, per-channel waveform and audio metadata, read-only document preview. See docs/SOUND_WAVEFORM.md.
+- Planned: Windows hardware GUI integration, measured performance; audio output, transport and sound event editor; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #70)
+## Initial regression tests (Windows CI passed through PR #71)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
