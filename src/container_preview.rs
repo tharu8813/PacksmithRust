@@ -1,6 +1,6 @@
 //! Conventional Java container mockups from effective saved PNG resources.
 //! Geometry and sample stacks are preview-only, not persisted as game data.
-use crate::{catalog::Entry,core::Project,hud_preview,gui_scaling::{self,Scaling}};
+use crate::{Doc,catalog::Entry,core::Project,hud_preview,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Rect,Vec2,TextureHandle,TextureOptions,Stroke,StrokeKind};
 use image::RgbaImage;
@@ -139,26 +139,27 @@ fn prepare<F:FnMut(&str)->Result<RgbaImage>,M:FnMut(&str)->Result<Scaling>>(kind
 }
 struct Pending{rx:mpsc::Receiver<Result<Prepared>>,cancel:Arc<AtomicBool>}
 struct Scene{kind:Kind,path:String,bg:TextureHandle,items:Vec<(String,&'static str,u32,TextureHandle)>,overlays:Vec<(Overlay,String,TextureHandle)>,issues:Vec<String>}
-pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>,fuel:u32,progress:u32,animate:bool,animation_start:Option<f64>}
-impl Default for Preview{fn default()->Self{Self{kind:Kind::default(),scene:None,pending:None,error:None,sample:false,show_slots:false,selected:None,fuel:100,progress:50,animate:false,animation_start:None}}}
+pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>,fuel:u32,progress:u32,animate:bool,animation_start:Option<f64>,live:Refresh}
+impl Default for Preview{fn default()->Self{Self{kind:Kind::default(),scene:None,pending:None,error:None,sample:false,show_slots:false,selected:None,fuel:100,progress:50,animate:false,animation_start:None,live:Refresh::default()}}}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 fn upload(ui:&Ui,label:&str,im:RgbaImage)->TextureHandle{
     let color=egui::ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
     ui.ctx().load_texture(label,color,TextureOptions::NEAREST)
 }
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;self.animate=false;self.animation_start=None;}
-    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry])->Result<()>{
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;self.animate=false;self.animation_start=None;self.live.invalidate();}
+    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
         if self.pending.is_some(){bail!("Container preview busy");}
         let lease=Lease::acquire().context("Previous container worker is still stopping")?;
         let kind=self.kind;
-        let names=entries.iter().filter(|e|(e.kind=="PNG"||gui_scaling::supported(&e.name))&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
+        let mut names:BTreeSet<_>=entries.iter().filter(|e|(e.kind=="PNG"||gui_scaling::supported(&e.name))&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
+        let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut names);
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("container-preview".into()).spawn(move||{
-            let result=prepare(kind,&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;hud_preview::decode(&b)},|name|gui_scaling::read_scaling(name,&names,|n,limit|project.read_bounded(n,limit,&cancel)),&cancel);
+            let result=prepare(kind,&names,|name|snapshot.png(&project,name,LIMIT,&cancel),|name|gui_scaling::read_scaling(name,&names,|n,limit|snapshot.meta(&project,n,limit,&cancel)),&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.selected=None;Ok(())
+        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.selected=None;self.live.mark(key);Ok(())
     }
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
@@ -174,15 +175,22 @@ impl Preview{
             Ok(_)=>{},Err(e)=>self.error=Some(format!("{e:#}")),
         }
     }
-    pub fn show(&mut self,ui:&mut Ui,project:&Project,entries:&[Entry])->Option<String>{
-        self.poll(ui);let old=self.kind;let mut open=None;
-        ui.weak("저장된 컨테이너 배경 + 예시 아이템 · 실제 게임 상태/모델 렌더링 아님");
+    pub fn show(&mut self,ui:&mut Ui,project:&Project,entries:&[Entry],docs:&[Doc])->Option<String>{
+        let old=self.kind;let mut open=None;
+        ui.weak("열린 편집 탭 우선 · 최초 로드 후 자동 갱신 · 모의 컨테이너 화면");
         ui.horizontal_wrapped(|ui|{
             for kind in Kind::ALL{ui.selectable_value(&mut self.kind,kind,kind.label());}
         });
         if self.kind!=old{self.clear();}
+        let mut needed=vec![self.kind.path()];
+        if self.kind.furnace(){needed.extend(Overlay::ALL.map(|o|o.modern_path(self.kind)));needed.push("assets/minecraft/textures/gui/sprites/hud/hotbar.png".into());}
+        for (id,_,_) in ITEMS{for dir in ["item","items"]{needed.push(format!("assets/minecraft/textures/{dir}/{id}.png"));}}
+        let key=Key::new(gui_live::with_meta(needed),docs);
+        if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
+        self.poll(ui);
+        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none(),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
             ui.checkbox(&mut self.sample,"예시 아이템");ui.checkbox(&mut self.show_slots,"슬롯 경계");
         });
