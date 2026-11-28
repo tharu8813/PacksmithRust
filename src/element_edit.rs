@@ -99,6 +99,39 @@ pub fn hit_axis(point:[f32;2],origin:[f32;2],tips:[[f32;2];3])->Option<usize>{
     }
     best.map(|(_,i)|i)
 }
+/// Resize the positive bound, keeping from and the existing pivot fixed.
+pub fn resize_axis(draft:&mut Draft,axis:usize,delta:f64){
+    if axis>=3||!delta.is_finite(){return;}
+    let max=MAX-draft.position[axis];
+    if max.is_finite()&&max>=0.&&draft.position[axis]>=MIN&&draft.size[axis].is_finite(){
+        draft.size[axis]=(draft.size[axis]+delta).clamp(0.,max);
+    }
+}
+/// Recover angle on an orthographically projected unit circle.
+/// Reject edge-on circles (small determinant) rather than amplify pointer noise.
+pub fn ring_angle(point:[f32;2],origin:[f32;2],u:[f32;2],v:[f32;2])->Option<f64>{
+    let det=u[0]*v[1]-u[1]*v[0];
+    if !det.is_finite()||det.abs()<0.12{return None;}
+    let w=[point[0]-origin[0],point[1]-origin[1]];
+    let x=(w[0]*v[1]-w[1]*v[0])/det;
+    let y=(u[0]*w[1]-u[1]*w[0])/det;
+    if !x.is_finite()||!y.is_finite()||x*x+y*y<0.01{return None;}
+    Some((y as f64).atan2(x as f64))
+}
+pub fn ring_hit(point:[f32;2],origin:[f32;2],u:[f32;2],v:[f32;2],radius:f32)->Option<f64>{
+    let angle=ring_angle(point,origin,u,v)?;
+    let (s,c)=angle.sin_cos();
+    let target=[origin[0]+radius*(u[0]*c as f32+v[0]*s as f32),origin[1]+radius*(u[1]*c as f32+v[1]*s as f32)];
+    let distance=(point[0]-target[0]).powi(2)+(point[1]-target[1]).powi(2);
+    (distance<=64.).then_some(angle)
+}
+pub fn angle_delta(previous:f64,next:f64)->f64{
+    (next-previous+std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)-std::f64::consts::PI
+}
+pub fn snap_angle(angle:f64)->f64{
+    if !angle.is_finite(){return 0.;}
+    (angle/22.5).round().clamp(-2.,2.)*22.5
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -153,5 +186,24 @@ mod tests{
         assert_eq!(hit_axis([1.,42.],[0.,0.],tips),Some(1));
         assert_eq!(hit_axis([0.,0.],[0.,0.],tips),None);
         assert_eq!(hit_axis([-20.,-20.],[0.,0.],tips),None);
+    }
+
+    #[test]fn resize_keeps_from_and_clamps_positive_bound(){
+        let mut d=Draft::new(0,&fixture()).unwrap();let old=d.position;
+        resize_axis(&mut d,0,100.);assert_eq!(d.size[0],32.);
+        resize_axis(&mut d,1,-100.);assert_eq!(d.size[1],0.);
+        assert_eq!(d.position,old);assert_eq!(d.command().unwrap().replacement["rotation"],fixture()["rotation"]);
+    }
+    #[test]fn projected_ring_hit_and_edge_on_rejection(){
+        let u=[1.,0.];let v=[0.,0.5];let o=[10.,20.];
+        let a=ring_hit([10.,46.],o,u,v,52.).unwrap();assert!((a-std::f64::consts::FRAC_PI_2).abs()<1e-6);
+        assert!(ring_hit(o,o,u,v,52.).is_none());
+        assert!(ring_hit([10.,46.],o,u,[1.,0.01],52.).is_none());
+        assert!(ring_hit([10.,90.],o,u,v,52.).is_none());
+    }
+    #[test]fn ring_wrap_and_snap_are_bounded(){
+        assert!((angle_delta(179f64.to_radians(),(-179f64).to_radians()).to_degrees()-2.).abs()<1e-8);
+        assert_eq!(snap_angle(10.),0.);assert_eq!(snap_angle(-14.),-22.5);
+        assert_eq!(snap_angle(100.),45.);assert_eq!(snap_angle(-100.),-45.);
     }
 }
