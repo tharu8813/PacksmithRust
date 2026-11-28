@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -8,7 +8,7 @@ use serde_json::Value;
 const ACCENT:Color32=Color32::from_rgb(97,218,178);
 const MUTED:Color32=Color32::from_rgb(140,157,175);
 const PAGE:usize=72;
-fn main()->eframe::Result<()> {let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1440.0,900.0]).with_min_inner_size([960.0,640.0]),..Default::default()};eframe::run_native("Packsmith Studio | Rust Edition",options,Box::new(|cc|Ok(Box::new(App::new(&cc.egui_ctx)))))}
+fn main()->eframe::Result<()> {let options=eframe::NativeOptions{depth_buffer:24,viewport:egui::ViewportBuilder::default().with_inner_size([1440.0,900.0]).with_min_inner_size([960.0,640.0]),..Default::default()};eframe::run_native("Packsmith Studio | Rust Edition",options,Box::new(|cc|Ok(Box::new(App::new(&cc.egui_ctx)))))}
 fn configure(ctx:&egui::Context){let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::dark();style.visuals.panel_fill=Color32::from_rgb(21,27,36);style.visuals.window_fill=Color32::from_rgb(28,36,47);style.visuals.extreme_bg_color=Color32::from_rgb(15,20,28);style.visuals.selection.bg_fill=Color32::from_rgb(40,89,83);style.visuals.widgets.inactive.bg_fill=Color32::from_rgb(38,49,64);style.visuals.widgets.hovered.bg_fill=Color32::from_rgb(49,67,83);style.spacing.item_spacing=Vec2::new(8.0,8.0);style.spacing.button_padding=Vec2::new(10.0,6.0);ctx.set_style(style);let paths=[r"C:\Windows\Fonts\malgun.ttf","/usr/share/fonts/truetype/nanum/NanumGothic.ttf","/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"];for p in paths{if let Ok(bytes)=std::fs::read(p){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("korean".into(),egui::FontData::from_owned(bytes).into());for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("korean".into());}ctx.set_fonts(fonts);break;}}}
 struct NewProject{dir:Option<PathBuf>,name:String,version:String,full:bool,version_filter:String,show_snapshots:bool}
 impl Default for NewProject{fn default()->Self{Self{dir:None,name:"My Resource Pack".into(),version:String::new(),full:false,version_filter:String::new(),show_snapshots:false}}}
@@ -279,4 +279,5 @@ let mut open=true;egui::Window::new("3D 모델 미리보기").id(egui::Id::new("
 if let Some(i)=self.confirm_close{egui::Window::new("저장하지 않은 변경 사항").collapsible(false).show(ctx,|ui|{ui.label("편집한 파일을 저장하시겠습니까?");ui.horizontal(|ui|{if ui.button("저장 후 닫기").clicked(){let r=self.save(i);if r.is_ok(){self.close(i);self.confirm_close=None;}self.report(r);}if ui.button("버리고 닫기").clicked(){self.close(i);self.confirm_close=None;}if ui.button("취소").clicked(){self.confirm_close=None;}});});}
 if let Some(revert_index)=self.confirm_revert{egui::Window::new("수정본 삭제 확인").collapsible(false).show(ctx,|ui|{ui.label("저장된 수정본과 현재 편집 내용을 삭제합니다. 원본 캐시는 변경하지 않습니다.");ui.horizontal(|ui|{if ui.button("삭제 / 복원").clicked(){if let Some(p)=self.project.as_ref(){let i=revert_index;let n=self.docs[i].name.clone();let r=p.revert(&n);if r.is_ok(){self.close(i);let r=self.refresh();self.report(r);}else{self.report(r);}}self.confirm_revert=None;}if ui.button("취소").clicked(){self.confirm_revert=None;}});});}
 if let Some(e)=self.error.clone(){egui::Window::new("오류 / 안내").collapsible(false).default_width(480.0).show(ctx,|ui|{ui.label(e);if ui.button("확인").clicked(){self.error=None;}});}}
+fn on_exit(&mut self,gl:Option<&eframe::glow::Context>){if let Some(gl)=gl{self.preview.destroy_gpu(gl);}}
 }

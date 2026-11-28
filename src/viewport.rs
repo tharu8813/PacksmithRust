@@ -73,7 +73,6 @@ fn framing(bounds:([f32;3],[f32;3]))->([f32;3],f32){
     let diameter=(0..3).map(|i|(b[i]-a[i]).powi(2)).sum::<f32>().sqrt().max(0.001);
     (center,diameter)
 }
-#[derive(Default)]
 pub struct Preview{
     pub open:bool,
     camera:Camera,
@@ -83,9 +82,13 @@ pub struct Preview{
     prepared:Prepared,
     textures:BTreeMap<String,TextureHandle>,
     fallback:Option<TextureHandle>,
+    depth:crate::depth_preview::Depth,
+    use_depth:bool,
 }
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true}}}
 impl Preview{
-    pub fn clear(&mut self){*self=Self::default();}
+    pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
+    pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn replace(&mut self,prepared:Prepared){
         self.prepared=prepared;self.textures.clear();
     }
@@ -115,7 +118,7 @@ impl Preview{
                     if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                     ui.checkbox(&mut self.wireframe,"와이어프레임");
                     ui.checkbox(&mut self.two_sided,"양면");
-                    ui.checkbox(&mut self.unlit,"조명 끄기");
+                    ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                 });
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 ui.weak("드래그: 회전 / 휠: 확대 · 축소");
@@ -133,9 +136,13 @@ impl Preview{
                 }
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,4.,Color32::from_rgb(15,20,28));
-                if let Some(bounds)=mesh.bounds{self.paint(&painter,rect,mesh,bounds);}
+                if let Some(bounds)=mesh.bounds{
+                    if self.use_depth&&self.depth.error().is_none(){self.paint_depth(&painter,rect,mesh,bounds);self.axes(&painter,rect);}
+                    else{self.paint(&painter,rect,mesh,bounds);}
+                }
                 else{painter.text(rect.center(),egui::Align2::CENTER_CENTER,"표시할 모델 기하가 없습니다.",egui::FontId::proportional(14.),Color32::LIGHT_GRAY);}
-                ui.weak("초기 미리보기 · 면 정렬 방식 / 게임 조명·반투명 정확도 미지원");
+                if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
+                if self.use_depth&&self.depth.error().is_none(){ui.weak("GPU 깊이 테스트 · 알파 컷아웃 (반투명 혼합 미지원)");}else{ui.weak("기존 면 정렬 방식 · 겹침 및 반투명 정확도 제한");}
                 if !self.prepared.issues.is_empty(){ui.collapsing(format!("텍스처 안내 {}건",self.prepared.issues.len()),|ui|{
                     egui::ScrollArea::vertical().id_salt("preview_issues").max_height(100.).show(ui,|ui|{
                         for issue in &self.prepared.issues{ui.colored_label(Color32::YELLOW,issue);}
@@ -143,6 +150,12 @@ impl Preview{
                 });}
             });});
         self.open=open;
+    }
+    fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
+        let(center,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let packet=crate::depth_preview::packet(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|path.and_then(|n|self.textures.get(n)).or(self.fallback.as_ref()).map(|t|t.id()));
+        self.depth.paint(painter,rect,packet,self.wireframe);
     }
     fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let (center,diameter)=framing(bounds);
@@ -184,6 +197,9 @@ impl Preview{
                 }
             }
         }
+        self.axes(painter,rect);
+    }
+    fn axes(&self,painter:&egui::Painter,rect:Rect){
         let origin=rect.left_bottom()+Vec2::new(26.,-26.);
         for (axis,color,label) in [([1.,0.,0.],Color32::LIGHT_RED,"X"),([0.,1.,0.],Color32::LIGHT_GREEN,"Y"),([0.,0.,1.],Color32::LIGHT_BLUE,"Z")]{
             let p=self.camera.rotate(axis);
