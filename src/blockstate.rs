@@ -88,6 +88,7 @@ fn choice(v:&Value)->Choice{
     Choice{model,target,x:x.unwrap_or(0),y:y.unwrap_or(0),uvlock:uvlock.unwrap_or(false),weight:weight.unwrap_or(0),valid}
 }
 pub(crate) fn valid_variant_key(key:&str)->bool{valid_condition(&variant(key))}
+pub(crate) fn valid_multipart_condition(value:&Value)->bool{let mut budget=MAX_CONDITION_NODES;valid_condition(&multipart(value,0,&mut budget))}
 pub(crate) fn valid_model_choice(value:&Value)->bool{choice(value).valid}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Kind{Variant,Multipart}
