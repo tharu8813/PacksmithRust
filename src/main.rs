@@ -545,6 +545,10 @@ if self.state_view.open{
 }
 if let Some(i)=self.confirm_close{egui::Window::new("저장하지 않은 변경 사항").collapsible(false).show(ctx,|ui|{ui.label("편집한 파일을 저장하시겠습니까?");if matches!(&self.docs[i].content,Content::Pixel(p) if p.has_editable_layers()){ui.weak("저장하면 합성 PNG와 편집용 레이어가 함께 보존됩니다.");}ui.horizontal(|ui|{if ui.button("저장 후 닫기").clicked(){let r=self.save(i);if r.is_ok(){self.close(i);self.confirm_close=None;}self.report(r);}if ui.button("버리고 닫기").clicked(){self.close(i);self.confirm_close=None;}if ui.button("취소").clicked(){self.confirm_close=None;}});});}
 if let Some(revert_index)=self.confirm_revert{egui::Window::new("수정본 삭제 확인").collapsible(false).show(ctx,|ui|{ui.label("저장된 수정본과 현재 편집 내용을 삭제합니다. 원본 캐시는 변경하지 않습니다. PNG 버전별 레이어 백업은 프로젝트 폴더에 남습니다.");ui.horizontal(|ui|{if ui.button("삭제 / 복원").clicked(){if let Some(p)=self.project.as_ref(){let i=revert_index;let n=self.docs[i].name.clone();let r=p.revert(&n);if r.is_ok(){self.close(i);let r=self.refresh();self.report(r);}else{self.report(r);}}self.confirm_revert=None;}if ui.button("취소").clicked(){self.confirm_revert=None;}});});}
-if let Some(e)=self.error.clone(){egui::Window::new("오류 / 안내").collapsible(false).default_width(480.0).show(ctx,|ui|{ui.label(e);if ui.button("확인").clicked(){self.error=None;}});}}
+if let Some(e)=self.error.clone(){egui::Window::new("오류 / 안내").collapsible(false).default_width(480.0).show(ctx,|ui|{ui.label(e);if ui.button("확인").clicked(){self.error=None;}});}
+for (index,doc) in self.docs.iter_mut().enumerate(){
+    if Some(index)!=self.active{if let Content::Sound{preview,..}=&mut doc.content{preview.stop_playback();}}
+}
+}
 fn on_exit(&mut self,gl:Option<&eframe::glow::Context>){self.state_live.clear();self.item_live.clear();self.live.clear();if let Some(gl)=gl{self.preview.destroy_gpu(gl);self.state_view.destroy_gpu(gl);self.item_view.destroy_gpu(gl);}}
 }
