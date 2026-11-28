@@ -61,9 +61,48 @@ struct Analysis{rate:u32,wave:Wave}
 fn analyze(bytes:Vec<u8>,cancel:&AtomicBool)->Result<Analysis>{
     decode(bytes,cancel,false).map(|(a,_)|a)
 }
+// Vorbis granule positions count PCM frames per channel. The first three
+// completed packets are headers; track pages completing audio packets only.
+// Lewton 0.10.2 can miss EOS trimming when all audio fits on the first page
+// (upstream issue #106). Limit the workaround to that layout.
+#[derive(Clone,Copy,Debug)]
+struct OggTimeline{end:u64,audio_pages:usize}
+fn ogg_timeline(bytes:&[u8],cancel:&AtomicBool)->Result<OggTimeline>{
+    let mut pos=0usize;let mut serial=None;let mut seq=0u32;
+    let mut packets=0usize;let mut audio_pages=0usize;
+    while pos<bytes.len(){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let h=bytes.get(pos..pos+27).context("Truncated Ogg page header")?;
+        if &h[..4]!=b"OggS"||h[4]!=0||h[5]&!7!=0{bail!("Invalid Ogg page header");}
+        let flags=h[5];let gp=u64::from_le_bytes(h[6..14].try_into().unwrap());
+        let id=u32::from_le_bytes(h[14..18].try_into().unwrap());
+        let page=u32::from_le_bytes(h[18..22].try_into().unwrap());
+        if let Some(previous)=serial{
+            if previous!=id||flags&2!=0{bail!("Chained or multiplexed Ogg streams are not supported");}
+            if page!=seq{bail!("Nonconsecutive Ogg page sequence");}
+        }else{
+            if flags&2==0||page!=0{bail!("Missing Ogg stream beginning");}
+            serial=Some(id);
+        }
+        seq=page.wrapping_add(1);
+        let table=bytes.get(pos+27..pos+27+h[26]as usize).context("Truncated Ogg lacing table")?;
+        let size=table.iter().map(|&x|x as usize).sum::<usize>();
+        let completed=table.iter().filter(|&&x|x<255).count();
+        packets+=completed;
+        if completed>0&&packets>3{audio_pages+=1;}
+        pos+=27+table.len()+size;
+        if pos>bytes.len(){bail!("Truncated Ogg page payload");}
+        if flags&4!=0{
+            if pos!=bytes.len()||packets<=3||audio_pages==0||gp==0||gp>i64::MAX as u64{bail!("Invalid Ogg stream ending");}
+            return Ok(OggTimeline{end:gp,audio_pages});
+        }
+    }
+    bail!("Missing Ogg end-of-stream page")
+}
 fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<i16>)>{
     if bytes.len()>MAX_INPUT{bail!("OGG exceeds 32 MiB analysis limit");}
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    let timeline=ogg_timeline(&bytes,cancel)?;
     let mut reader=OggStreamReader::new(Cursor::new(bytes)).context("Invalid or unsupported Ogg Vorbis header")?;
     let rate=reader.ident_hdr.audio_sample_rate;
     let channels=reader.ident_hdr.audio_channels as usize;
@@ -72,22 +111,34 @@ fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<
     let serial=reader.stream_serial();
     let mut wave=Wave::new(channels)?;
     let mut pcm=Vec::new();
+    let mut decoded=0u64;
     for _ in 0..MAX_PACKETS{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         let packet=reader.read_dec_packet_itl().context("Vorbis packet decode failed")?;
         if reader.stream_serial()!=serial{bail!("Chained Vorbis streams are not supported");}
         let Some(packet)=packet else{
             if wave.frames==0{bail!("No audio samples");}
+            if timeline.audio_pages==1&&(wave.frames!=timeline.end||decoded.saturating_sub(timeline.end)>8192){
+                bail!("Single-page Vorbis frame mismatch: decoded {decoded}, declared {}",timeline.end);
+            }
             return Ok((Analysis{rate,wave:wave.finish()},pcm));
         };
-        wave.push(&packet,cancel)?;
+        if packet.len()%channels!=0{bail!("Incomplete interleaved frame");}
+        decoded=decoded.saturating_add((packet.len()/channels)as u64);
+        // Only discard trailing codec padding for a single audio page; never
+        // invent missing samples. Continue decoding to EOF for error detection.
+        let packet=if timeline.audio_pages==1{
+            let keep=timeline.end.saturating_sub(wave.frames).min((packet.len()/channels)as u64)as usize*channels;
+            &packet[..keep]
+        }else{&packet[..]};
+        wave.push(packet,cancel)?;
         if playback{
             let needed=pcm.len()+packet.len();
             if needed>pcm.capacity(){
                 let target=needed.max(pcm.capacity().saturating_mul(2)).min(MAX_SAMPLES as usize);
                 pcm.try_reserve_exact(target-pcm.len()).context("PCM allocation failed")?;
             }
-            pcm.extend_from_slice(&packet);
+            pcm.extend_from_slice(packet);
         }
     }
     bail!("OGG packet limit exceeded")
@@ -305,9 +356,14 @@ fn encode_snapshot(s:&Snapshot,quality:u32,cancel:&AtomicBool)->Result<Encoded>{
     }
     let bytes=encoder.finish().context("Vorbis finalization failed")?.0;
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    // The encoder starts at frame zero, so the EOS granule must be exact.
+    let timeline=ogg_timeline(&bytes,cancel)?;
+    if timeline.end!=frames{bail!("Encoded Ogg EOS granule mismatch: expected {frames}, got {}",timeline.end);}
     // Verify the finalized stream with our independent decoder, without retaining a second PCM buffer.
     let (analysis,_)=decode(bytes.clone(),cancel,false).context("Encoded OGG verification failed")?;
-    if analysis.rate!=s.analysis.rate||analysis.wave.channels!=ch||analysis.wave.frames!=frames{bail!("Encoded stream duration/channel/rate mismatch");}
+    if analysis.rate!=s.analysis.rate||analysis.wave.channels!=ch||analysis.wave.frames!=frames{
+        bail!("Encoded stream mismatch: expected {frames} frames/{ch} channels/{} Hz, got {} frames/{} channels/{} Hz",s.analysis.rate,analysis.wave.frames,analysis.wave.channels,analysis.rate);
+    }
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     Ok(Encoded{bytes,analysis,revision:s.revision,quality})
 }
@@ -790,6 +846,25 @@ mod tests{
         let s=Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate,wave:wave.finish()},revision:1};
         let e=encode_snapshot(&s,5,&AtomicBool::new(false)).unwrap();
         assert!(e.bytes.starts_with(b"OggS"));assert_eq!(e.analysis.wave.frames,frames);assert_eq!(e.analysis.wave.channels,2);assert_eq!(e.analysis.rate,rate);assert!(e.analysis.wave.peak>1000);
+    }
+    #[test]fn ogg_round_trip_odd_mono_and_multi_page_stereo(){
+        for (ch,frames) in [(1usize,511u64),(2,132301)]{
+            let rate=44100;let mut pcm=Vec::new();
+            for i in 0..frames{for c in 0..ch{
+                let t=i as f64/rate as f64;
+                pcm.push((12000.*(t*(440.+c as f64*220.)*std::f64::consts::TAU).sin())as i16);
+            }}
+            let mut wave=Wave::new(ch).unwrap();wave.push(&pcm,&AtomicBool::new(false)).unwrap();
+            let snapshot=Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate,wave:wave.finish()},revision:1};
+            let cancel=AtomicBool::new(false);
+            let e=encode_snapshot(&snapshot,5,&cancel).unwrap();
+            let timeline=ogg_timeline(&e.bytes,&cancel).unwrap();assert_eq!(timeline.end,frames);
+            if ch==1{assert_eq!(timeline.audio_pages,1);}else{assert!(timeline.audio_pages>1);}
+            let (a,decoded)=decode(e.bytes.clone(),&cancel,true).unwrap();
+            assert_eq!(a.wave.frames,frames);assert_eq!(decoded.len()as u64,frames*ch as u64);
+            assert!(ogg_timeline(&e.bytes[..e.bytes.len()-1],&cancel).is_err());
+            let mut trailing=e.bytes;trailing.push(0);assert!(ogg_timeline(&trailing,&cancel).is_err());
+        }
     }
     #[test]fn encoding_invalid_quality_and_cancelled_are_rejected(){
         let s=fixture();assert!(encode_snapshot(&s,11,&AtomicBool::new(false)).is_err());
