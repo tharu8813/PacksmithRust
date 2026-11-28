@@ -1,0 +1,3 @@
+# Model element picking
+
+Source implemented; Windows CI pending. Click selects nearest projected visible triangle, returns resolved element index and face direction; transparent pixels pass through using nearest downscaled alpha mask, cutout override uses threshold 128. Dropdown selects baked element; empty click clears. Selected triangles have amber tint and edges in both rendering paths. Selection indices belong to resolved snapshot; clear on root/project or element-array changes. Picking disabled while snapshot stale or textures uploading. Five CPU regression tests authored. No editing or persistent IDs yet. Coplanar and intersecting translucent faces can differ from visual compositing; runtime UI/GPU validation pending.

@@ -19,7 +19,11 @@ cargo test
 cargo run --release
 ```
 
-현재 배포본은 소스 미리보기입니다. 작성 환경에 rustc/cargo 및 외부 패키지 네트워크가 없어서 컴파일, 단위 테스트, Windows 실행, Mojang 서버 다운로드는 실행하지 못했습니다. EXE와 Cargo.lock은 포함되어 있지 않습니다. 처음 성공적으로 빌드한 뒤 Cargo.lock을 보존하여 재현성을 확보하세요. .github/workflows/ci.yml은 GitHub에 올린 뒤 Windows 빌드를 검사하고 산출물을 생성하기 위한 워크플로이며 실행 결과가 포함된 것은 아닙니다.
+현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #10까지 컴파일, 테스트, Release 빌드 및 EXE 산출물 업로드를 확인했습니다. 실제 Windows GUI 실행, GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다.
+
+## VS Code 개발 및 디버깅
+
+저장소 루트를 VS Code에서 열고 권장 확장 rust-analyzer 및 Microsoft C/C++를 설치합니다. 실행 및 디버그에서 **Packsmith: Debug (Windows MSVC)** 를 선택하고 F5를 누르면 Debug 빌드 후 디버거가 시작됩니다. Ctrl+Shift+B로 빌드, Tasks 메뉴에서 check/test를 실행할 수 있습니다. 자세한 설정은 [VS Code 디버깅 안내](docs/VSCODE_DEBUG.md)를 참고하세요.
 
 ## 작업 흐름
 

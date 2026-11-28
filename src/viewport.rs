@@ -86,19 +86,24 @@ pub struct Preview{
     use_depth:bool,
     blend_alpha:bool,
     alpha_modes:BTreeMap<String,crate::depth_preview::AlphaMode>,
+    alpha_masks:BTreeMap<String,crate::picking::AlphaMask>,
+    selected:Option<usize>,
+    selected_face:Option<crate::mesh::Direction>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new()}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;}
     pub fn replace(&mut self,prepared:Prepared){
-        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();
+        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();
     }
     fn upload(&mut self,ctx:&egui::Context){
         // Bound uploads per frame; request another frame for outstanding textures.
         let keys:Vec<_>=self.prepared.images.keys().take(8).cloned().collect();
         for key in keys{if let Some(image)=self.prepared.images.remove(&key){
             self.alpha_modes.insert(key.clone(),crate::depth_preview::AlphaMode::classify(&image));
+            self.alpha_masks.insert(key.clone(),crate::picking::AlphaMask::new(&image));
             let handle=ctx.load_texture(format!("preview/{key}"),image,TextureOptions::NEAREST);
             self.textures.insert(key,handle);
         }}
@@ -124,11 +129,25 @@ impl Preview{
                     ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
                 });
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
-                ui.weak("드래그: 회전 / 휠: 확대 · 축소");
+                ui.weak("클릭: 요소 선택 / 드래그: 회전 / 휠: 확대 · 축소");
+                let can_select=status.is_none()&&self.prepared.images.is_empty();
+                ui.add_enabled_ui(can_select,|ui|{
+                    let elements:BTreeSet<_>=mesh.surfaces.iter().map(|s|s.element).collect();
+                    ui.horizontal_wrapped(|ui|{
+                        let label=self.selected.map(|i|format!("요소 {}",i+1)).unwrap_or_else(||"선택 없음".into());
+                        egui::ComboBox::from_id_salt("selected_model_element").selected_text(label).show_ui(ui,|ui|{
+                            if ui.selectable_label(self.selected.is_none(),"선택 없음").clicked(){self.clear_selection();}
+                            for i in elements{if ui.selectable_label(self.selected==Some(i),format!("요소 {}",i+1)).clicked(){self.selected=Some(i);self.selected_face=None;}}
+                        });
+                        if let Some(face)=self.selected_face{ui.weak(format!("선택 면: {face:?}"));}
+                        if ui.button("선택 해제").clicked(){self.clear_selection();}
+                    });
+                });
+                if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
                 let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
-                let (rect,response)=ui.allocate_exact_size(size,egui::Sense::drag());
+                let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
                 if response.dragged_by(egui::PointerButton::Primary){
                     self.camera.orbit(ui.input(|i|i.pointer.delta()));
                     ctx.request_repaint();
@@ -136,6 +155,9 @@ impl Preview{
                 if response.hovered(){
                     let wheel=ui.input(|i|i.smooth_scroll_delta.y);
                     self.camera.zoom=(self.camera.zoom*(wheel*0.002).exp()).clamp(0.3,4.);
+                }
+                if can_select&&response.clicked_by(egui::PointerButton::Primary){
+                    if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.pick(rect,pos,mesh,bounds);}else{self.clear_selection();}
                 }
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,4.,Color32::from_rgb(15,20,28));
@@ -154,17 +176,27 @@ impl Preview{
             });});
         self.open=open;
     }
+    fn pick(&mut self,rect:Rect,pos:Pos2,mesh:&Mesh,bounds:([f32;3],[f32;3])){
+        let(center,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let gpu=self.use_depth&&self.depth.error().is_none();
+        let hit=crate::picking::pick(mesh,[(pos.x-rect.center().x)/scale,(rect.center().y-pos.y)/scale],|p|self.camera.rotate(std::array::from_fn(|k|p[k]-center[k])),|n|self.camera.rotate(n),self.two_sided,|path,uv|{
+            let alpha=path.and_then(|n|self.alpha_masks.get(n)).map_or(255,|m|m.sample(uv));
+            if gpu&&!self.blend_alpha{alpha>=128}else{alpha>0}
+        });
+        self.selected=hit.map(|h|h.element);self.selected_face=hit.map(|h|h.direction);
+    }
     fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
-        let packet=crate::depth_preview::packet(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
+        let packet=crate::depth_preview::packet_selected(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
             use crate::depth_preview::AlphaMode;
             if let Some((name,t))=path.and_then(|n|self.textures.get(n).map(|t|(n,t))){
                 let mode=self.alpha_modes.get(name).copied().unwrap_or(AlphaMode::Opaque);
                 return Some((t.id(),if self.blend_alpha{mode}else{AlphaMode::Cutout}));
             }
             self.fallback.as_ref().map(|t|(t.id(),AlphaMode::Opaque))
-        });
+        },self.selected);
         self.depth.paint(painter,rect,packet,self.wireframe);
     }
     fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
@@ -192,7 +224,7 @@ impl Preview{
             let tex=s.texture.as_ref().and_then(|n|self.textures.get(n)).or(self.fallback.as_ref());
             let Some(tex)=tex else{continue;};
             let intensity=if self.unlit||!s.shade{1.}else{(0.55+0.45*(normal[0]*0.3+normal[1]*0.7+normal[2]*0.6).abs()).clamp(0.,1.)};
-            let tint=Color32::from_gray((intensity*255.)as u8);
+            let tint=if self.selected==Some(s.element){Color32::from_rgb((intensity*255.)as u8,(intensity*200.)as u8,(intensity*100.)as u8)}else{Color32::from_gray((intensity*255.)as u8)};
             let mut draw=egui::Mesh::with_texture(tex.id());
             for &index in indices{
                 let j=index as usize;
@@ -201,9 +233,9 @@ impl Preview{
             }
             draw.indices.extend(0u32..6);
             painter.add(egui::Shape::mesh(draw));
-            if self.wireframe{
+            if self.wireframe||self.selected==Some(s.element){
                 for triangle in indices.chunks_exact(3){
-                    for k in 0..3{painter.line_segment([projected[triangle[k]as usize].0,projected[triangle[(k+1)%3]as usize].0],egui::Stroke::new(1.,Color32::from_white_alpha(145)));}
+                    for k in 0..3{painter.line_segment([projected[triangle[k]as usize].0,projected[triangle[(k+1)%3]as usize].0],egui::Stroke::new(1.,if self.selected==Some(s.element){Color32::from_rgb(255,195,60)}else{Color32::from_white_alpha(145)}));}
                 }
             }
         }

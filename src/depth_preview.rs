@@ -4,7 +4,7 @@ use crate::mesh::Mesh;
 use eframe::{egui,egui_glow,glow::{self,HasContext}};
 use std::sync::{Arc,Mutex};
 
-const STRIDE:usize=9;
+const STRIDE:usize=10;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub enum AlphaMode{Opaque,Cutout,Translucent}
 impl AlphaMode{
@@ -38,6 +38,9 @@ impl Packet{
 }
 pub fn packet(mesh:&Mesh,center:[f32;3],diameter:f32,scale:[f32;2],rotate:impl Fn([f32;3])->[f32;3],
     two_sided:bool,unlit:bool,texture:impl Fn(Option<&str>)->Option<(egui::TextureId,AlphaMode)>)->Packet{
+    packet_selected(mesh,center,diameter,scale,rotate,two_sided,unlit,texture,None)
+}
+pub fn packet_selected(mesh:&Mesh,center:[f32;3],diameter:f32,scale:[f32;2],rotate:impl Fn([f32;3])->[f32;3],two_sided:bool,unlit:bool,texture:impl Fn(Option<&str>)->Option<(egui::TextureId,AlphaMode)>,selected:Option<usize>)->Packet{
     let mut grouped=std::collections::BTreeMap::<(egui::TextureId,Pass),Vec<f32>>::new();
     // Triangle-level sorting rather than texture grouping for the blended pass.
     let mut translucent:Vec<(f32,egui::TextureId,[f32;STRIDE*3])>=Vec::new();
@@ -57,7 +60,7 @@ pub fn packet(mesh:&Mesh,center:[f32;3],diameter:f32,scale:[f32;2],rotate:impl F
                 let p=rotate(std::array::from_fn(|k|v.position[k]-center[k]));
                 let mut bary=[0.;3];bary[i]=1.;
                 data[i*STRIDE..(i+1)*STRIDE].copy_from_slice(&[p[0]*scale[0],p[1]*scale[1],-p[2]/diameter,
-                    v.uv[0].clamp(0.,1.),v.uv[1].clamp(0.,1.),shade,bary[0],bary[1],bary[2]]);
+                    v.uv[0].clamp(0.,1.),v.uv[1].clamp(0.,1.),shade,bary[0],bary[1],bary[2],if selected==Some(surface.element){1.}else{0.}]);
             }
             dst.extend_from_slice(&data);
             if mode==AlphaMode::Translucent{
@@ -78,15 +81,18 @@ layout(location=0) in vec3 pos;
 layout(location=1) in vec2 uv;
 layout(location=2) in float shade;
 layout(location=3) in vec3 bary;
+layout(location=4) in float selected;
 out vec2 v_uv;
 out float v_shade;
 out vec3 v_bary;
-void main(){gl_Position=vec4(pos,1.0);v_uv=uv;v_shade=shade;v_bary=bary;}
+out float v_selected;
+void main(){gl_Position=vec4(pos,1.0);v_uv=uv;v_shade=shade;v_bary=bary;v_selected=selected;}
 "#;
 const FRAGMENT:&str=r#"
 in vec2 v_uv;
 in float v_shade;
 in vec3 v_bary;
+in float v_selected;
 uniform sampler2D tex;
 uniform int wire;
 uniform int alpha_pass;
@@ -98,10 +104,11 @@ void main(){
     if(alpha_pass==2 && (t.a<=0.0 || t.a>=0.999)) discard;
     float alpha=alpha_pass==2?t.a:1.0;
     vec3 rgb=clamp(t.rgb/max(t.a,0.001),0.0,1.0)*v_shade;
-    if(wire!=0){
+    if(v_selected>0.5){rgb=mix(rgb,vec3(1.0,0.65,0.12),0.36);}
+    if(wire!=0||v_selected>0.5){
         vec3 d=smoothstep(vec3(0.0),max(fwidth(v_bary)*1.3,vec3(0.00001)),v_bary);
         float edge=1.0-min(min(d.x,d.y),d.z);
-        rgb=mix(rgb,vec3(0.85,0.96,1.0),edge*0.85);
+        rgb=mix(rgb,v_selected>0.5?vec3(1.0,0.72,0.2):vec3(0.85,0.96,1.0),edge*0.85);
     }
     color=vec4(rgb*alpha,alpha);
 }
@@ -133,7 +140,7 @@ impl Gpu{
         let vao=match gl.create_vertex_array(){Ok(x)=>x,Err(e)=>{gl.delete_program(program);return Err(e)}};
         let vbo=match gl.create_buffer(){Ok(x)=>x,Err(e)=>{gl.delete_vertex_array(vao);gl.delete_program(program);return Err(e)}};
         gl.bind_vertex_array(Some(vao));gl.bind_buffer(glow::ARRAY_BUFFER,Some(vbo));
-        for (loc,n,offset) in [(0,3,0),(1,2,12),(2,1,20),(3,3,24)]{
+        for (loc,n,offset) in [(0,3,0),(1,2,12),(2,1,20),(3,3,24),(4,1,36)]{
             gl.enable_vertex_attrib_array(loc);
             gl.vertex_attrib_pointer_f32(loc,n,glow::FLOAT,false,(STRIDE*4)as i32,offset);
         }
@@ -262,5 +269,11 @@ mod tests{
         let far=p.data[p.batches[2].first as usize*STRIDE+2];
         let near=p.data[p.batches[3].first as usize*STRIDE+2];
         assert!(far>near);
+    }
+
+    #[test]fn selected_element_flag_is_per_vertex(){
+        let p=packet_selected(&fixture(),[0.;3],1.,[1.;2],|x|x,false,true,|_|Some((egui::TextureId::Managed(0),AlphaMode::Opaque)),Some(1));
+        assert!(p.data.chunks_exact(STRIDE).take(6).all(|v|v[9]==0.));
+        assert!(p.data.chunks_exact(STRIDE).skip(6).all(|v|v[9]==1.));
     }
 }

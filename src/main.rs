@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -186,6 +186,7 @@ fn tick_preview(&mut self,ctx:&egui::Context){
     if let Some(result)=self.live.poll(){
         match result{
             Ok(output)=>{
+                if self.resolved_model.as_ref().is_some_and(|(name,old,_)|name!=&output.name||old.elements!=output.model.elements){self.preview.clear_selection();}
                 self.preview.replace(output.prepared);
                 self.resolved_model=Some((output.name,output.model,output.mesh));
             },
