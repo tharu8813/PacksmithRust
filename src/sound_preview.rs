@@ -10,9 +10,9 @@ const MAX_PACKETS:usize=1_000_000;
 const MAX_BINS:usize=2048;
 const MAX_CHANNELS:usize=8;
 static WORKER:AtomicBool=AtomicBool::new(false);
-struct Lease;
+pub(crate) struct Lease;
 impl Lease{
-    fn acquire()->Option<Self>{WORKER.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|Self)}
+    pub(crate) fn acquire()->Option<Self>{WORKER.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|Self)}
 }
 impl Drop for Lease{fn drop(&mut self){WORKER.store(false,Ordering::Release);}}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
@@ -142,6 +142,10 @@ fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<
         }
     }
     bail!("OGG packet limit exceeded")
+}
+pub(crate) fn decode_for_event(bytes:Vec<u8>,cancel:&AtomicBool)->Result<(u16,u32,Vec<i16>)>{
+    let (a,pcm)=decode(bytes,cancel,true)?;
+    Ok((a.wave.channels as u16,a.rate,pcm))
 }
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 enum LoopMode{#[default] Off,Full,Region}

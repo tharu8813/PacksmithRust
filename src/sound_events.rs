@@ -4,7 +4,7 @@ use crate::catalog::Entry;
 use eframe::egui::{self,Ui,Color32};
 use serde_json::{Value,Map,json};
 const PAGE:usize=32;
-fn namespace(name:&str)->Option<&str>{
+pub(crate) fn namespace(name:&str)->Option<&str>{
     let rest=name.strip_prefix("assets/")?;
     let (ns,file)=rest.split_once('/')?;
     (file=="sounds.json"&&valid_ns(ns)).then_some(ns)
@@ -14,11 +14,11 @@ fn valid_ns(s:&str)->bool{!s.is_empty()&&s.bytes().all(|b|b.is_ascii_lowercase()
 fn valid_path(s:&str)->bool{
     !s.is_empty()&&s.split('/').all(|part|!part.is_empty()&&part!="."&&part!=".."&&part.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)))
 }
-fn id_parts(s:&str)->Option<(&str,&str)>{
+pub(crate) fn id_parts(s:&str)->Option<(&str,&str)>{
     let (ns,path)=s.split_once(':').unwrap_or(("minecraft",s));
     (valid_ns(ns)&&valid_path(path)).then_some((ns,path))
 }
-fn sound_path(id:&str)->Option<String>{let (ns,path)=id_parts(id)?;Some(format!("assets/{ns}/sounds/{path}.ogg"))}
+pub(crate) fn sound_path(id:&str)->Option<String>{let (ns,path)=id_parts(id)?;Some(format!("assets/{ns}/sounds/{path}.ogg"))}
 fn sound_id(path:&str)->Option<String>{
     let (ns,rest)=path.strip_prefix("assets/")?.split_once('/')?;
     let path=rest.strip_prefix("sounds/")?.strip_suffix(".ogg")?;
@@ -141,7 +141,7 @@ fn entry_ui(ui:&mut Ui,v:&mut Value,ns:&str,event_keys:&[String],entries:&[Entry
         boolean(ui,m,"stream","스트리밍");boolean(ui,m,"preload","미리 로드");
     }
 }
-pub fn show(ui:&mut Ui,file:&str,value:&mut Value,entries:&[Entry],go:&mut Option<String>){
+pub fn show(ui:&mut Ui,file:&str,value:&mut Value,entries:&[Entry],go:&mut Option<String>,selected_out:&mut Option<String>){
     let Some(ns)=namespace(file)else{return;};
     ui.strong("사운드 이벤트 편집기");
     ui.weak(format!("네임스페이스 {ns} · 리소스 ID의 기본 네임스페이스는 minecraft"));
@@ -218,7 +218,8 @@ pub fn show(ui:&mut Ui,file:&str,value:&mut Value,entries:&[Entry],go:&mut Optio
         if sounds.is_empty(){ui.weak("사운드 없음");}
     });
     if remove{root.shift_remove(&selected);ui.ctx().data_mut(|d|d.insert_temp(selected_id,String::new()));}
-    else if let Some(new)=rename{if rename_event(root,&selected,&new){ui.ctx().data_mut(|d|d.insert_temp(selected_id,new));}}
+    else if let Some(new)=rename{if rename_event(root,&selected,&new){ui.ctx().data_mut(|d|d.insert_temp(selected_id,new.clone()));*selected_out=Some(new);}else{*selected_out=Some(selected);}}
+    else{*selected_out=Some(selected);}
 }
 #[cfg(test)]
 mod tests{
