@@ -1,5 +1,4 @@
-//! Interactive orthographic preview: CPU camera/projection and painter ordering,
-//! with textured triangles rasterized by the existing egui/Glow renderer.
+//! Model workbench with orthographic camera, Glow depth rendering and a painter fallback.
 use crate::{core::Project,mesh::Mesh};
 use anyhow::{bail,Result};
 use eframe::egui::{self,Color32,ColorImage,Pos2,Rect,TextureHandle,TextureOptions,Vec2};
@@ -78,6 +77,21 @@ enum Tool{#[default] Move,Resize,Rotate}
 #[derive(Clone,Copy,Debug)]
 struct RingDrag{last:f64,raw:f64}
 const RING_RADIUS:f32=52.;
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+enum Inspector{#[default] Elements,Transform,Uv,Faces}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+enum CompactPane{#[default] Viewport,Inspector}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum DocumentAction{Save,Undo,Redo}
+#[derive(Default)]
+pub struct WorkbenchAction{pub edit:Option<crate::element_edit::Action>,pub document:Option<DocumentAction>}
+/// Keep both columns usable. Smaller workspaces switch to a tabbed layout.
+fn split_width(width:f32,gap:f32,requested:f32)->Option<(f32,f32)>{
+    let usable=width-gap;
+    if !usable.is_finite()||usable<660.{return None;}
+    let inspector=requested.clamp(300.,(usable-360.).min(520.));
+    Some((usable-inspector,inspector))
+}
 pub struct Preview{
     pub open:bool,
     camera:Camera,
@@ -106,10 +120,13 @@ pub struct Preview{
     faces:crate::face_edit::Panel,
     add_browser:crate::texture_browser::Browser,
     uv_browser:crate::texture_browser::Browser,
+    inspector:Inspector,
+    compact:CompactPane,
+    inspector_width:f32,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default()}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.}}}
 impl Preview{
-    pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
+    pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;self.faces=Default::default();}
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
@@ -133,37 +150,136 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool,source:&mut crate::texture_browser::Source<'_>)->Option<crate::element_edit::Action>{
-        if !self.open{return None;}
+    fn has_dirty_draft(&self)->bool{
+        self.draft.as_ref().is_some_and(|d|!d.command().is_ok_and(|c|c.expected==c.replacement))||self.uv.as_ref().is_some_and(|d|d.dirty())
+    }
+    fn sync_draft(&mut self,editable:Option<&[serde_json::Value]>){
+        let current=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|v|(i,v)));
+        let Some((i,value))=current else{self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.uv=None;return;};
+        if !self.draft.as_ref().is_some_and(|d|d.index==i&&d.expected==*value){
+            self.draft=crate::element_edit::Draft::new(i,value).ok();self.move_axis=None;self.captured_axis=None;self.ring_drag=None;
+        }
+        if self.uv.as_ref().is_some_and(|d|d.index!=i||d.expected!=*value){self.uv=None;}
+    }
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool,source:&mut crate::texture_browser::Source<'_>,history:(bool,bool,bool))->WorkbenchAction{
+        if !self.open{return WorkbenchAction::default();}
         let mut command=None;
         let mut list_command=None;
+        let mut document=None;
         self.upload(ctx);
         let mut open=self.open;
-        egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport"))
-            .open(&mut open).default_size([620.,510.]).min_width(340.).resizable(true)
+        egui::Window::new("3D 모델 작업 공간").id(egui::Id::new("model_viewport"))
+            .open(&mut open).default_size([1050.,680.]).min_width(340.).resizable(true)
             .show(ctx,|ui|{ui.add_enabled_ui(enabled,|ui|{
-                ui.weak(name);if let Some(status)=status{ui.colored_label(Color32::YELLOW,status);}else{ui.weak("자동 갱신 활성화");}
+                ui.horizontal_wrapped(|ui|{
+                    ui.strong("모델 편집");
+                    ui.label(name).on_hover_text(name);
+                });
+                let can_select=status.is_none()&&self.prepared.images.is_empty();
+                if let Some(status)=status{ui.colored_label(Color32::YELLOW,status);}else{ui.weak(if editable.is_some(){"자동 갱신 · 로컬 편집"}else{"자동 갱신 · 읽기 전용"});}
+                if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
+                if !self.prepared.images.is_empty(){ui.weak("텍스처 업로드 중…");}
+                // Do not silently throw away drafts while changing panels or undoing history.
+                if can_select{self.sync_draft(editable);}
+                let dirty=self.has_dirty_draft();
+                ui.horizontal_wrapped(|ui|{
+                    let history_enabled=can_select&&!dirty;
+                    if ui.add_enabled(history_enabled&&history.0,egui::Button::new("모델 저장")).clicked(){document=Some(DocumentAction::Save);}
+                    if ui.add_enabled(history_enabled&&history.1,egui::Button::new("실행 취소")).clicked(){document=Some(DocumentAction::Undo);}
+                    if ui.add_enabled(history_enabled&&history.2,egui::Button::new("다시 실행")).clicked(){document=Some(DocumentAction::Redo);}
+                    if dirty{
+                        ui.colored_label(Color32::YELLOW,"적용되지 않은 초안");
+                        if ui.button("초안 편집으로").clicked(){
+                            self.inspector=if self.uv.as_ref().is_some_and(|d|d.dirty()){Inspector::Uv}else{Inspector::Transform};
+                            self.compact=CompactPane::Inspector;
+                        }
+                        if ui.button("초안 버리기").clicked(){self.draft=None;self.uv=None;self.captured_axis=None;self.ring_drag=None;self.sync_draft(editable);}
+                    }
+                });
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                     ui.checkbox(&mut self.wireframe,"와이어프레임");
                     ui.checkbox(&mut self.two_sided,"양면");
-                    ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
+                    ui.checkbox(&mut self.unlit,"조명 끄기");
+                    ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
+                    ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
+                    ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 });
-                ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
-                ui.weak("클릭: 요소 선택 / 핸들 드래그: 변환 / 빈 곳 드래그: 카메라 / 휠: 확대");
-                let can_select=status.is_none()&&self.prepared.images.is_empty();
-                self.elements_ui(ui,&resolved.elements,editable,has_parent,can_select&&enabled,&mut list_command,source);
-                if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
-                let uv_dirty=self.uv.as_ref().is_some_and(|d|d.dirty());
-                self.transform_ui(ui,editable,can_select&&enabled&&!uv_dirty,&mut command);
-                self.uv_ui(ui,editable,resolved,can_select&&enabled,&mut command,source);
-                let clean=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement))&&!self.uv.as_ref().is_some_and(|d|d.dirty());
-                if let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e))){
-                    self.faces.show(ui,index,element,can_select&&enabled&&clean,&mut command,source);
-                }else{self.faces=Default::default();}
-                if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
-                if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
-                let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
+                ui.separator();
+                let gap=ui.spacing().item_spacing.x;
+                if split_width(ui.available_width(),gap*2.+8.,self.inspector_width).is_some(){
+                    ui.horizontal(|ui|{
+                        ui.label("속성 패널 너비");
+                        let max=(ui.available_width()-360.).clamp(300.,520.);
+                        ui.add(egui::Slider::new(&mut self.inspector_width,300.0..=max).suffix(" px"));
+                    });
+                    let (view_width,inspector_width)=split_width(ui.available_width(),gap*2.+8.,self.inspector_width).unwrap();
+                    let height=(ui.available_height()-54.).clamp(240.,1000.);
+                    ui.horizontal_top(|ui|{
+                        ui.allocate_ui_with_layout(Vec2::new(view_width,height),egui::Layout::top_down(egui::Align::Min),|ui|{
+                            ui.set_width(view_width);
+                            ui.set_height(height);
+                            self.viewport_ui(ui,mesh,can_select,enabled);
+                        });
+                        // Explicit divider; independent clipping/scrolling in inspector.
+                        let (line,_)=ui.allocate_exact_size(Vec2::new(8.,height),egui::Sense::hover());
+                        ui.painter().vline(line.center().x,line.y_range(),egui::Stroke::new(1.,ui.visuals().widgets.noninteractive.bg_stroke.color));
+                        ui.allocate_ui_with_layout(Vec2::new(inspector_width,height),egui::Layout::top_down(egui::Align::Min),|ui|{
+                            ui.set_width(inspector_width);
+                            ui.set_height(height);
+                            self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command);
+                        });
+                    });
+                }else{
+                    ui.horizontal(|ui|{
+                        ui.selectable_value(&mut self.compact,CompactPane::Viewport,"3D 뷰포트");
+                        ui.selectable_value(&mut self.compact,CompactPane::Inspector,"속성 패널");
+                    });
+                    match self.compact{
+                        CompactPane::Viewport=>self.viewport_ui(ui,mesh,can_select,enabled),
+                        CompactPane::Inspector=>self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command),
+                    }
+                }
+                if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
+                else{ui.weak(if self.use_depth{if self.blend_alpha{"GPU 깊이 테스트 · 반투명 혼합"}else{"GPU 깊이 테스트 · 컷아웃"}}else{"기존 면 정렬 방식 · 정확도 제한"});}
+                if !self.prepared.issues.is_empty(){ui.collapsing(format!("텍스처 안내 {}건",self.prepared.issues.len()),|ui|{
+                    egui::ScrollArea::vertical().id_salt("preview_issues").max_height(100.).show(ui,|ui|{
+                        for issue in &self.prepared.issues{ui.colored_label(Color32::YELLOW,issue);}
+                    });
+                });}
+            });});
+        // Closing this floating workspace does not commit an unapplied draft.
+        self.open=open;
+        WorkbenchAction{edit:list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform)),document}
+    }
+    fn inspector_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool,enabled:bool,source:&mut crate::texture_browser::Source<'_>,command:&mut Option<crate::element_edit::Command>,list_command:&mut Option<crate::element_edit::ListCommand>){
+        ui.horizontal_wrapped(|ui|{
+            ui.selectable_value(&mut self.inspector,Inspector::Elements,"요소");
+            ui.selectable_value(&mut self.inspector,Inspector::Transform,"변환");
+            ui.selectable_value(&mut self.inspector,Inspector::Uv,"UV");
+            ui.selectable_value(&mut self.inspector,Inspector::Faces,"면 관리");
+        });
+        ui.weak(self.selected.map(|i|format!("선택: 요소 {}",i+1)).unwrap_or_else(||"선택 없음".into()));
+        let height=(ui.available_height()-4.).clamp(100.,1000.);
+        egui::ScrollArea::vertical().id_salt(("model_inspector",self.inspector as u8)).max_height(height).auto_shrink([false,false]).show(ui,|ui|{
+            match self.inspector{
+                Inspector::Elements=>self.elements_ui(ui,&resolved.elements,editable,has_parent,enabled,list_command,source),
+                Inspector::Transform=>self.transform_ui(ui,editable,enabled&&!self.uv.as_ref().is_some_and(|d|d.dirty()),command),
+                Inspector::Uv=>self.uv_ui(ui,editable,resolved,enabled,command,source),
+                Inspector::Faces=>{
+                    let clean=!self.has_dirty_draft();
+                    if let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e))){
+                        self.faces.show(ui,index,element,enabled&&clean,command,source);
+                    }else{ui.weak("편집할 로컬 요소를 선택하세요.");}
+                }
+            }
+        });
+    }
+    fn viewport_ui(&mut self,ui:&mut egui::Ui,mesh:&Mesh,can_select:bool,enabled:bool){
+        let ctx=ui.ctx().clone();
+        let uv_dirty=self.uv.as_ref().is_some_and(|d|d.dirty());
+        ui.weak("클릭: 선택 · 드래그: 변환/카메라 · 휠: 확대");
+                let size=Vec2::new(ui.available_width().max(1.),ui.available_height().clamp(120.,1200.));
                 let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
                 if !can_select||!enabled||self.draft.is_none(){self.captured_axis=None;self.ring_drag=None;}
                 if can_select&&enabled&&!uv_dirty&&response.is_pointer_button_down_on()&&ui.input(|i|i.pointer.button_pressed(egui::PointerButton::Primary)){
@@ -193,7 +309,7 @@ impl Preview{
                     let wheel=ui.input(|i|i.smooth_scroll_delta.y);
                     self.camera.zoom=(self.camera.zoom*(wheel*0.002).exp()).clamp(0.3,4.);
                 }
-                if can_select&&self.captured_axis.is_none()&&self.ring_drag.is_none()&&(self.tool!=Tool::Move||self.move_axis.is_none())&&response.clicked_by(egui::PointerButton::Primary){
+                if can_select&&!self.has_dirty_draft()&&self.captured_axis.is_none()&&self.ring_drag.is_none()&&(self.tool!=Tool::Move||self.move_axis.is_none())&&response.clicked_by(egui::PointerButton::Primary){
                     if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.pick(rect,pos,mesh,bounds);}else{self.clear_selection();}
                 }
                 if !ui.input(|i|i.pointer.button_down(egui::PointerButton::Primary)){self.captured_axis=None;self.ring_drag=None;}
@@ -202,37 +318,27 @@ impl Preview{
                 if let Some(bounds)=mesh.bounds{
                     if self.use_depth&&self.depth.error().is_none(){self.paint_depth(&painter,rect,mesh,bounds);self.axes(&painter,rect);}
                     else{self.paint(&painter,rect,mesh,bounds);}
-                    if can_select{self.draw_transform(&painter,rect,mesh,bounds);}
+                    if can_select&&!uv_dirty{self.draw_transform(&painter,rect,mesh,bounds);}
                 }
                 else{painter.text(rect.center(),egui::Align2::CENTER_CENTER,"표시할 모델 기하가 없습니다.",egui::FontId::proportional(14.),Color32::LIGHT_GRAY);}
-                if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
-                if self.use_depth&&self.depth.error().is_none(){ui.weak(if self.blend_alpha{"GPU 깊이 테스트 · 반투명 삼각형 정렬"}else{"GPU 깊이 테스트 · 알파 컷아웃"});}else{ui.weak("기존 면 정렬 방식 · 겹침 및 반투명 정확도 제한");}
-                if !self.prepared.issues.is_empty(){ui.collapsing(format!("텍스처 안내 {}건",self.prepared.issues.len()),|ui|{
-                    egui::ScrollArea::vertical().id_salt("preview_issues").max_height(100.).show(ui,|ui|{
-                        for issue in &self.prepared.issues{ui.colored_label(Color32::YELLOW,issue);}
-                    });
-                });}
-            });});
-        self.open=open;
-        list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform))
     }
 
     fn elements_ui(&mut self,ui:&mut egui::Ui,resolved:&[serde_json::Value],editable:Option<&[serde_json::Value]>,has_parent:bool,enabled:bool,command:&mut Option<crate::element_edit::ListCommand>,source:&mut crate::texture_browser::Source<'_>){
         use crate::element_edit::{ListCommand,ListOp,MAX_EDIT_ELEMENTS,element_label};
         if self.selected.is_some_and(|i|i>=resolved.len()){self.clear_selection();}
-        ui.collapsing(format!("모델 요소 ({})",resolved.len()),|ui|{
+        egui::CollapsingHeader::new(format!("모델 요소 ({})",resolved.len())).default_open(true).show(ui,|ui|{
             ui.add_enabled_ui(enabled,|ui|{
                 if editable.is_none(){ui.weak("상속된 요소 / 읽기 전용");}
                 egui::ScrollArea::vertical().id_salt("model_elements").max_height(132.).show_rows(ui,22.,resolved.len(),|ui,range|{
                     for i in range{
-                        if ui.selectable_label(self.selected==Some(i),element_label(i,&resolved[i])).clicked(){
+                        if ui.add_enabled(!self.has_dirty_draft(),egui::SelectableLabel::new(self.selected==Some(i),element_label(i,&resolved[i]))).clicked(){
                             self.clear_selection();self.selected=Some(i);
                         }
                     }
                 });
                 ui.horizontal_wrapped(|ui|{
                     if let Some(face)=self.selected_face{ui.weak(format!("선택 면: {face:?}"));}
-                    if ui.button("선택 해제").clicked(){self.clear_selection();}
+                    if ui.add_enabled(!self.has_dirty_draft(),egui::Button::new("선택 해제")).clicked(){self.clear_selection();}
                 });
                 let Some(local)=editable else{self.delete_confirm=None;return;};
                 let clean_draft=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement))&&!self.uv.as_ref().is_some_and(|d|d.dirty());
@@ -366,7 +472,7 @@ impl Preview{
             self.uv=Draft::new(index,element,preferred).ok();
         }
         let transform_dirty=self.draft.as_ref().is_some_and(|d|!d.command().is_ok_and(|c|c.expected==c.replacement));
-        ui.collapsing("면 / UV 편집기",|ui|{
+        egui::CollapsingHeader::new("면 / UV 편집기").default_open(true).show(ui,|ui|{
             if transform_dirty{ui.weak("변환 초안을 먼저 적용하거나 초기화하세요.");}
             ui.add_enabled_ui(enabled&&!transform_dirty,|ui|{
                 let mut face=self.uv.as_ref().map(|d|d.face.clone()).unwrap_or_else(||preferred.into());
@@ -527,7 +633,7 @@ impl Preview{
             if gpu&&!self.blend_alpha{alpha>=128}else{alpha>0}
         });
         let selection=hit.map(|h|h.element);let face=hit.map(|h|h.direction);
-        if self.selected!=selection||self.selected_face!=face{self.uv=None;}
+        if self.selected!=selection{self.clear_selection();}else if self.selected_face!=face{self.uv=None;}
         self.selected=selection;self.selected_face=face;
     }
     fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
@@ -618,5 +724,16 @@ mod tests{
         let t=tempfile::tempdir().unwrap();let p=t.path().join("test.png");
         std::fs::write(&p,b"not png").unwrap();assert!(decode(&p).is_err());
         image::RgbaImage::new(MAX_SOURCE_SIDE+1,1).save(&p).unwrap();assert!(decode(&p).is_err());
+    }
+
+    #[test]fn workbench_split_keeps_minimum_view_and_inspector(){
+        assert!(split_width(660.,16.,360.).is_none());
+        assert_eq!(split_width(676.,16.,500.),Some((360.,300.)));
+        assert_eq!(split_width(1000.,16.,360.),Some((624.,360.)));
+        assert_eq!(split_width(1400.,16.,1000.),Some((864.,520.)));
+    }
+    #[test]fn clearing_model_keeps_layout_width_but_not_drafts(){
+        let mut p=Preview::default();p.inspector_width=410.;p.selected=Some(7);p.open=true;
+        p.clear();assert_eq!(p.inspector_width,410.);assert_eq!(p.selected,None);assert!(!p.open);
     }
 }

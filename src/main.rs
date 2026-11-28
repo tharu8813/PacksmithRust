@@ -215,10 +215,10 @@ fn tick_preview(&mut self,ctx:&egui::Context){
 
 fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, request:&mut Option<String>){
     ui.collapsing("모델 상속 / 최종 텍스처",|ui|{
-        if ui.button("모델 분석 / 3D 미리보기 생성").clicked(){*request=Some(name.into());}
+        if ui.button("모델 분석 / 3D 작업 공간 열기").clicked(){*request=Some(name.into());}
         if let Some((root,m,baked))=&self.resolved_model {
             if root!=name{return;}
-            if ui.button("3D 미리보기 열기").clicked(){*request=Some(name.into());}
+            if ui.button("3D 작업 공간 열기").clicked(){*request=Some(name.into());}
             ui.weak("분석 스냅샷 · 자동 갱신 시 열린 수정본 우선");
             if !m.complete {ui.colored_label(Color32::YELLOW,"일부 부모를 해석하지 못했습니다.");}
             if let Some(b)=&m.builtin{ui.label(format!("내장 모델: {b} (기하 생성 미지원)"));}
@@ -284,8 +284,11 @@ if let Some((name,resolved,baked))=&self.resolved_model{
     let edit=if resolved.builtin.is_none(){root_value.and_then(|value|element_edit::editable(value,&resolved.elements))}else{None};
     let has_parent=root_value.is_some_and(|value|value.get("parent").is_some());
     let mut texture_source=texture_browser::Source{entries:&self.entries,project:self.project.as_ref(),thumbs:&mut self.thumbs,aliases:&resolved.textures};
-    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit,resolved,has_parent,&mut texture_source);
-    if let Some(command)=command{
+    let history=self.docs.iter().find(|d|d.name==*name).map(|d|match &d.content{
+        Content::Json{undo,redo,..}=>(d.dirty(),!undo.is_empty(),!redo.is_empty()),_=>(false,false,false)
+    }).unwrap_or_default();
+    let action=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit,resolved,has_parent,&mut texture_source,history);
+    if let Some(command)=action.edit{
         let name=name.clone();
         let result=(||->Result<()>{
             if self.live.status().is_some()||self.live.root.as_deref()!=Some(name.as_str()){anyhow::bail!("Preview is stale");}
@@ -315,9 +318,28 @@ if let Some((name,resolved,baked))=&self.resolved_model{
             Ok(())
         })();
         self.report(result);
+    }else if let Some(action)=action.document{
+        let name=name.clone();
+        let result=(||->Result<()>{
+            if self.live.status().is_some()||self.live.root.as_deref()!=Some(name.as_str()){anyhow::bail!("Preview is stale");}
+            let i=self.docs.iter().position(|d|d.name==name).context("Model tab is closed")?;
+            if action==viewport::DocumentAction::Save{return self.save(i);}
+            let Content::Json{value,undo,redo}=&mut self.docs[i].content else{anyhow::bail!("Not a model document");};
+            let changed=match action{
+                viewport::DocumentAction::Undo=>if let Some(old)=undo.pop(){redo.push(std::mem::replace(value,old));true}else{false},
+                viewport::DocumentAction::Redo=>if let Some(next)=redo.pop(){undo.push(std::mem::replace(value,next));true}else{false},
+                viewport::DocumentAction::Save=>false,
+            };
+            if changed{
+                self.preview.clear_selection();self.reference_graph=None;self.live.invalidate();
+                self.status="모델 편집 기록 갱신".into();ctx.request_repaint();
+            }
+            Ok(())
+        })();
+        self.report(result);
     }
 }else if self.preview.open{
-let mut open=true;egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport")).open(&mut open).show(ctx,|ui|{ui.label(self.live.status().unwrap_or("모델 준비 중…"));});self.preview.open=open;}
+let mut open=true;egui::Window::new("3D 모델 작업 공간").id(egui::Id::new("model_viewport")).open(&mut open).show(ctx,|ui|{ui.label(self.live.status().unwrap_or("모델 준비 중…"));});self.preview.open=open;}
 if let Some(i)=self.confirm_close{egui::Window::new("저장하지 않은 변경 사항").collapsible(false).show(ctx,|ui|{ui.label("편집한 파일을 저장하시겠습니까?");ui.horizontal(|ui|{if ui.button("저장 후 닫기").clicked(){let r=self.save(i);if r.is_ok(){self.close(i);self.confirm_close=None;}self.report(r);}if ui.button("버리고 닫기").clicked(){self.close(i);self.confirm_close=None;}if ui.button("취소").clicked(){self.confirm_close=None;}});});}
 if let Some(revert_index)=self.confirm_revert{egui::Window::new("수정본 삭제 확인").collapsible(false).show(ctx,|ui|{ui.label("저장된 수정본과 현재 편집 내용을 삭제합니다. 원본 캐시는 변경하지 않습니다.");ui.horizontal(|ui|{if ui.button("삭제 / 복원").clicked(){if let Some(p)=self.project.as_ref(){let i=revert_index;let n=self.docs[i].name.clone();let r=p.revert(&n);if r.is_ok(){self.close(i);let r=self.refresh();self.report(r);}else{self.report(r);}}self.confirm_revert=None;}if ui.button("취소").clicked(){self.confirm_revert=None;}});});}
 if let Some(e)=self.error.clone(){egui::Window::new("오류 / 안내").collapsible(false).default_width(480.0).show(ctx,|ui|{ui.label(e);if ui.button("확인").clicked(){self.error=None;}});}}
