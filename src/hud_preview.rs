@@ -40,6 +40,9 @@ fn layout(names:&BTreeSet<String>)->Layout{
 pub(crate) fn expected_paths(modern:bool)->BTreeSet<String>{
     SPECS.iter().map(|s|if modern{modern_path(*s)}else{legacy_path(*s)}).collect()
 }
+pub(crate) fn migration_regions()->Vec<(String,String,(u32,u32,u32,u32))>{
+    SPECS.iter().map(|s|(legacy_path(*s),modern_path(*s),s.region)).collect()
+}
 fn crop_legacy(im:&RgbaImage,s:Spec)->Result<RgbaImage>{
     let (w,h)=im.dimensions();if w!=h||w<256||w%256!=0{bail!("Legacy atlas must be square 256x256 or integer HD multiple");}
     let k=w/256;let (x,y,a,b)=s.region;Ok(image::imageops::crop_imm(im,x*k,y*k,a*k,b*k).to_image())
