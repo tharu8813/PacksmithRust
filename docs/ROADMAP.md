@@ -10,12 +10,12 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R1 - Base resource pipeline
 - Source implemented: official Mojang manifest and client JAR, metadata/asset index, SHA-1 and size checks, versioned JAR cache, external asset object cache, optional eight-thread full asset retrieval, lazy retrieval, metadata fallback/manual override.
 - Source implemented: pack overlay, safe relative paths, staging ZIP import, ZIP output with JSON/PNG checks, original separation.
-- Unverified: actual network tests for old stable, recent stable, snapshot, cancelled/resumed downloads, corrupted cache, compatibility with Python projects. ZIP import is not a transaction across all final writes; interrupted import may leave a partial merge. Directory traversal checks are not a sandbox against malicious concurrent filesystem changes.
+- Unverified: actual network tests for old stable, recent stable, snapshot, cancelled/resumed downloads, corrupted cache, compatibility with Python projects. ZIP import now stages a complete merged pack before swapping directories and attempts rollback on rename failure (source implemented; CI pending). An interrupted swap can leave `.packsmith-import-backup`; project opening refuses until the user inspects it. Directory traversal checks are not a sandbox against malicious concurrent filesystem changes.
 
 ## R2 - Editor foundation
 - Source implemented: category catalog, search/filter, thumbnail page, related files, tabs, saved/dirty state, undo/redo, recursive typed JSON forms, PNG editor, GLSL syntax/heuristic validation and completion, optional external glslang.
 - Unverified: actual GUI interaction, performance with tens of thousands of assets, high-resolution images, compiler error mapping. Basic GLSL diagnostics are heuristics; not a full parser. Import preprocessing is approximate.
-- Planned: fast asynchronous thumbnail queue, virtualized grid, persistent recent sessions, robust undo grouping, workspace-level autosave/backup and safe import rollback, rich JSON schemas per game version.
+- Planned: fast asynchronous thumbnail queue, virtualized grid, persistent recent sessions, robust undo grouping, workspace-level autosave/backup and guided import recovery, rich JSON schemas per game version.
 
 ## R3 - Professional rendering and authoring
 - Planned: textured 3D model rendering with GPU (evaluate wgpu vs existing Glow renderer), parent/model inheritance, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
@@ -29,3 +29,10 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
+
+## ZIP import recovery
+- Close Packsmith before inspecting the project folder.
+- If `pack` is missing but `.packsmith-import-backup` exists, rename the backup to `pack` to restore the original.
+- If both exist, compare and copy them to a safe location before choosing which to retain; remove or move the backup only after verifying the chosen pack. Backup cleanup may have partially completed after a successful swap.
+- Staging needs additional disk space. Concurrent external edits and power-loss durability are not guaranteed; a guided recovery UI remains planned.
+- Added regression tests for unrelated overrides, directory/file conflicts, and unresolved backups. Execution pending CI.
