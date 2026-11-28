@@ -238,6 +238,16 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut light.reflection,0..=200).text("환경 반사 %"));
                 ui.add(egui::Slider::new(&mut light.wetness,0..=100).text("습윤도 (다공성) %"));
                 ui.add(egui::Slider::new(&mut light.scattering,0..=100).text("표면하 산란 근사 %"));
+                ui.add(egui::Slider::new(&mut light.parallax,0..=100).text("높이 깊이 (POM) %"));
+                ui.add_enabled_ui(light.parallax>0,|ui|{
+                    use crate::depth_preview::ParallaxQuality;
+                    ui.horizontal_wrapped(|ui|{
+                        ui.selectable_value(&mut light.parallax_quality,ParallaxQuality::Low,"8 샘플");
+                        ui.selectable_value(&mut light.parallax_quality,ParallaxQuality::Medium,"16 샘플");
+                        ui.selectable_value(&mut light.parallax_quality,ParallaxQuality::High,"24 샘플");
+                    });
+                });
+                ui.weak("노멀 A 높이 기반 · 불투명 픽셀만 이동 · 면 UV 경계 밖은 원래 좌표 사용");
                 if ui.button("PBR 조명 초기화").clicked(){*light=Default::default();}
                 ui.weak("절차적 환경광 · 실제 HDR 환경 맵/볼륨 산란 아님 · 선택적 효과는 기본 꺼짐");
             });

@@ -85,13 +85,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #65, Windows CI passed): bounded raw static LabPBR companion preparation and channel inspector shared by model/state/item viewports. See docs/PBR_VIEWPORT_MATERIALS.md.
 - Merged (PR #66, Windows CI passed): opt-in static GPU LabPBR direct lighting, raw RGBA8 textures, tangent basis and independent shader fallback. See docs/PBR_GPU_PREVIEW.md.
 - Merged (PR #67, Windows CI passed): animated LabPBR material synchronization with albedo frame publication, matching metadata and tagged-channel interpolation guards. See docs/PBR_VIEWPORT_ANIMATION.md.
-- Source implemented (CI pending): optional analytic environment reflection presets, roughness response, porosity wetness and subsurface backlight approximation. See docs/PBR_ENVIRONMENT.md.
-- Planned: parallax/height preview, animated GPU upload optimization and runtime GL verification; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #68, Windows CI passed): optional analytic environment reflection presets, roughness response, porosity wetness and subsurface backlight approximation. See docs/PBR_ENVIRONMENT.md.
+- Source implemented (CI pending): optional bounded parallax occlusion preview from LabPBR normal A, per-face UV bounds and original alpha coverage. See docs/PBR_PARALLAX.md.
+- Planned: animated GPU upload optimization and runtime GL verification; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #67)
+## Initial regression tests (Windows CI passed through PR #68)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
