@@ -21,6 +21,7 @@ impl Peak{
     fn add(&mut self,v:i16){self.low=self.low.min(v);self.high=self.high.max(v);}
     fn merge(self,b:Self)->Self{Self{low:self.low.min(b.low),high:self.high.max(b.high)}}
 }
+#[derive(Clone)]
 struct Wave{
     channels:usize,frames:u64,span:u64,filled:u64,current:[Peak;MAX_CHANNELS],bins:Vec<[Peak;MAX_CHANNELS]>,peak:u16,
 }
@@ -54,6 +55,7 @@ impl Wave{
     }
     fn finish(mut self)->Self{if self.filled>0{self.bins.push(self.current);self.filled=0;}self}
 }
+#[derive(Clone)]
 struct Analysis{rate:u32,wave:Wave}
 #[cfg(test)]
 fn analyze(bytes:Vec<u8>,cancel:&AtomicBool)->Result<Analysis>{
@@ -79,7 +81,14 @@ fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<
             return Ok((Analysis{rate,wave:wave.finish()},pcm));
         };
         wave.push(&packet,cancel)?;
-        if playback{pcm.try_reserve_exact(packet.len()).context("PCM allocation failed")?;pcm.extend_from_slice(&packet);}
+        if playback{
+            let needed=pcm.len()+packet.len();
+            if needed>pcm.capacity(){
+                let target=needed.max(pcm.capacity().saturating_mul(2)).min(MAX_SAMPLES as usize);
+                pcm.try_reserve_exact(target-pcm.len()).context("PCM allocation failed")?;
+            }
+            pcm.extend_from_slice(&packet);
+        }
     }
     bail!("OGG packet limit exceeded")
 }
@@ -170,12 +179,12 @@ struct Playback{
     pcm:Arc<Vec<i16>>,channels:u16,rate:u32,range:Range,repeat:bool,origin:u64,
 }
 impl Playback{
-    fn new(a:&Analysis,pcm:Vec<i16>,volume:u32,start:u64,range:Range,repeat:bool)->Result<Self>{
+    fn new(a:&Analysis,pcm:Arc<Vec<i16>>,volume:u32,start:u64,range:Range,repeat:bool)->Result<Self>{
         let channels=a.wave.channels as u16;
         if !(1..=2).contains(&channels)||pcm.is_empty()||pcm.len()as u64!=a.wave.frames*channels as u64{bail!("Invalid playback PCM");}
         let (stream,handle)=OutputStream::try_default().context("No usable default audio output device")?;
         let sink=Sink::try_new(&handle).context("Cannot create audio output")?;
-        let mut p=Self{sink,handle,_stream:stream,pcm:Arc::new(pcm),channels,rate:a.rate,range,repeat,origin:0};
+        let mut p=Self{sink,handle,_stream:stream,pcm,channels,rate:a.rate,range,repeat,origin:0};
         p.restart(start,range,repeat,volume,false)?;Ok(p)
     }
     fn restart(&mut self,start:u64,range:Range,repeat:bool,volume:u32,paused:bool)->Result<()>{
@@ -195,53 +204,171 @@ impl Playback{
 }
 impl Drop for Playback{fn drop(&mut self){self.sink.stop();}}
 fn volume_gain(percent:u32)->f32{percent.min(100)as f32/100.}
+// Only one document may retain an editable PCM draft, including its history.
+static DRAFT_ACTIVE:AtomicBool=AtomicBool::new(false);
+struct DraftLease;
+impl DraftLease{
+    fn acquire()->Option<Self>{DRAFT_ACTIVE.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).ok().map(|_|Self)}
+}
+impl Drop for DraftLease{fn drop(&mut self){DRAFT_ACTIVE.store(false,Ordering::Release);}}
+const HISTORY_BYTES:usize=96*1024*1024;
+const HISTORY_COUNT:usize=8;
+#[derive(Clone)]
+struct Snapshot{pcm:Arc<Vec<i16>>,analysis:Analysis,revision:u64}
+impl Snapshot{fn bytes(&self)->usize{self.pcm.capacity()*2}}
+struct Draft{current:Snapshot,undo:Vec<Snapshot>,redo:Vec<Snapshot>,next_revision:u64,_lease:DraftLease}
+impl Draft{
+    fn new(a:Analysis,pcm:Vec<i16>,lease:DraftLease)->Self{
+        Self{current:Snapshot{pcm:Arc::new(pcm),analysis:a,revision:0},undo:vec![],redo:vec![],next_revision:1,_lease:lease}
+    }
+    fn trim_history(&mut self){
+        while self.undo.len()+self.redo.len()>HISTORY_COUNT||self.undo.iter().chain(&self.redo).map(Snapshot::bytes).sum::<usize>()>HISTORY_BYTES{
+            if !self.undo.is_empty(){self.undo.remove(0);}else if !self.redo.is_empty(){self.redo.remove(0);}else{break;}
+        }
+    }
+    fn apply(&mut self,mut next:Snapshot){
+        next.revision=self.next_revision;self.next_revision=self.next_revision.saturating_add(1);
+        self.undo.push(std::mem::replace(&mut self.current,next));self.redo.clear();self.trim_history();
+    }
+    fn undo(&mut self)->bool{
+        if let Some(previous)=self.undo.pop(){self.redo.push(std::mem::replace(&mut self.current,previous));self.trim_history();true}else{false}
+    }
+    fn redo(&mut self)->bool{
+        if let Some(next)=self.redo.pop(){self.undo.push(std::mem::replace(&mut self.current,next));self.trim_history();true}else{false}
+    }
+}
+#[derive(Clone,Copy,Debug)]
+enum Edit{Keep,Delete,Silence,Gain(u32),Normalize,FadeIn,FadeOut}
+fn transform(source:&Snapshot,r:Range,op:Edit,cancel:&AtomicBool)->Result<Option<Snapshot>>{
+    let ch=source.analysis.wave.channels;let frames=source.analysis.wave.frames;
+    if !(1..=2).contains(&ch)||source.pcm.len()as u64!=frames*ch as u64||Range::new(r.start,r.end,frames)!=Some(r){bail!("Invalid audio edit range");}
+    let start=r.start as usize*ch;let end=r.end as usize*ch;
+    let count=match op{Edit::Keep=>end-start,Edit::Delete=>source.pcm.len()-(end-start),_=>source.pcm.len()};
+    if count==0{bail!("Cannot delete the entire clip");}
+    let mut out=Vec::new();out.try_reserve_exact(count).context("Edited PCM allocation failed")?;
+    let mut peak=0u16;
+    if matches!(op,Edit::Normalize){
+        for (i,v) in source.pcm[start..end].iter().enumerate(){
+            if i%4096==0&&cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            peak=peak.max(v.unsigned_abs());
+        }
+    }
+    let span=r.end-r.start;
+    for (i,frame) in source.pcm.chunks_exact(ch).enumerate(){
+        if i%4096==0&&cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let i=i as u64;let inside=i>=r.start&&i<r.end;
+        if matches!(op,Edit::Keep)&&!inside||matches!(op,Edit::Delete)&&inside{continue;}
+        let factor=if inside{match op{
+            Edit::Silence=>0.,
+            Edit::Gain(p)=>p.min(400)as f64/100.,
+            Edit::Normalize=>if peak>0{32767.*0.95/peak as f64}else{1.},
+            Edit::FadeIn=>if span<=1{0.}else{(i-r.start)as f64/(span-1)as f64},
+            Edit::FadeOut=>if span<=1{0.}else{(r.end-1-i)as f64/(span-1)as f64},
+            _=>1.,
+        }}else{1.};
+        for &v in frame{out.push((v as f64*factor).round().clamp(i16::MIN as f64,i16::MAX as f64)as i16);}
+    }
+    if out==*source.pcm{return Ok(None);}
+    let mut wave=Wave::new(ch)?;
+    wave.push(&out,cancel)?;
+    Ok(Some(Snapshot{pcm:Arc::new(out),analysis:Analysis{rate:source.analysis.rate,wave:wave.finish()},revision:0}))
+}
+struct EditPending{rx:mpsc::Receiver<Result<Option<Snapshot>>>,cancel:Arc<AtomicBool>}
 type DecodeResult=Result<(Analysis,Vec<i16>)>;
-struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool}
+struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool,editing:Option<DraftLease>}
 pub struct Preview{
     result:Option<Analysis>,error:Option<String>,pending:Option<Pending>,
     playback:Option<Playback>,volume:u32,position:f64,loop_mode:LoopMode,region:Option<Range>,
     view:WaveView,selected:Option<Range>,drag_anchor:Option<(usize,u64)>,
+    draft:Option<Draft>,edit_pending:Option<EditPending>,gain:u32,confirm_discard:bool,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false}}
 }
-impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
+impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
     pub fn stop_playback(&mut self){
         self.playback=None;self.position=0.;self.drag_anchor=None;
         if let Some(p)=&self.pending{if p.playback{p.cancel.store(true,Ordering::Relaxed);}}
     }
-    fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool){
-        if self.pending.is_some(){return;}
+    pub fn draft_dirty(&self)->bool{self.edit_pending.is_some()||self.draft.as_ref().is_some_and(|d|d.current.revision!=0)}
+    fn busy(&self)->bool{self.pending.is_some()||self.edit_pending.is_some()}
+    fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool,editing:bool){
+        if self.busy()||self.draft.is_some(){return;}
         if bytes.len()>MAX_INPUT{self.error=Some("OGG 분석 한도: 32 MiB".into());return;}
         let Some(lease)=Lease::acquire()else{self.error=Some("다른 사운드 분석이 진행 중입니다. 완료 후 다시 시도하세요.".into());return;};
+        let draft_lease=if editing{match DraftLease::acquire(){Some(l)=>Some(l),None=>{self.error=Some("다른 탭의 오디오 편집 초안을 먼저 종료하세요.".into());return;}}}else{None};
         let position=self.position;
         self.stop_playback();self.position=position;
         let bytes=bytes.to_vec();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ctx.clone();
         let result=std::thread::Builder::new().name("vorbis-analysis".into()).spawn(move||{
-            let result=decode(bytes,&cancel,playback);drop(lease);let _=tx.send(result);ctx.request_repaint();
+            let result=decode(bytes,&cancel,playback||editing);drop(lease);let _=tx.send(result);ctx.request_repaint();
         });
-        match result{Ok(_)=>{self.pending=Some(Pending{rx,cancel:flag,playback});self.error=None;if !playback{self.result=None;}},Err(e)=>self.error=Some(e.to_string())}
+        match result{Ok(_)=>{self.pending=Some(Pending{rx,cancel:flag,playback,editing:draft_lease});self.error=None;if !playback&&!editing{self.result=None;}},Err(e)=>self.error=Some(e.to_string())}
     }
     fn poll(&mut self){
         let Some(p)=self.pending.as_ref()else{return;};
         let result=match p.rx.try_recv(){
             Ok(r)=>r,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Audio analysis worker stopped")),Err(mpsc::TryRecvError::Empty)=>return,
         };
-        let cancelled=p.cancel.load(Ordering::Relaxed);let play=p.playback;
-        self.pending=None;
+        let p=self.pending.take().unwrap();let cancelled=p.cancel.load(Ordering::Relaxed);let play=p.playback;
         if cancelled{return;}
         match result{
             Ok((a,pcm))=>{
                 self.error=None;
-                if play{
+                if let Some(lease)=p.editing{
+                    self.draft=Some(Draft::new(a.clone(),pcm,lease));self.reset_edit_view();
+                }else if play{
                     let (range,repeat)=self.range_for(&a);
                     let start=time_frame(self.position,a.rate,a.wave.frames);
-                    match Playback::new(&a,pcm,self.volume,start,range,repeat){Ok(p)=>{self.position=p.position();self.playback=Some(p);},Err(e)=>self.error=Some(format!("{e:#}"))}
+                    match Playback::new(&a,Arc::new(pcm),self.volume,start,range,repeat){Ok(p)=>{self.position=p.position();self.playback=Some(p);},Err(e)=>self.error=Some(format!("{e:#}"))}
                 }
                 self.result=Some(a);
             },
             Err(e)=>self.error=Some(format!("{e:#}"))
+        }
+    }
+    fn reset_edit_view(&mut self){
+        self.stop_playback();self.loop_mode=LoopMode::Off;self.region=None;self.selected=None;self.view=Default::default();self.drag_anchor=None;
+    }
+    fn sync_draft(&mut self){
+        self.reset_edit_view();
+        self.result=self.draft.as_ref().map(|d|d.current.analysis.clone());
+    }
+    fn play_draft(&mut self){
+        let Some(d)=&self.draft else{return;};
+        let a=&d.current.analysis;let (range,repeat)=self.range_for(a);
+        let start=time_frame(self.position,a.rate,a.wave.frames);
+        match Playback::new(a,d.current.pcm.clone(),self.volume,start,range,repeat){
+            Ok(p)=>{self.position=p.position();self.playback=Some(p);self.error=None;},
+            Err(e)=>self.error=Some(format!("{e:#}")),
+        }
+    }
+    fn edit(&mut self,op:Edit,ctx:&egui::Context){
+        if self.busy(){return;}
+        let (Some(d),Some(r))=(&self.draft,self.selected)else{return;};
+        let Some(lease)=Lease::acquire()else{self.error=Some("다른 오디오 작업 진행 중".into());return;};
+        let snapshot=d.current.clone();
+        self.stop_playback();
+        let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ctx.clone();
+        match std::thread::Builder::new().name("audio-transform".into()).spawn(move||{
+            let result=transform(&snapshot,r,op,&cancel);drop(lease);let _=tx.send(result);ctx.request_repaint();
+        }){
+            Ok(_)=>{self.edit_pending=Some(EditPending{rx,cancel:flag});self.error=None;},
+            Err(e)=>self.error=Some(e.to_string()),
+        }
+    }
+    fn poll_edit(&mut self){
+        let Some(p)=&self.edit_pending else{return;};
+        let result=match p.rx.try_recv(){
+            Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Audio edit worker stopped")),
+        };
+        let cancelled=p.cancel.load(Ordering::Relaxed);self.edit_pending=None;
+        if cancelled{return;}
+        match result{
+            Ok(Some(next))=>{if let Some(d)=&mut self.draft{d.apply(next);}self.sync_draft();self.error=None;},
+            Ok(None)=>{},
+            Err(e)=>self.error=Some(format!("{e:#}")),
         }
     }
     fn range_for(&self,a:&Analysis)->(Range,bool){
@@ -266,7 +393,7 @@ impl Preview{
         self.position=frame as f64/a.rate as f64;
     }
     pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8]){
-        self.poll();
+        self.poll();self.poll_edit();
         if let Some(p)=&self.playback{
             self.position=p.position();
             if p.sink.empty(){
@@ -275,12 +402,12 @@ impl Preview{
             }else if !p.sink.is_paused(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
         }
         ui.strong("OGG 사운드 미리보기");
-        ui.weak(format!("원본 데이터 · {} bytes · 읽기 전용 분석",bytes.len()));
+        ui.weak(format!("원본 OGG · {} bytes · PCM 초안은 별도 관리",bytes.len()));
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none()&&self.playback.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("파형 분석")).clicked(){self.start(bytes,ui.ctx(),false);}
+            if ui.add_enabled(!self.busy()&&self.draft.is_none()&&self.playback.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("파형 분석")).clicked(){self.start(bytes,ui.ctx(),false,false);}
             if let Some(p)=&self.pending{
                 ui.spinner();
-                if ui.button(if p.playback{"재생 준비 취소"}else{"분석 취소"}).clicked(){p.cancel.store(true,Ordering::Relaxed);}
+                if ui.button(if p.playback{"재생 준비 취소"}else if p.editing.is_some(){"편집 준비 취소"}else{"분석 취소"}).clicked(){p.cancel.store(true,Ordering::Relaxed);}
             }
         });
         ui.horizontal_wrapped(|ui|{
@@ -289,18 +416,22 @@ impl Preview{
                     if p.sink.is_paused(){p.sink.play();}else{p.sink.pause();}
                     ui.ctx().request_repaint();
                 }
-            }else if ui.add_enabled(self.pending.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("재생")).clicked(){self.start(bytes,ui.ctx(),true);}
+            }else if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,egui::Button::new("재생")).clicked(){if self.draft.is_some(){self.play_draft();}else{self.start(bytes,ui.ctx(),true,false);}}
             if ui.add_enabled(self.playback.is_some()||self.pending.as_ref().is_some_and(|p|p.playback),egui::Button::new("정지")).clicked(){self.stop_playback();}
             if ui.add(egui::Slider::new(&mut self.volume,0..=100).text("볼륨 %")).changed(){
                 if let Some(p)=&self.playback{p.sink.set_volume(volume_gain(self.volume));}
             }
         });
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.busy(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if let Some(p)=&self.edit_pending{ui.horizontal(|ui|{ui.spinner();ui.label("PCM 편집 중");if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}});}
         if bytes.len()>MAX_INPUT{ui.weak("32 MiB 초과 파일은 분석하지 않습니다. 파일 교체/내보내기는 유지됩니다.");}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let mut seek_request=None;
         let mut loop_changed=false;
         let mut apply_selection=false;
+        let mut edit_request=None;
+        // Snapshot worker state before borrowing the analysis for UI rendering.
+        let busy=self.busy();
         if let Some(a)=&self.result{
             let duration=a.wave.frames as f64/a.rate as f64;
             ui.label(format!("Vorbis · {} Hz · {} 채널 · {:.3}초 · {} PCM 프레임",a.rate,a.wave.channels,duration,a.wave.frames));
@@ -309,7 +440,7 @@ impl Preview{
             let mut mode=self.loop_mode;
             let mut region=self.region.unwrap_or(Range{start:0,end:a.wave.frames});
             let old=region;
-            ui.add_enabled_ui(self.pending.is_none(),|ui|{
+            ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.selectable_value(&mut mode,LoopMode::Off,"반복 끔");
                     ui.selectable_value(&mut mode,LoopMode::Full,"전체 반복");
@@ -358,15 +489,15 @@ impl Preview{
                 if let Some(r)=self.selected{
                     ui.label(format!("선택 {:.3}–{:.3}초 ({:.3}초)",r.start as f64/a.rate as f64,r.end as f64/a.rate as f64,(r.end-r.start)as f64/a.rate as f64));
                 }else{ui.weak("드래그하여 편집 구간 선택");}
-                if ui.add_enabled(self.selected.is_some()&&self.pending.is_none(),egui::Button::new("선택 구간 반복")).clicked(){apply_selection=true;}
-                if ui.add_enabled(self.selected.is_some(),egui::Button::new("선택 해제")).clicked(){self.selected=None;self.drag_anchor=None;}
-                if ui.button("전체 선택").clicked(){self.selected=Range::new(0,total,total);}
+                if ui.add_enabled(self.selected.is_some()&&!busy,egui::Button::new("선택 구간 반복")).clicked(){apply_selection=true;}
+                if ui.add_enabled(!busy&&self.selected.is_some(),egui::Button::new("선택 해제")).clicked(){self.selected=None;self.drag_anchor=None;}
+                if ui.add_enabled(!busy,egui::Button::new("전체 선택")).clicked(){self.selected=Range::new(0,total,total);}
             });
             for ch in 0..a.wave.channels{
                 ui.label(format!("채널 {}",ch+1));
                 let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::click_and_drag());
                 let to_frame=|pos:Pos2|fraction_frame(view,((pos.x-rect.left())/rect.width())as f64);
-                if self.pending.is_none(){
+                if !busy{
                     if response.drag_started(){
                         let origin=ui.ctx().input(|i|i.pointer.press_origin()).or_else(||response.interact_pointer_pos());
                         if let Some(pos)=origin{self.drag_anchor=Some((ch,to_frame(pos)));self.selected=None;}
@@ -417,7 +548,40 @@ impl Preview{
             if let Some(r)=self.selected{self.region=Some(r);self.loop_mode=LoopMode::Region;loop_changed=true;}
         }
         if let Some(pos)=seek_request{self.seek(pos);}else if loop_changed{self.seek(self.position);}
-        ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 파형 확대는 저장된 피크 해상도까지 · 원본 파일 변경 없음");
+        ui.separator();
+        ui.strong("오디오 편집 (PCM 초안)");
+        if self.draft.is_none(){
+            if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,egui::Button::new("편집 시작 · 모노/스테레오")).clicked(){self.start(bytes,ui.ctx(),false,true);}
+        }else{
+            ui.colored_label(Color32::YELLOW,"현재 초안은 OGG로 저장할 수 없습니다. 원본은 변경되지 않습니다.");
+            let (undo,redo)=self.draft.as_ref().map(|d|(!d.undo.is_empty(),!d.redo.is_empty())).unwrap_or_default();
+            let mut history=0i32;
+            ui.add_enabled_ui(!self.busy(),|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(undo,egui::Button::new("실행 취소")).clicked(){history=-1;}
+                    if ui.add_enabled(redo,egui::Button::new("다시 실행")).clicked(){history=1;}
+                    ui.checkbox(&mut self.confirm_discard,"초안 폐기 확인");
+                    if ui.add_enabled(self.confirm_discard,egui::Button::new("초안 폐기")).clicked(){history=2;}
+                });
+                ui.add_enabled_ui(self.selected.is_some(),|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        for (label,op) in [("선택만 남기기",Edit::Keep),("선택 삭제",Edit::Delete),("무음",Edit::Silence),("정규화 (95%)",Edit::Normalize),("페이드 인",Edit::FadeIn),("페이드 아웃",Edit::FadeOut)]{
+                            if ui.button(label).clicked(){edit_request=Some(op);}
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        ui.add(egui::Slider::new(&mut self.gain,0..=400).text("증폭 %"));
+                        if ui.button("증폭 적용").clicked(){edit_request=Some(Edit::Gain(self.gain));}
+                    });
+                });
+            });
+            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.confirm_discard=false;}
+            else if history!=0{
+                if let Some(d)=&mut self.draft{if history<0{d.undo();}else{d.redo();}}
+                self.sync_draft();
+            }else if let Some(op)=edit_request{self.edit(op,ui.ctx());}
+        }
+        ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 편집 후 파형 재분석 · 원본 파일 변경 없음");
     }
 }
 #[cfg(test)]
@@ -448,10 +612,10 @@ mod tests{
     }
     #[test]fn stop_cancels_pending_playback_but_not_analysis(){
         let mut p=Preview::default();let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
-        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:true});p.position=1.;
+        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:true,editing:None});p.position=1.;
         p.stop_playback();assert!(flag.load(Ordering::Relaxed));assert_eq!(p.position,0.);
         let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
-        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:false});p.stop_playback();assert!(!flag.load(Ordering::Relaxed));
+        p.pending=Some(Pending{rx,cancel:flag.clone(),playback:false,editing:None});p.stop_playback();assert!(!flag.load(Ordering::Relaxed));
     }
     #[test]fn finite_clip_keeps_interleaved_alignment(){
         let pcm=Arc::new(vec![10,11,20,21,30,31,40,41]);
@@ -490,6 +654,37 @@ mod tests{
         assert_eq!(w.envelope(Range{start:128,end:256},0),Peak{low:0,high:300});
         assert_eq!(w.envelope(Range{start:256,end:257},0),Peak{low:0,high:900});
         assert_eq!(w.envelope(Range{start:127,end:129},0),Peak{low:-200,high:300});
+    }
+    fn fixture()->Snapshot{
+        let pcm=vec![1000,-1000,2000,-2000,3000,-3000,4000,-4000];
+        let mut wave=Wave::new(2).unwrap();wave.push(&pcm,&AtomicBool::new(false)).unwrap();
+        Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate:100,wave:wave.finish()},revision:0}
+    }
+    #[test]fn edit_keep_delete_and_silence_preserve_channels(){
+        let s=fixture();let c=AtomicBool::new(false);let r=Range{start:1,end:3};
+        let keep=transform(&s,r,Edit::Keep,&c).unwrap().unwrap();assert_eq!(&*keep.pcm,&[2000,-2000,3000,-3000]);assert_eq!(keep.analysis.wave.frames,2);
+        let del=transform(&s,r,Edit::Delete,&c).unwrap().unwrap();assert_eq!(&*del.pcm,&[1000,-1000,4000,-4000]);
+        let silence=transform(&s,r,Edit::Silence,&c).unwrap().unwrap();assert_eq!(&*silence.pcm,&[1000,-1000,0,0,0,0,4000,-4000]);
+        assert_eq!(&*s.pcm,&[1000,-1000,2000,-2000,3000,-3000,4000,-4000]);
+    }
+    #[test]fn edit_fades_and_normalization_are_frame_aligned(){
+        let s=fixture();let c=AtomicBool::new(false);let r=Range{start:0,end:4};
+        let f=transform(&s,r,Edit::FadeIn,&c).unwrap().unwrap();assert_eq!(&f.pcm[..2],&[0,0]);assert_eq!(&f.pcm[6..],&[4000,-4000]);
+        let f=transform(&s,r,Edit::FadeOut,&c).unwrap().unwrap();assert_eq!(&f.pcm[..2],&[1000,-1000]);assert_eq!(&f.pcm[6..],&[0,0]);
+        let n=transform(&s,r,Edit::Normalize,&c).unwrap().unwrap();assert_eq!(n.analysis.wave.peak,31129);
+        assert!(transform(&s,r,Edit::Gain(100),&c).unwrap().is_none());
+    }
+    #[test]fn edit_rejects_empty_invalid_and_cancelled(){
+        let s=fixture();let c=AtomicBool::new(false);
+        assert!(transform(&s,Range{start:0,end:4},Edit::Delete,&c).is_err());
+        assert!(transform(&s,Range{start:2,end:9},Edit::Keep,&c).is_err());
+        assert!(transform(&s,Range{start:1,end:2},Edit::Gain(200),&AtomicBool::new(true)).is_err());
+    }
+    #[test]fn draft_history_restores_clean_revision(){
+        let s=fixture();let lease=DraftLease::acquire().expect("exclusive draft fixture");let mut d=Draft{current:s.clone(),undo:vec![],redo:vec![],next_revision:1,_lease:lease};
+        let edited=transform(&s,Range{start:1,end:2},Edit::Silence,&AtomicBool::new(false)).unwrap().unwrap();
+        d.apply(edited);assert_ne!(d.current.revision,0);assert!(d.undo());assert_eq!(d.current.revision,0);assert!(d.redo());assert_ne!(d.current.revision,0);
+        for _ in 0..12{d.apply(s.clone());}assert!(d.undo.len()<=HISTORY_COUNT);assert!(d.redo.is_empty());
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;

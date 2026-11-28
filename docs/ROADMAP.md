@@ -92,13 +92,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #72, Windows and Mesa GL CI passed): bounded asynchronous Ogg Vorbis analysis, per-channel waveform and audio metadata, read-only document preview. See docs/SOUND_WAVEFORM.md.
 - Merged (PR #73, Windows and Mesa GL CI passed): explicit default-device mono/stereo OGG playback, pause/resume/stop, volume, playhead and tab lifecycle guards. See docs/SOUND_PLAYBACK.md.
 - Merged (PR #74, Windows and Mesa GL CI passed): shared PCM clip source, waveform/slider seek, full and A-B loop, loop-aware playhead and paused seek. See docs/SOUND_TRANSPORT.md.
-- Source implemented (CI pending): bounded waveform zoom/pan, frame-aligned drag selection and selection-to-loop controls. See docs/SOUND_WAVEFORM_SELECTION.md.
-- Planned: Windows hardware GUI integration, measured performance; audio transforms and sound event editor; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #75, Windows and Mesa GL CI passed): bounded waveform zoom/pan, frame-aligned drag selection and selection-to-loop controls. See docs/SOUND_WAVEFORM_SELECTION.md.
+- Source implemented (CI pending): separate bounded PCM draft, asynchronous trim/delete/silence/gain/normalize/fade, undo/redo, edited playback and dirty guards. See docs/SOUND_PCM_EDIT.md.
+- Planned: Windows hardware GUI integration, measured performance; OGG encoding/publication, sound event editor; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #74)
+## Initial regression tests (Windows CI passed through PR #75)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
