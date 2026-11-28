@@ -99,12 +99,17 @@ pub struct Preview{
     captured_axis:Option<usize>,
     tool:Tool,
     ring_drag:Option<RingDrag>,
+    add_texture:String,
+    delete_confirm:Option<(usize,serde_json::Value)>,
+    pending_selection:Option<(Vec<serde_json::Value>,Option<usize>)>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
-    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;}
+    pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
+    pub fn finish_selection(&mut self,elements:&[serde_json::Value]){if let Some((expected,selection))=self.pending_selection.take(){if expected.as_slice()==elements{self.selected=selection.filter(|i|*i<elements.len());}}}
     pub fn replace(&mut self,prepared:Prepared){
         self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();
     }
@@ -124,9 +129,10 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>)->Option<crate::element_edit::Command>{
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&[serde_json::Value],has_parent:bool)->Option<crate::element_edit::Action>{
         if !self.open{return None;}
         let mut command=None;
+        let mut list_command=None;
         self.upload(ctx);
         let mut open=self.open;
         egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport"))
@@ -142,18 +148,7 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 ui.weak("클릭: 요소 선택 / 핸들 드래그: 변환 / 빈 곳 드래그: 카메라 / 휠: 확대");
                 let can_select=status.is_none()&&self.prepared.images.is_empty();
-                ui.add_enabled_ui(can_select,|ui|{
-                    let elements:BTreeSet<_>=mesh.surfaces.iter().map(|s|s.element).collect();
-                    ui.horizontal_wrapped(|ui|{
-                        let label=self.selected.map(|i|format!("요소 {}",i+1)).unwrap_or_else(||"선택 없음".into());
-                        egui::ComboBox::from_id_salt("selected_model_element").selected_text(label).show_ui(ui,|ui|{
-                            if ui.selectable_label(self.selected.is_none(),"선택 없음").clicked(){self.clear_selection();}
-                            for i in elements{if ui.selectable_label(self.selected==Some(i),format!("요소 {}",i+1)).clicked(){self.selected=Some(i);self.selected_face=None;}}
-                        });
-                        if let Some(face)=self.selected_face{ui.weak(format!("선택 면: {face:?}"));}
-                        if ui.button("선택 해제").clicked(){self.clear_selection();}
-                    });
-                });
+                self.elements_ui(ui,resolved,editable,has_parent,can_select&&enabled,&mut list_command);
                 if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
                 self.transform_ui(ui,editable,can_select&&enabled,&mut command);
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
@@ -209,7 +204,68 @@ impl Preview{
                 });}
             });});
         self.open=open;
-        command
+        list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform))
+    }
+
+    fn elements_ui(&mut self,ui:&mut egui::Ui,resolved:&[serde_json::Value],editable:Option<&[serde_json::Value]>,has_parent:bool,enabled:bool,command:&mut Option<crate::element_edit::ListCommand>){
+        use crate::element_edit::{ListCommand,ListOp,MAX_EDIT_ELEMENTS,element_label};
+        if self.selected.is_some_and(|i|i>=resolved.len()){self.clear_selection();}
+        ui.collapsing(format!("모델 요소 ({})",resolved.len()),|ui|{
+            ui.add_enabled_ui(enabled,|ui|{
+                if editable.is_none(){ui.weak("상속된 요소 / 읽기 전용");}
+                egui::ScrollArea::vertical().id_salt("model_elements").max_height(132.).show_rows(ui,22.,resolved.len(),|ui,range|{
+                    for i in range{
+                        if ui.selectable_label(self.selected==Some(i),element_label(i,&resolved[i])).clicked(){
+                            self.clear_selection();self.selected=Some(i);
+                        }
+                    }
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if let Some(face)=self.selected_face{ui.weak(format!("선택 면: {face:?}"));}
+                    if ui.button("선택 해제").clicked(){self.clear_selection();}
+                });
+                let Some(local)=editable else{self.delete_confirm=None;return;};
+                let clean_draft=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement));
+                if !clean_draft{ui.weak("변환 초안을 적용하거나 초기화한 뒤 목록을 편집하세요.");self.delete_confirm=None;}
+                ui.add_enabled_ui(clean_draft,|ui|{
+                    let selected=self.selected.filter(|i|*i<local.len());
+                    let make=|op|ListCommand{expected:local.to_vec(),op};
+                    ui.horizontal_wrapped(|ui|{
+                        ui.label("새 요소 텍스처");
+                        ui.add(egui::TextEdit::singleline(&mut self.add_texture).desired_width(130.).char_limit(512));
+                        if ui.add_enabled(local.len()<MAX_EDIT_ELEMENTS,egui::Button::new("직육면체 추가")).clicked(){
+                            *command=Some(make(ListOp::Add{texture:self.add_texture.trim().into()}));self.delete_confirm=None;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(selected.is_some()&&local.len()<MAX_EDIT_ELEMENTS,egui::Button::new("복제")).clicked(){
+                            if let Some(index)=selected{*command=Some(make(ListOp::Duplicate{index}));self.delete_confirm=None;}
+                        }
+                        if ui.add_enabled(selected.is_some_and(|i|i>0),egui::Button::new("위로")).clicked(){
+                            if let Some(index)=selected{*command=Some(make(ListOp::Move{index,to:index-1}));self.delete_confirm=None;}
+                        }
+                        if ui.add_enabled(selected.is_some_and(|i|i+1<local.len()),egui::Button::new("아래로")).clicked(){
+                            if let Some(index)=selected{*command=Some(make(ListOp::Move{index,to:index+1}));self.delete_confirm=None;}
+                        }
+                        if ui.add_enabled(selected.is_some()&&!(has_parent&&local.len()==1),egui::Button::new("삭제")).clicked(){
+                            if let Some(i)=selected{self.delete_confirm=Some((i,local[i].clone()));}
+                        }
+                    });
+                    if has_parent&&local.len()==1{ui.weak("버전별 상속 차이 때문에 마지막 로컬 요소는 삭제할 수 없습니다.");}
+                    if let Some((i,expected))=&self.delete_confirm{
+                        if selected==Some(*i)&&local.get(*i)==Some(expected){
+                            let index=*i;
+                            ui.horizontal_wrapped(|ui|{
+                                ui.colored_label(Color32::YELLOW,format!("요소 {} 삭제?",index+1));
+                                if ui.button("삭제 확인").clicked(){*command=Some(make(ListOp::Delete{index}));self.delete_confirm=None;}
+                                if ui.button("취소").clicked(){self.delete_confirm=None;}
+                            });
+                        }else{self.delete_confirm=None;}
+                    }
+                    ui.weak("새 요소: 8×8×8 · 6개 면. 복제는 원본과 같은 위치에 생성됩니다. #별칭 또는 텍스처 ID를 입력하세요.");
+                });
+            });
+        });
     }
 
     fn transform_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,enabled:bool,command:&mut Option<crate::element_edit::Command>){

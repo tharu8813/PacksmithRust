@@ -187,6 +187,7 @@ fn tick_preview(&mut self,ctx:&egui::Context){
         match result{
             Ok(output)=>{
                 if self.resolved_model.as_ref().is_some_and(|(name,old,_)|name!=&output.name||old.elements!=output.model.elements){self.preview.clear_selection();}
+                self.preview.finish_selection(&output.model.elements);
                 self.preview.replace(output.prepared);
                 self.resolved_model=Some((output.name,output.model,output.mesh));
             },
@@ -276,11 +277,13 @@ egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{
 egui::SidePanel::left("navigation").resizable(false).default_width(188.0).show(ctx,|ui|{ui.heading("WORKSPACE");ui.weak(self.project.as_ref().map(|p|p.meta.name.as_str()).unwrap_or("프로젝트 없음"));ui.separator();ui.add_enabled_ui(!blocked&&self.project.is_some(),|ui|{egui::ScrollArea::vertical().show(ui,|ui|{for c in Category::ALL{let count=self.entries.iter().filter(|e|match c{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),_=>e.category==c}).count();if ui.selectable_label(self.active.is_none()&&self.category==c,format!("{}  ({count})",c.label())).clicked(){self.category=c;self.active=None;self.page=0;self.selected_group=None;}}});});});
 egui::CentralPanel::default().show(ctx,|ui|{ui.add_enabled_ui(!blocked,|ui|{if self.project.is_none(){ui.add_space(70.0);ui.vertical_centered(|ui|{ui.label(RichText::new("Packsmith Studio").size(38.0).strong().color(ACCENT));ui.label("Minecraft Java Edition · Resource Workbench");ui.add_space(24.0);ui.label("버전별 바닐라 리소스를 다운로드하고, 원본을 보존하면서 편집하세요.");if ui.button("새 작업 시작").clicked(){self.show_new=true;self.start_versions(ctx);}});return;}let mut active=self.active;egui::ScrollArea::horizontal().id_salt("tabs").show(ui,|ui|{ui.horizontal(|ui|{if ui.selectable_label(active.is_none(),"라이브러리").clicked(){active=None;}for (i,d) in self.docs.iter().enumerate(){let name=d.name.rsplit('/').next().unwrap_or(&d.name);if ui.selectable_label(active==Some(i),format!("{}{}",if d.dirty(){"● "}else{""},name)).on_hover_text(&d.name).clicked(){active=Some(i);}}});});self.active=active;ui.separator();if let Some(i)=self.active{self.editor_ui(ui,ctx,i);}else{self.catalog_ui(ui,ctx);}});});self.new_ui(ctx);self.add_ui(ctx);self.tick_preview(ctx);
 if let Some((name,resolved,baked))=&self.resolved_model{
-    let edit=self.docs.iter().find(|d|d.name==*name).and_then(|doc|match &doc.content{
-        Content::Json{value,..}=>element_edit::editable(value,&resolved.elements),
+    let root_value=self.docs.iter().find(|d|d.name==*name).and_then(|doc|match &doc.content{
+        Content::Json{value,..}=>Some(value),
         _=>None
     });
-    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit);
+    let edit=if resolved.builtin.is_none(){root_value.and_then(|value|element_edit::editable(value,&resolved.elements))}else{None};
+    let has_parent=root_value.is_some_and(|value|value.get("parent").is_some());
+    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit,&resolved.elements,has_parent);
     if let Some(command)=command{
         let name=name.clone();
         let result=(||->Result<()>{
@@ -288,7 +291,14 @@ if let Some((name,resolved,baked))=&self.resolved_model{
             let doc=self.docs.iter_mut().find(|d|d.name==name).context("Model tab is closed")?;
             let Content::Json{value,undo,redo}=&mut doc.content else{anyhow::bail!("Not a model document");};
             let before=value.clone();
-            if element_edit::apply(value,&command)?{
+            let changed=match command{
+                element_edit::Action::Transform(command)=>element_edit::apply(value,&command)?,
+                element_edit::Action::List(command)=>match element_edit::apply_list(value,&command)?{
+                    Some(result)=>{self.preview.select_after_refresh(result);true},
+                    None=>false,
+                },
+            };
+            if changed{
                 undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();
                 self.reference_graph=None;self.live.invalidate();self.status="모델 요소 수정 완료 · Ctrl+S로 저장".into();
                 ctx.request_repaint();

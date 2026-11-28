@@ -9,11 +9,78 @@ fn vec3(v:&Value)->Option<[f64;3]>{
     p.iter().all(|x|x.is_finite()).then_some(p)
 }
 pub fn editable<'a>(root:&'a Value,resolved:&[Value])->Option<&'a [Value]>{
-    let local=root.get("elements")?.as_array()?;
-    (local.as_slice()==resolved).then_some(local.as_slice())
+    if !root.is_object(){return None;}
+    match root.get("elements"){
+        Some(value)=>{let local=value.as_array()?;(local.as_slice()==resolved).then_some(local.as_slice())},
+        None if root.get("parent").is_none()&&resolved.is_empty()=>Some(&[]),
+        None=>None,
+    }
 }
 #[derive(Clone,Debug)]
 pub struct Command{pub index:usize,pub expected:Value,pub replacement:Value}
+
+/// All list mutations use an exact snapshot to prevent editing a shifted index.
+pub const MAX_EDIT_ELEMENTS:usize=680; // six faces per cube stay below the 4096 face cap
+#[derive(Clone,Debug)]
+pub enum ListOp{Add{texture:String},Duplicate{index:usize},Delete{index:usize},Move{index:usize,to:usize}}
+#[derive(Clone,Debug)]
+pub struct ListCommand{pub expected:Vec<Value>,pub op:ListOp}
+#[derive(Clone,Debug)]
+pub enum Action{Transform(Command),List(ListCommand)}
+#[derive(Debug)]
+pub struct ListResult{pub elements:Vec<Value>,pub selection:Option<usize>}
+pub fn element_label(index:usize,value:&Value)->String{
+    let name=value.get("name").and_then(Value::as_str).filter(|s|!s.trim().is_empty());
+    match name{Some(n)=>format!("{} · {}",index+1,n.chars().take(80).collect::<String>()),None=>format!("요소 {}",index+1)}
+}
+fn valid_texture(id:&str)->bool{
+    if let Some(alias)=id.strip_prefix('#'){
+        !alias.is_empty()&&alias.len()<=256&&!alias.chars().any(|c|c.is_whitespace()||c.is_control()||c=='#')
+    }else{id.len()<=512&&crate::references::target(id,"textures","png").is_some()}
+}
+fn cube(texture:&str)->Value{
+    let mut faces=serde_json::Map::new();
+    for direction in ["down","up","north","south","west","east"]{
+        faces.insert(direction.into(),json!({"texture":texture}));
+    }
+    json!({"from":[4,4,4],"to":[12,12,12],"faces":faces})
+}
+pub fn list_result(command:&ListCommand,has_parent:bool)->Result<ListResult>{
+    let mut elements=command.expected.clone();
+    let selection=match &command.op{
+        ListOp::Add{texture}=>{
+            if elements.len()>=MAX_EDIT_ELEMENTS{bail!("Element creation limit reached");}
+            if !valid_texture(texture){bail!("Invalid texture reference");}
+            elements.push(cube(texture));Some(elements.len()-1)
+        },
+        ListOp::Duplicate{index}=>{
+            if elements.len()>=MAX_EDIT_ELEMENTS{bail!("Element creation limit reached");}
+            let original=elements.get(*index).filter(|v|v.is_object()).ok_or_else(||anyhow::anyhow!("Invalid element"))?.clone();
+            // Exact copy, deliberately no offset or UV modification.
+            elements.insert(index+1,original);Some(index+1)
+        },
+        ListOp::Delete{index}=>{
+            if *index>=elements.len(){bail!("Invalid element index");}
+            if has_parent&&elements.len()==1{bail!("Cannot delete final local element with a parent; empty arrays can inherit differently across versions");}
+            elements.remove(*index);
+            if elements.is_empty(){None}else{Some((*index).min(elements.len()-1))}
+        },
+        ListOp::Move{index,to}=>{
+            if *index>=elements.len()||*to>=elements.len(){bail!("Invalid element index");}
+            if index!=to{let element=elements.remove(*index);elements.insert(*to,element);}
+            Some(*to)
+        },
+    };
+    Ok(ListResult{elements,selection})
+}
+pub fn apply_list(root:&mut Value,command:&ListCommand)->Result<Option<ListResult>>{
+    if editable(root,&command.expected).is_none(){bail!("Element list changed or inherited; refresh preview");}
+    let result=list_result(command,root.get("parent").is_some())?;
+    if result.elements==command.expected{return Ok(None);}
+    root["elements"]=Value::Array(result.elements.clone());
+    Ok(Some(result))
+}
+
 pub const ANGLES:[f64;5]=[-45.,-22.5,0.,22.5,45.];
 #[derive(Clone,Debug,PartialEq)]
 pub struct RotationDraft{pub axis:usize,pub angle:f64,pub origin:[f64;3],pub rescale:bool}
@@ -205,5 +272,45 @@ mod tests{
         assert!((angle_delta(179f64.to_radians(),(-179f64).to_radians()).to_degrees()-2.).abs()<1e-8);
         assert_eq!(snap_angle(10.),0.);assert_eq!(snap_angle(-14.),-22.5);
         assert_eq!(snap_angle(100.),45.);assert_eq!(snap_angle(-100.),-45.);
+    }
+
+    #[test]fn add_empty_root_and_valid_texture(){
+        let mut root=json!({"textures":{"all":"block/stone"},"custom":true});
+        let c=ListCommand{expected:vec![],op:ListOp::Add{texture:"#all".into()}};
+        let r=apply_list(&mut root,&c).unwrap().unwrap();assert_eq!(r.selection,Some(0));
+        assert_eq!(r.elements[0]["faces"].as_object().unwrap().len(),6);
+        assert_eq!(r.elements[0]["faces"]["north"]["texture"],"#all");
+        assert_eq!(root["custom"],true);assert_eq!(root["elements"],json!(r.elements));
+        let bad=ListCommand{expected:vec![],op:ListOp::Add{texture:"../bad".into()}};
+        assert!(list_result(&bad,false).is_err());
+    }
+    #[test]fn duplicate_and_reorder_preserve_full_values(){
+        let e=fixture();let other=json!({"from":[2,2,2],"to":[3,3,3],"faces":{}});
+        let mut root=json!({"elements":[e.clone(),other.clone()]});
+        let c=ListCommand{expected:vec![e.clone(),other.clone()],op:ListOp::Duplicate{index:0}};
+        let r=apply_list(&mut root,&c).unwrap().unwrap();assert_eq!(r.selection,Some(1));
+        assert_eq!(r.elements,vec![e.clone(),e.clone(),other.clone()]);
+        let c=ListCommand{expected:r.elements,op:ListOp::Move{index:2,to:0}};
+        let r=apply_list(&mut root,&c).unwrap().unwrap();assert_eq!(r.elements,vec![other,e.clone(),e]);assert_eq!(r.selection,Some(0));
+    }
+    #[test]fn delete_updates_selection_and_empty_root(){
+        let e=fixture();let mut root=json!({"elements":[e.clone()]});
+        let c=ListCommand{expected:vec![e],op:ListOp::Delete{index:0}};
+        let r=apply_list(&mut root,&c).unwrap().unwrap();assert_eq!(r.selection,None);assert_eq!(root["elements"],json!([]));
+    }
+    #[test]fn inherited_stale_and_last_parent_element_are_protected(){
+        let e=fixture();let c=ListCommand{expected:vec![e.clone()],op:ListOp::Delete{index:0}};
+        let mut inherited=json!({"parent":"block/cube"});let old=inherited.clone();
+        assert!(apply_list(&mut inherited,&c).is_err());assert_eq!(inherited,old);
+        let mut parent=json!({"parent":"block/cube","elements":[e]});let old=parent.clone();
+        assert!(apply_list(&mut parent,&c).is_err());assert_eq!(parent,old);
+        let mut stale=json!({"elements":[{}]});let old=stale.clone();
+        assert!(apply_list(&mut stale,&c).is_err());assert_eq!(stale,old);
+    }
+    #[test]fn creation_limit_and_move_noop(){
+        let c=ListCommand{expected:vec![fixture();MAX_EDIT_ELEMENTS],op:ListOp::Duplicate{index:0}};
+        assert!(list_result(&c,false).is_err());
+        let e=fixture();let c=ListCommand{expected:vec![e.clone()],op:ListOp::Move{index:0,to:0}};
+        let mut root=json!({"elements":[e]});assert!(apply_list(&mut root,&c).unwrap().is_none());
     }
 }
