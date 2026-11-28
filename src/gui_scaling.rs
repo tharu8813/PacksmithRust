@@ -13,14 +13,14 @@ pub fn supported(name:&str)->bool{
 enum Mode{Stretch,Tile,Nine}
 impl Mode{fn key(self)->&'static str{match self{Self::Stretch=>"stretch",Self::Tile=>"tile",Self::Nine=>"nine_slice"}}}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Scaling{mode:Mode,w:u32,h:u32,b:[u32;4],stretch_inner:bool}
+pub(crate) struct Scaling{mode:Mode,w:u32,h:u32,b:[u32;4],stretch_inner:bool}
 impl Default for Scaling{fn default()->Self{Self{mode:Mode::Stretch,w:16,h:16,b:[2;4],stretch_inner:false}}}
 fn number(v:&Value,min:u32)->Result<u32>{
     let n=v.as_u64().context("Expected nonnegative integer")?;
     if n<min as u64||n>MAX_LOGICAL as u64{bail!("Logical dimension outside editor limits");}Ok(n as u32)
 }
 fn object(v:&Value)->Result<&serde_json::Map<String,Value>>{v.as_object().context("Expected JSON object")}
-fn parse(root:&Value)->Result<Scaling>{
+pub(crate) fn parse(root:&Value)->Result<Scaling>{
     let root=object(root)?;
     let Some(gui)=root.get("gui")else{return Ok(Scaling::default());};
     let Some(v)=object(gui)?.get("scaling")else{return Ok(Scaling::default());};
@@ -75,7 +75,7 @@ fn axis(i:u32,dst:u32,src:u32,leading:u32,trailing:u32,stretch:bool)->u32{
     let inner=src-leading-trailing;let offset=i-a;let span=dst-a-b;
     leading+if stretch{stretched(offset,span,inner)}else{offset%inner}
 }
-fn render(source:&RgbaImage,s:Scaling,w:u32,h:u32)->Result<RgbaImage>{
+pub(crate) fn render(source:&RgbaImage,s:Scaling,w:u32,h:u32)->Result<RgbaImage>{
     validate(s)?;
     let (sw,sh)=source.dimensions();
     if sw==0||sh==0||sw as u64*sh as u64>MAX_SOURCE||w==0||h==0||w>MAX_TARGET||h>MAX_TARGET{bail!("Preview size limit exceeded");}

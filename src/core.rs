@@ -195,6 +195,10 @@ impl Project {
         let suffix=if automatic{"auto.pcm"}else{"pcm"};
         joined(&self.dir,&format!(".packsmith-sound-drafts/{key}/{fingerprint}.{suffix}"))
     }
+    pub fn gui_workspace_path(&self)->Result<PathBuf>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        joined(&self.dir,".packsmith-gui-workspace.json")
+    }
     pub fn palette_path(&self)->Result<PathBuf>{
         check_import_backup(&self.dir)?;
         joined(&self.dir,".packsmith-palette.json")
