@@ -59,14 +59,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #39, Windows CI passed): project-local RGBA palette, recent colors, sampled color extraction and selection-aware replacement. See docs/PIXEL_PALETTE.md.
 - Merged (PR #40, Windows CI passed): canvas-focused keyboard commands, Shift aspect/angle constraints and bounded 1–16px outline width. See docs/PIXEL_SHORTCUTS.md.
 - Merged (PR #41, Windows CI passed): active-layer image adjustments and bounded before/after preview. See docs/PIXEL_EFFECTS.md.
-- Source implemented (CI pending): exact non-mutating selection move composite preview with bounded fallback. See docs/PIXEL_MOVE_PREVIEW.md.
+- Merged (PR #42, Windows CI passed): exact non-mutating selection move composite preview with bounded fallback. See docs/PIXEL_MOVE_PREVIEW.md.
 - Source implemented (CI pending): alpha-aware spatial filters, exact native-resolution cached preview and bounded application. See docs/PIXEL_FILTERS.md.
-- Planned: palette quantization, PNG animation sheet frame editing, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): RGB median-cut/project palette quantization, Floyd–Steinberg and Bayer dithering. See docs/PIXEL_QUANTIZE.md.
+- Planned: PNG animation sheet frame editing, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #41)
+## Initial regression tests (Windows CI passed through PR #42)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

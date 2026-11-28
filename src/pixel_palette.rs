@@ -86,6 +86,7 @@ impl Palette{
             Err(e)=>self.save_error=Some(format!("{e:#}")),
         }
     }
+    pub(super) fn colors(&self)->&[[u8;4]]{&self.colors}
     pub(super) fn record(&mut self,c:Color){recent(&mut self.recent,c);}
 }
 pub(super) struct ColorEdit{

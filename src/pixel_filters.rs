@@ -104,7 +104,7 @@ impl Pixel{
         let im=source.region.crop(&self.stack.layers[source.active].pixels)?;
         filter(&im,p)
     }
-    fn commit_filter(&mut self,source:Source,result:&RgbaImage)->bool{
+    pub(super) fn commit_filter(&mut self,source:Source,result:&RgbaImage)->bool{
         if !self.stack.editable()||self.effect_source()!=Some(source)||!allowed(source.region.w,source.region.h)||result.dimensions()!=(source.region.w,source.region.h){return false;}
         let q=source.region;let im=&self.stack.layers[source.active].pixels;
         if !result.enumerate_pixels().any(|(x,y,p)|p!=im.get_pixel(q.x+x,q.y+y)){return false;}
