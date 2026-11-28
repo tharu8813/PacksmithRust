@@ -78,7 +78,7 @@ fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
     out.vertices.extend(part.vertices);out.indices.extend(part.indices.into_iter().map(|i|i+vertex_offset));out.surfaces.extend(part.surfaces);
     Ok(())
 }
-pub fn build(project:&Project,plan:Plan,inputs:Inputs,cancel:&AtomicBool)->Result<Output>{
+pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->Result<Output>{
     let mut mesh=Mesh{complete:true,..Default::default()};let mut offset=0;
     for p in &plan.parts{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
@@ -89,11 +89,12 @@ pub fn build(project:&Project,plan:Plan,inputs:Inputs,cancel:&AtomicBool)->Resul
             serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?
         };
         let resolved=model_resolver::resolve_with_overlays(project,&p.path,&value,&inputs.models,cancel)?;
-        if offset+resolved.elements.len()>MAX_ELEMENTS{bail!("Composite element limit exceeded");}
+        let count=if crate::generated_item::supported(&resolved){1}else{resolved.elements.len()};
+        if offset+count>MAX_ELEMENTS{bail!("Composite element limit exceeded");}
         for issue in resolved.issues.iter().take(128usize.saturating_sub(mesh.issues.len())){mesh.issues.push(format!("{}: {issue}",p.path));}
-        let baked=crate::mesh::bake(&resolved,cancel)?;
+        let baked=crate::generated_item::bake_preview(project,&p.path,&resolved,&mut inputs.textures,cancel)?;
         append(&mut mesh,baked,p,offset)?;
-        offset+=resolved.elements.len();
+        offset+=count;
     }
     let mut prepared=viewport::prepare_with_overlays(project,&mesh,&inputs.textures,cancel)?;
     if inputs.omitted>0{mesh.complete=false;prepared.add_issue(format!("{} unsaved inputs exceeded snapshot limits; saved files may be shown",inputs.omitted));}
