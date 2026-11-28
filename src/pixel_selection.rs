@@ -1,5 +1,5 @@
 //! Bounded rectangle selections and project-session clipboard.
-use super::{Pixel,Tool};
+use super::{Pixel,Tool,pixel_move_preview::MovePreview};
 use eframe::egui::{self,Color32,Rect,Response,Stroke,StrokeKind,Ui,Vec2};
 use image::{Rgba,RgbaImage};
 const MAX_CLIP_BYTES:usize=16*1024*1024;
@@ -8,22 +8,22 @@ type Point=(u32,u32);
 pub(super) struct Region{pub x:u32,pub y:u32,pub w:u32,pub h:u32}
 impl Region{
     fn between(a:Point,b:Point)->Self{Self{x:a.0.min(b.0),y:a.1.min(b.1),w:a.0.abs_diff(b.0)+1,h:a.1.abs_diff(b.1)+1}}
-    fn fits(self,d:(u32,u32))->bool{self.w>0&&self.h>0&&self.x.checked_add(self.w).is_some_and(|n|n<=d.0)&&self.y.checked_add(self.h).is_some_and(|n|n<=d.1)}
+    pub(super) fn fits(self,d:(u32,u32))->bool{self.w>0&&self.h>0&&self.x.checked_add(self.w).is_some_and(|n|n<=d.0)&&self.y.checked_add(self.h).is_some_and(|n|n<=d.1)}
     pub(super) fn contains(self,x:u32,y:u32)->bool{x>=self.x&&y>=self.y&&x-self.x<self.w&&y-self.y<self.h}
     fn bounded_move(self,dx:i64,dy:i64,d:(u32,u32))->Self{
         Self{x:(self.x as i64+dx).clamp(0,d.0.saturating_sub(self.w)as i64)as u32,
              y:(self.y as i64+dy).clamp(0,d.1.saturating_sub(self.h)as i64)as u32,..self}
     }
     fn buffered(self)->bool{self.w as u64*self.h as u64*4<=MAX_CLIP_BYTES as u64}
-    fn crop(self,image:&RgbaImage)->Option<RgbaImage>{
+    pub(super) fn crop(self,image:&RgbaImage)->Option<RgbaImage>{
         if !self.fits(image.dimensions())||!self.buffered(){return None;}
         Some(image::imageops::crop_imm(image,self.x,self.y,self.w,self.h).to_image())
     }
-    fn erase(self,image:&mut RgbaImage){
+    pub(super) fn erase(self,image:&mut RgbaImage){
         if !self.fits(image.dimensions()){return;}
         for y in self.y..self.y+self.h{for x in self.x..self.x+self.w{image.put_pixel(x,y,Rgba([0;4]));}}
     }
-    fn write(self,image:&mut RgbaImage,source:&RgbaImage)->bool{
+    pub(super) fn write(self,image:&mut RgbaImage,source:&RgbaImage)->bool{
         if !self.fits(image.dimensions())||source.dimensions()!=(self.w,self.h){return false;}
         for (x,y,p) in source.enumerate_pixels(){image.put_pixel(self.x+x,self.y+y,*p);}
         true
@@ -33,19 +33,19 @@ impl Region{
 pub struct Clipboard{image:Option<RgbaImage>}
 impl Clipboard{pub fn clear(&mut self){self.image=None;}}
 #[derive(Clone,Copy)]
-enum Gesture{Select{start:Point},Move{start:Point,original:Region}}
+pub(super) enum Gesture{Select{start:Point},Move{start:Point,original:Region,active:usize,revision:u64}}
 #[derive(Default)]
 pub(super) struct Selection{
-    pub(super) region:Option<Region>,gesture:Option<Gesture>,preview:Option<Region>,dx:i32,dy:i32,
+    pub(super) region:Option<Region>,pub(super) gesture:Option<Gesture>,pub(super) preview:Option<Region>,dx:i32,dy:i32,pub(super) move_preview:MovePreview,
 }
 impl Selection{
     pub(super) fn clear(&mut self){*self=Self::default();}
-    pub(super) fn cancel_gesture(&mut self){self.gesture=None;self.preview=None;}
+    pub(super) fn cancel_gesture(&mut self){self.gesture=None;self.preview=None;self.move_preview.clear();}
     pub(super) fn paint(&self,ui:&Ui,canvas:Rect,zoom:f32){
         let Some(q)=self.preview.or(self.region)else{return;};
         let rect=Rect::from_min_size(canvas.min+Vec2::new(q.x as f32,q.y as f32)*zoom,Vec2::new(q.w as f32,q.h as f32)*zoom);
         let painter=ui.painter_at(canvas);
-        painter.rect_filled(rect,0.,Color32::from_rgba_unmultiplied(72,163,255,30));
+        if self.move_texture().is_none(){painter.rect_filled(rect,0.,Color32::from_rgba_unmultiplied(72,163,255,30));}
         painter.rect_stroke(rect,0.,Stroke::new(2f32,Color32::from_rgb(100,190,255)),StrokeKind::Inside);
     }
 }
@@ -69,7 +69,7 @@ impl Pixel{
         let q=Region{x:x.min(dims.0-w),y:y.min(dims.1-h),w,h};
         self.snapshot();q.write(self.stack.active_mut(),image);self.selection.region=Some(q);self.last=None;true
     }
-    fn selection_move(&mut self,target:Region)->bool{
+    pub(super) fn selection_move(&mut self,target:Region)->bool{
         if !self.stack.editable(){return false;}
         let Some(q)=self.selection.region else{return false;};
         if q==target||!target.fits(self.stack.dims())||(q.w,q.h)!=(target.w,target.h){return false;}
@@ -117,6 +117,7 @@ impl Pixel{
             });
             if !buffered{ui.weak("복사/이동/변형은 16 MiB 이내 영역만 지원합니다.");}
         }
+        if self.tool==Tool::Move&&q.is_some(){ui.weak("드래그 중 합성 결과 미리보기 · 놓으면 적용 · Esc 취소");}
         if q.is_some()||clipboard.image.is_some(){ui.weak("활성 레이어 기준 · 붙여넣기/이동은 투명 픽셀까지 대상 영역을 교체합니다.");}
         if op!=0{self.selection.cancel_gesture();}
         match op{
@@ -134,15 +135,16 @@ impl Pixel{
         let pos=r.interact_pointer_pos().or_else(||ui.input(|i|i.pointer.interact_pos()));
         let point=pos.map(|p|(((p.x-rect.left())/self.zoom).floor().clamp(0.,(dims.0-1)as f32)as u32,
                                ((p.y-rect.top())/self.zoom).floor().clamp(0.,(dims.1-1)as f32)as u32));
-        let down=r.is_pointer_button_down_on();
-        if ui.input(|i|i.key_pressed(egui::Key::Escape))&&self.selection.gesture.is_some(){self.selection.cancel_gesture();return false;}
-        if self.selection.gesture.is_none()&&(down||r.clicked()){
+        let down=r.is_pointer_button_down_on()&&ui.input(|i|i.pointer.primary_down());
+        if !ui.is_enabled()||ui.input(|i|i.key_pressed(egui::Key::Escape)){self.selection.cancel_gesture();return false;}
+        if self.selection.gesture.is_none()&&(r.drag_started_by(egui::PointerButton::Primary)||r.clicked_by(egui::PointerButton::Primary)||down&&ui.input(|i|i.pointer.primary_pressed())){
             if let Some(p)=pos.filter(|p|rect.contains(*p)).and(point){
+                let p=ui.input(|i|i.pointer.press_origin()).filter(|p|rect.contains(*p)).map(|p|(((p.x-rect.left())/self.zoom).floor().clamp(0.,(dims.0-1)as f32)as u32,((p.y-rect.top())/self.zoom).floor().clamp(0.,(dims.1-1)as f32)as u32)).unwrap_or(p);
                 match self.tool{
                     Tool::Select=>{self.selection.gesture=Some(Gesture::Select{start:p});self.selection.preview=Some(Region::between(p,p));},
                     Tool::Move if self.stack.editable()=>{
                         if let Some(q)=self.selection.region.filter(|q|q.contains(p.0,p.1)&&q.buffered()){
-                            self.selection.gesture=Some(Gesture::Move{start:p,original:q});self.selection.preview=Some(q);
+                            self.selection.gesture=Some(Gesture::Move{start:p,original:q,active:self.stack.active,revision:self.stack.revision});self.selection.preview=Some(q);
                         }
                     },
                     _=>{}
@@ -150,13 +152,16 @@ impl Pixel{
             }
         }
         let Some(gesture)=self.selection.gesture else{return false;};
+        if let Gesture::Move{original,active,revision,..}=gesture{
+            if !self.stack.editable()||self.selection.region!=Some(original)||self.stack.active!=active||self.stack.revision!=revision{self.selection.cancel_gesture();return false;}
+        }
         if let Some(p)=point{
             self.selection.preview=Some(match gesture{
                 Gesture::Select{start}=>Region::between(start,p),
-                Gesture::Move{start,original}=>original.bounded_move(p.0 as i64-start.0 as i64,p.1 as i64-start.1 as i64,dims),
+                Gesture::Move{start,original,..}=>original.bounded_move(p.0 as i64-start.0 as i64,p.1 as i64-start.1 as i64,dims),
             });
         }
-        if r.drag_stopped()||r.clicked(){
+        if r.drag_stopped_by(egui::PointerButton::Primary)||r.clicked_by(egui::PointerButton::Primary){
             let target=self.selection.preview;self.selection.cancel_gesture();
             if let Some(target)=target{
                 return match gesture{Gesture::Select{..}=>{self.selection.region=Some(target);false},Gesture::Move{..}=>self.selection_move(target)};
