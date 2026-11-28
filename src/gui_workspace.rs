@@ -1,5 +1,5 @@
 //! Project-local, preview-only GUI composition workspace.
-use crate::{Doc,catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
+use crate::{Doc,catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,Stroke,StrokeKind,TextureHandle,TextureOptions};
 use image::RgbaImage;
@@ -113,18 +113,19 @@ fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>,P:FnMut(&str)->Result<RgbaImage>>(
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     Ok(Assets{items,issues})
 }
-struct Pending{rx:mpsc::Receiver<Result<Assets>>,cancel:Arc<AtomicBool>}
+struct Pending{rx:mpsc::Receiver<Result<(Assets,Cache,Stats)>>,cancel:Arc<AtomicBool>}
 struct Rendered{name:String,w:u32,h:u32,texture:TextureHandle}
 #[derive(Default)]
 pub struct Workspace{
     layout:Layout,saved:Layout,selected:Option<usize>,filter:String,assets:Option<Assets>,pending:Option<Pending>,
     rendered:BTreeMap<usize,Rendered>,drag:Option<(usize,u32,u32,Pos2)>,notice:Option<String>,confirm_replace:bool,confirm_load:bool,
-    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,live:Refresh,
+    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,live:Refresh,cache:Cache,stats:Stats,
 }
 impl Drop for Workspace{fn drop(&mut self){self.invalidate();}}
 impl Workspace{
     pub fn dirty(&self)->bool{self.layout!=self.saved}
-    pub fn invalidate(&mut self){
+    pub fn invalidate(&mut self){self.cache=Cache::default();self.stats=Stats::default();self.invalidate_layout();}
+    fn invalidate_layout(&mut self){
         if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}
         self.finish_gesture();self.assets=None;self.rendered.clear();self.drag=None;self.live.invalidate();
     }
@@ -137,29 +138,31 @@ impl Workspace{
         let changed=if redo{self.history.redo(&mut self.layout)}else{self.history.undo(&mut self.layout)};
         if changed{
             // A restored layout may reference assets absent from the previous cache.
-            self.invalidate();self.selected=None;
+            self.invalidate_layout();self.selected=None;
             self.notice=Some("배치 기록 복원 · 필요 시 텍스처 다시 로드".into());
         }
     }
-    fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
+    fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry],key:Key,docs:&[Doc],force:bool)->Result<()>{
         if self.pending.is_some(){bail!("Workspace load active");}
         let lease=Lease::acquire().context("Previous workspace worker stopping")?;
         let names:BTreeSet<_>=self.layout.layers.iter().map(|l|l.name.clone()).collect();
         let mut available:BTreeSet<_>=entries.iter().filter(|e|sprite(&e.name)||gui_scaling::supported(&e.name)).map(|e|e.name.clone()).collect();
         let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut available);
+        let cache=if force{Cache::default()}else{self.cache.clone()};let worker_key=key.clone();
         let p=p.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("gui-workspace-load".into()).spawn(move||{
-            let result=prepare(&names,&available,|name,limit|snapshot.meta(&p,name,limit,&cancel),|name|snapshot.png(&p,name,MAX_ASSETS,&cancel),&cancel);
+            let reader=Reader::new(cache,&worker_key,&snapshot,&p,&cancel);
+            let result=prepare(&names,&available,|name,limit|reader.meta(name,limit),|name|reader.png(name,MAX_ASSETS),&cancel).map(|prepared|{let (cache,stats)=reader.finish();(prepared,cache,stats)});
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.assets=None;self.rendered.clear();self.pending=Some(Pending{rx,cancel:flag});self.notice=None;self.live.mark(key);Ok(())
+        self.assets=None;self.rendered.clear();self.pending=Some(Pending{rx,cancel:flag});self.notice=None;if force{self.cache=Cache::default();}self.live.mark(key);Ok(())
     }
     fn poll(&mut self){
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Workspace worker stopped"))};
         let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;
         if cancelled{return;}
-        match result{Ok(a)=>{self.assets=Some(a);self.rendered.clear();},Err(e)=>self.notice=Some(format!("{e:#}"))}
+        match result{Ok((a,cache,stats))=>{self.cache=cache;self.stats=stats;self.assets=Some(a);self.rendered.clear();},Err(e)=>self.notice=Some(format!("{e:#}"))}
     }
     fn texture(&mut self,ui:&Ui,i:usize)->Option<egui::TextureId>{
         let l=self.layout.layers.get(i)?;
@@ -190,12 +193,12 @@ impl Workspace{
             ui.checkbox(&mut self.confirm_load,"미저장 배치 버리기 확인");
             if ui.add_enabled(!dirty||self.confirm_load,egui::Button::new("저장본 불러오기")).clicked(){
                 match p.gui_workspace_path().and_then(|path|load_layout(&path)){
-                    Ok(l)=>{self.invalidate();self.layout=l.clone();self.saved=l;self.history=Default::default();self.selected=None;self.notice=Some("배치 불러오기 완료 · 텍스처를 로드하세요".into());self.confirm_load=false;},
+                    Ok(l)=>{self.invalidate_layout();self.layout=l.clone();self.saved=l;self.history=Default::default();self.selected=None;self.notice=Some("배치 불러오기 완료 · 텍스처를 로드하세요".into());self.confirm_load=false;},
                     Err(e)=>self.notice=Some(format!("{e:#}")),
                 }
             }
             if ui.add_enabled(dirty&&self.confirm_load,egui::Button::new("변경 취소")).clicked(){
-                self.invalidate();self.layout=self.saved.clone();self.history=Default::default();self.selected=None;self.confirm_load=false;
+                self.invalidate_layout();self.layout=self.saved.clone();self.history=Default::default();self.selected=None;self.confirm_load=false;
             }
         });
     }
@@ -237,10 +240,10 @@ impl Workspace{
                     ui.weak("검색 결과 최대 100개");
                 });
             });
-            if let Some(name)=add{self.finish_gesture();let before=self.layout.clone();match self.layout.add(name){Ok(i)=>{self.invalidate();self.history.record(before,&self.layout);self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
+            if let Some(name)=add{self.finish_gesture();let before=self.layout.clone();match self.layout.add(name){Ok(i)=>{self.invalidate_layout();self.history.record(before,&self.layout);self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
             let key=Key::new(gui_live::with_meta(self.layout.layers.iter().map(|l|l.name.clone())),docs);
             let requested=ui.add_enabled(self.pending.is_none()&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked();
-            if self.pending.is_none()&&!self.layout.layers.is_empty()&&(requested||self.live.stale(&key)){if let Err(e)=self.start(ui,p,entries,key.clone(),docs){self.live.mark(key);self.notice=Some(format!("{e:#}"));}}
+            if self.pending.is_none()&&!self.layout.layers.is_empty()&&(requested||self.live.stale(&key)){if let Err(e)=self.start(ui,p,entries,key.clone(),docs,requested){self.live.mark(key);self.notice=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
@@ -314,6 +317,7 @@ impl Workspace{
         if let Some(a)=&self.assets{
             if !a.issues.is_empty(){ui.collapsing(format!("텍스처 진단 {}개",a.issues.len()),|ui|{for e in &a.issues{ui.colored_label(Color32::YELLOW,e);}});}
         }else if !self.layout.layers.is_empty()&&self.pending.is_none(){ui.weak("텍스처 로드가 필요합니다. 노란 영역은 자리 표시자입니다.");}
+        if self.assets.is_some(){ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));}
         if let Some(n)=&self.notice{ui.label(n);}
         open
     }

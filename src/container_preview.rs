@@ -1,6 +1,6 @@
 //! Conventional Java container mockups from effective saved PNG resources.
 //! Geometry and sample stacks are preview-only, not persisted as game data.
-use crate::{Doc,catalog::Entry,core::Project,hud_preview,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
+use crate::{Doc,catalog::Entry,core::Project,hud_preview,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Rect,Vec2,TextureHandle,TextureOptions,Stroke,StrokeKind};
 use image::RgbaImage;
@@ -137,36 +137,39 @@ fn prepare<F:FnMut(&str)->Result<RgbaImage>,M:FnMut(&str)->Result<Scaling>>(kind
     }
     Ok(Prepared{kind,path,bg,items,overlays,issues})
 }
-struct Pending{rx:mpsc::Receiver<Result<Prepared>>,cancel:Arc<AtomicBool>}
+struct Pending{rx:mpsc::Receiver<Result<(Prepared,Cache,Stats)>>,cancel:Arc<AtomicBool>}
 struct Scene{kind:Kind,path:String,bg:TextureHandle,items:Vec<(String,&'static str,u32,TextureHandle)>,overlays:Vec<(Overlay,String,TextureHandle)>,issues:Vec<String>}
-pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>,fuel:u32,progress:u32,animate:bool,animation_start:Option<f64>,live:Refresh}
-impl Default for Preview{fn default()->Self{Self{kind:Kind::default(),scene:None,pending:None,error:None,sample:false,show_slots:false,selected:None,fuel:100,progress:50,animate:false,animation_start:None,live:Refresh::default()}}}
+pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>,fuel:u32,progress:u32,animate:bool,animation_start:Option<f64>,live:Refresh,cache:Cache,stats:Stats}
+impl Default for Preview{fn default()->Self{Self{kind:Kind::default(),scene:None,pending:None,error:None,sample:false,show_slots:false,selected:None,fuel:100,progress:50,animate:false,animation_start:None,live:Refresh::default(),cache:Cache::default(),stats:Stats::default()}}}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 fn upload(ui:&Ui,label:&str,im:RgbaImage)->TextureHandle{
     let color=egui::ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
     ui.ctx().load_texture(label,color,TextureOptions::NEAREST)
 }
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;self.animate=false;self.animation_start=None;self.live.invalidate();}
-    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;self.animate=false;self.animation_start=None;self.live.invalidate();self.cache=Cache::default();self.stats=Stats::default();}
+    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc],force:bool)->Result<()>{
         if self.pending.is_some(){bail!("Container preview busy");}
         let lease=Lease::acquire().context("Previous container worker is still stopping")?;
         let kind=self.kind;
         let mut names:BTreeSet<_>=entries.iter().filter(|e|(e.kind=="PNG"||gui_scaling::supported(&e.name))&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
         let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut names);
+        let cache=if force{Cache::default()}else{self.cache.clone()};let worker_key=key.clone();
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("container-preview".into()).spawn(move||{
-            let result=prepare(kind,&names,|name|snapshot.png(&project,name,LIMIT,&cancel),|name|gui_scaling::read_scaling(name,&names,|n,limit|snapshot.meta(&project,n,limit,&cancel)),&cancel);
+            let reader=Reader::new(cache,&worker_key,&snapshot,&project,&cancel);
+            let result=prepare(kind,&names,|name|reader.png(name,LIMIT),|name|gui_scaling::read_scaling(name,&names,|n,limit|reader.meta(n,limit)),&cancel).map(|prepared|{let (cache,stats)=reader.finish();(prepared,cache,stats)});
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.selected=None;self.live.mark(key);Ok(())
+        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.selected=None;if force{self.cache=Cache::default();}self.live.mark(key);Ok(())
     }
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Container worker stopped"))};
         let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{return;}
         match result{
-            Ok(p) if p.kind==self.kind=>{
+            Ok((p,cache,stats)) if p.kind==self.kind=>{
+                self.cache=cache;self.stats=stats;
                 let bg=upload(ui,"container-background",p.bg);
                 let items=p.items.into_iter().map(|(path,label,count,im)|{let tex=upload(ui,&path,im);(path,label,count,tex)}).collect();
                 let overlays=p.overlays.into_iter().map(|(part,path,im)|{let tex=upload(ui,&path,im);(part,path,tex)}).collect();
@@ -188,15 +191,16 @@ impl Preview{
         let key=Key::new(gui_live::with_meta(needed),docs);
         if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
         self.poll(ui);
-        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
+        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none(),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
             ui.checkbox(&mut self.sample,"예시 아이템");ui.checkbox(&mut self.show_slots,"슬롯 경계");
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
+        ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));
         if scene.kind.furnace(){
             ui.horizontal_wrapped(|ui|{
                 if ui.checkbox(&mut self.animate,"진행 애니메이션 반복").changed(){self.animation_start=None;}
