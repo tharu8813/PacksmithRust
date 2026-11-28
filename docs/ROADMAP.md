@@ -99,7 +99,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #79, Windows and Mesa GL CI passed): bounded recursive sound event resolution and weighted audition with volume/pitch multipliers, cycle/missing resource guards and tab lifecycle. See docs/SOUND_EVENT_PREVIEW.md.
 - Source implemented (CI pending): explicit project-local lossless PCM checkpoints with source binding, checksum, bounded restore and atomic publication. See docs/SOUND_DRAFT_RECOVERY.md.
 - Source implemented (CI pending, PR #80 follow-up): opt-in debounced automatic checkpoint, separate manual/auto recovery and confirmed current-source deletion.
-- Planned: Windows hardware GUI integration, measured performance; layered-pack event semantics and integration validation, historical checkpoint management; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): GUI texture atlas inspector, legacy container/hotbar region presets, screen placement preview and pixel selection bridge. See docs/GUI_ATLAS.md.
+- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; composite multi-texture GUI/HUD scene previews, sprite scaling metadata; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
