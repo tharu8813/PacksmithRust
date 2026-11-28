@@ -366,6 +366,20 @@ impl Project {
     pub fn overrides(&self)->Result<BTreeSet<String>> {animation_pair::check_clear(&self.dir)?;let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{animation_pair::check_clear(&self.dir).ok()?;let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{animation_pair::check_clear(&self.dir)?;let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
+    pub fn read_bounded(&self,n:&str,limit:u64,cancel:&AtomicBool)->Result<Vec<u8>>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let path=joined(&self.pack(),n)?;
+        let path=if path.is_file(){path}else{
+            if self.vanilla.ready.index.get(n).is_some_and(|a|a.size>limit){bail!("Resource exceeds preview size limit");}
+            self.vanilla.get(n,cancel)?
+        };
+        let f=fs::File::open(path)?;let meta=f.metadata()?;
+        if !meta.is_file()||meta.len()>limit{bail!("Resource exceeds preview size limit");}
+        let mut b=Vec::new();f.take(limit+1).read_to_end(&mut b)?;
+        if b.len()as u64>limit||cancel.load(Ordering::Relaxed){bail!("Resource exceeded limit or was cancelled");}
+        Ok(b)
+    }
     pub fn save_animation_pair(&self,n:&str,png:&[u8],meta:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::save(&self.dir,n,png,meta)}
     pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
     pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
