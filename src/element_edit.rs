@@ -14,9 +14,23 @@ pub fn editable<'a>(root:&'a Value,resolved:&[Value])->Option<&'a [Value]>{
 }
 #[derive(Clone,Debug)]
 pub struct Command{pub index:usize,pub expected:Value,pub replacement:Value}
+pub const ANGLES:[f64;5]=[-45.,-22.5,0.,22.5,45.];
+#[derive(Clone,Debug,PartialEq)]
+pub struct RotationDraft{pub axis:usize,pub angle:f64,pub origin:[f64;3],pub rescale:bool}
+impl RotationDraft{
+    fn parse(value:&Value,start:[f64;3])->Result<Self>{
+        let axis=match value["axis"].as_str(){Some("x")=>0,Some("y")=>1,Some("z")=>2,_=>bail!("Invalid rotation axis")};
+        let angle=value["angle"].as_f64().filter(|a|ANGLES.contains(a)).ok_or_else(||anyhow::anyhow!("Unsupported rotation angle"))?;
+        let origin=vec3(&value["origin"]).ok_or_else(||anyhow::anyhow!("Invalid rotation origin"))?;
+        let rescale=match value.get("rescale"){None=>false,Some(v)=>v.as_bool().ok_or_else(||anyhow::anyhow!("Invalid rescale"))?};
+        Ok(Self{axis,angle,origin:std::array::from_fn(|i|origin[i]-start[i]),rescale})
+    }
+}
 #[derive(Clone,Debug)]
 pub struct Draft{
     pub index:usize,pub expected:Value,pub position:[f64;3],pub size:[f64;3],
+    pub rotation:Option<RotationDraft>,
+    initial_rotation:Option<RotationDraft>,
     start:[f64;3],end:[f64;3],
 }
 impl Draft{
@@ -24,9 +38,11 @@ impl Draft{
         let Some(start)=vec3(&element["from"])else{bail!("Invalid from");};
         let Some(end)=vec3(&element["to"])else{bail!("Invalid to");};
         if (0..3).any(|i|start[i]>end[i]){bail!("Reversed element bounds");}
-        Ok(Self{index,expected:element.clone(),position:start,size:std::array::from_fn(|i|end[i]-start[i]),start,end})
+        let rotation=element.get("rotation").map(|v|RotationDraft::parse(v,start)).transpose()?;
+        Ok(Self{index,expected:element.clone(),position:start,size:std::array::from_fn(|i|end[i]-start[i]),initial_rotation:rotation.clone(),rotation,start,end})
     }
     pub fn offset(&self)->[f64;3]{std::array::from_fn(|i|self.position[i]-self.start[i])}
+    pub fn enable_rotation(&mut self){if self.rotation.is_none(){self.rotation=Some(RotationDraft{axis:1,angle:0.,origin:self.size.map(|x|x/2.),rescale:false});}}
     pub fn command(&self)->Result<Command>{
         let to:[f64;3]=std::array::from_fn(|i|self.position[i]+self.size[i]);
         if (0..3).any(|i|!self.size[i].is_finite()||self.size[i]<0.||!(MIN..=MAX).contains(&self.position[i])||!(MIN..=MAX).contains(&to[i])){
@@ -35,13 +51,21 @@ impl Draft{
         let mut replacement=self.expected.clone();
         if self.position!=self.start{replacement["from"]=json!(self.position);}
         if to!=self.end{replacement["to"]=json!(to);}
-        let offset=self.offset();
-        if offset!=[0.;3]{
-            if let Some(rotation)=replacement.get_mut("rotation"){
-                let Some(origin)=vec3(&rotation["origin"])else{bail!("Invalid rotation origin");};
-                let next:[f64;3]=std::array::from_fn(|i|origin[i]+offset[i]);
-                if !next.iter().all(|x|x.is_finite()){bail!("Invalid translated origin");}
-                rotation["origin"]=json!(next);
+        if self.rotation!=self.initial_rotation||self.offset()!=[0.;3]{
+            match &self.rotation{
+                None=>{if let Some(o)=replacement.as_object_mut(){o.remove("rotation");}},
+                Some(r)=>{
+                    if r.axis>=3||!ANGLES.contains(&r.angle){bail!("Unsupported rotation");}
+                    let origin:[f64;3]=std::array::from_fn(|i|self.position[i]+r.origin[i]);
+                    if !origin.iter().all(|x|x.is_finite()&&x.abs()<=1_000_000.){bail!("Invalid rotation origin");}
+                    let mut value=self.expected.get("rotation").cloned().unwrap_or_else(||json!({}));
+                    // Preserve original representation and unrecognized fields where unchanged.
+                    if self.initial_rotation.as_ref().is_none_or(|old|old.axis!=r.axis){value["axis"]=json!(["x","y","z"][r.axis]);}
+                    if self.initial_rotation.as_ref().is_none_or(|old|old.angle!=r.angle){value["angle"]=json!(r.angle);}
+                    if self.initial_rotation.as_ref().is_none_or(|old|old.origin!=r.origin)||self.offset()!=[0.;3]{value["origin"]=json!(origin);}
+                    if self.initial_rotation.as_ref().is_none_or(|old|old.rescale!=r.rescale){value["rescale"]=json!(r.rescale);}
+                    replacement["rotation"]=value;
+                }
             }
         }
         Ok(Command{index:self.index,expected:self.expected.clone(),replacement})
@@ -58,6 +82,22 @@ pub fn axis_delta(delta:[f32;2],projected:[f32;2],scale:f32)->Option<f64>{
     if len2<0.04||!scale.is_finite()||scale<=0.{return None;}
     let amount=(delta[0]*projected[0]+delta[1]*projected[1])/(scale*len2)*16.;
     amount.is_finite().then_some(amount as f64)
+}
+/// Screen-space hit test against the outer portion of each projected handle.
+/// Excluding the shared center prevents accidental selection of the wrong axis.
+pub fn hit_axis(point:[f32;2],origin:[f32;2],tips:[[f32;2];3])->Option<usize>{
+    let mut best:Option<(f32,usize)>=None;
+    for (i,tip) in tips.iter().enumerate(){
+        let d=[tip[0]-origin[0],tip[1]-origin[1]];
+        let len2=d[0]*d[0]+d[1]*d[1];
+        if len2<81.{continue;}
+        let w=[point[0]-origin[0],point[1]-origin[1]];
+        let t=((w[0]*d[0]+w[1]*d[1])/len2).clamp(0.3,1.);
+        if w[0]*w[0]+w[1]*w[1]<64.{continue;}
+        let dist=(w[0]-t*d[0]).powi(2)+(w[1]-t*d[1]).powi(2);
+        if dist<=49.&&best.is_none_or(|(old,_)|dist<old){best=Some((dist,i));}
+    }
+    best.map(|(_,i)|i)
 }
 #[cfg(test)]
 mod tests{
@@ -90,5 +130,28 @@ mod tests{
         let e=fixture();assert_eq!(Draft::new(0,&e).unwrap().command().unwrap().replacement,e);
         assert_eq!(axis_delta([10.,0.],[1.,0.],160.),Some(1.));
         assert!(axis_delta([10.,0.],[0.,0.],160.).is_none());
+    }
+
+    #[test]fn rotation_creation_preservation_and_removal(){
+        let mut d=Draft::new(0,&json!({"from":[0,0,0],"to":[16,8,4],"faces":{}})).unwrap();
+        d.enable_rotation();let r=d.rotation.as_mut().unwrap();r.axis=2;r.angle=-45.;r.rescale=true;
+        let c=d.command().unwrap();assert_eq!(c.replacement["rotation"]["axis"],"z");
+        assert_eq!(vec3(&c.replacement["rotation"]["origin"]),Some([8.,4.,2.]));
+        let mut e=fixture();e["rotation"]["extra"]=json!("keep");
+        let mut d=Draft::new(0,&e).unwrap();d.rotation.as_mut().unwrap().angle=45.;
+        assert_eq!(d.command().unwrap().replacement["rotation"]["extra"],"keep");
+        d.rotation=None;assert!(d.command().unwrap().replacement.get("rotation").is_none());
+    }
+    #[test]fn rotation_rejects_invalid_angle_and_origin(){
+        let mut d=Draft::new(0,&fixture()).unwrap();d.rotation.as_mut().unwrap().angle=15.;
+        assert!(d.command().is_err());d.rotation.as_mut().unwrap().angle=0.;d.rotation.as_mut().unwrap().origin[1]=f64::NAN;
+        assert!(d.command().is_err());
+    }
+    #[test]fn handles_ignore_center_and_end_on_axis(){
+        let tips=[[45.,0.],[0.,45.],[1.,1.]];
+        assert_eq!(hit_axis([40.,2.],[0.,0.],tips),Some(0));
+        assert_eq!(hit_axis([1.,42.],[0.,0.],tips),Some(1));
+        assert_eq!(hit_axis([0.,0.],[0.,0.],tips),None);
+        assert_eq!(hit_axis([-20.,-20.],[0.,0.],tips),None);
     }
 }
