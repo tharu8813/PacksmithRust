@@ -11,11 +11,12 @@ struct Lease;
 impl Lease{fn acquire()->Option<Self>{WORKER.compare_exchange(false,true,Ordering::AcqRel,Ordering::Relaxed).ok().map(|_|Self)}}
 impl Drop for Lease{fn drop(&mut self){WORKER.store(false,Ordering::Release);}}
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum Kind{#[default] Inventory,Chest,DoubleChest,Crafting,Furnace,Hopper}
+enum Kind{#[default] Inventory,Chest,DoubleChest,Crafting,Furnace,BlastFurnace,Smoker,Hopper}
 impl Kind{
-    const ALL:[Self;6]=[Self::Inventory,Self::Chest,Self::DoubleChest,Self::Crafting,Self::Furnace,Self::Hopper];
-    fn label(self)->&'static str{match self{Self::Inventory=>"인벤토리",Self::Chest=>"상자",Self::DoubleChest=>"큰 상자",Self::Crafting=>"제작대",Self::Furnace=>"화로",Self::Hopper=>"호퍼"}}
-    fn file(self)->&'static str{match self{Self::Inventory=>"inventory",Self::Chest|Self::DoubleChest=>"generic_54",Self::Crafting=>"crafting_table",Self::Furnace=>"furnace",Self::Hopper=>"hopper"}}
+    const ALL:[Self;8]=[Self::Inventory,Self::Chest,Self::DoubleChest,Self::Crafting,Self::Furnace,Self::BlastFurnace,Self::Smoker,Self::Hopper];
+    fn furnace(self)->bool{matches!(self,Self::Furnace|Self::BlastFurnace|Self::Smoker)}
+    fn label(self)->&'static str{match self{Self::Inventory=>"인벤토리",Self::Chest=>"상자",Self::DoubleChest=>"큰 상자",Self::Crafting=>"제작대",Self::Furnace=>"화로",Self::BlastFurnace=>"용광로",Self::Smoker=>"훈연기",Self::Hopper=>"호퍼"}}
+    fn file(self)->&'static str{match self{Self::Inventory=>"inventory",Self::Chest|Self::DoubleChest=>"generic_54",Self::Crafting=>"crafting_table",Self::Furnace=>"furnace",Self::BlastFurnace=>"blast_furnace",Self::Smoker=>"smoker",Self::Hopper=>"hopper"}}
     fn height(self)->u32{match self{Self::Chest=>168,Self::DoubleChest=>222,Self::Hopper=>133,_=>166}}
     fn path(self)->String{format!("assets/minecraft/textures/gui/container/{}.png",self.file())}
 }
@@ -31,7 +32,7 @@ fn slots(kind:Kind)->Vec<Slot>{
         Kind::Chest=>grid(8,18,9,3,"상자"),
         Kind::DoubleChest=>grid(8,18,9,6,"상자"),
         Kind::Crafting=>{grid(30,17,3,3,"제작");grid(124,35,1,1,"결과");},
-        Kind::Furnace=>{grid(56,17,1,1,"입력");grid(56,53,1,1,"연료");grid(116,35,1,1,"결과");},
+        Kind::Furnace|Kind::BlastFurnace|Kind::Smoker=>{grid(56,17,1,1,"입력");grid(56,53,1,1,"연료");grid(116,35,1,1,"결과");},
         Kind::Hopper=>grid(44,20,5,1,"호퍼"),
     }
     let h=kind.height();grid(8,h-84,9,3,"보관함");grid(8,h-26,9,1,"핫바");
@@ -55,12 +56,70 @@ const ITEMS:[(&str,&str,u32);5]=[("diamond","다이아몬드",16),("apple","사�
 fn item_path(names:&BTreeSet<String>,id:&str)->Option<String>{
     ["item","items"].iter().map(|dir|format!("assets/minecraft/textures/{dir}/{id}.png")).find(|n|names.contains(n))
 }
-struct Prepared{kind:Kind,path:String,bg:RgbaImage,items:Vec<(String,&'static str,u32,RgbaImage)>,issues:Vec<String>}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Overlay{Flame,Arrow}
+impl Overlay{
+    const ALL:[Self;2]=[Self::Flame,Self::Arrow];
+    fn file(self)->&'static str{match self{Self::Flame=>"lit_progress",Self::Arrow=>"burn_progress"}}
+    fn label(self)->&'static str{match self{Self::Flame=>"불꽃",Self::Arrow=>"진행 화살표"}}
+    fn modern_path(self,kind:Kind)->String{format!("assets/minecraft/textures/gui/sprites/container/{}/{}.png",kind.file(),self.file())}
+    fn legacy_crop(self,im:&RgbaImage)->Result<RgbaImage>{
+        let (w,h)=im.dimensions();
+        if w==0||w!=h||w%256!=0{bail!("Invalid legacy furnace atlas");}
+        let k=w/256;let (y,a,b)=match self{Self::Flame=>(0,14,14),Self::Arrow=>(14,24,16)};
+        Ok(image::imageops::crop_imm(im,176*k,y*k,a*k,b*k).to_image())
+    }
+    // Quantize in logical pixels; source UV crops instead of stretching.
+    fn crop(self,percent:u32)->Option<(Rect,Rect)>{
+        let p=percent.min(100);
+        let full=Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.));
+        match self{
+            Self::Flame=>{
+                let h=14*p/100;if h==0{return None;}
+                let skip=14-h;
+                Some((Rect::from_min_size(egui::pos2(56.,36.+skip as f32),Vec2::new(14.,h as f32)),
+                      Rect::from_min_max(egui::pos2(0.,skip as f32/14.),full.max)))
+            },
+            Self::Arrow=>{
+                let w=24*p/100;if w==0{return None;}
+                Some((Rect::from_min_size(egui::pos2(79.,34.),Vec2::new(w as f32,16.)),
+                      Rect::from_min_max(full.min,egui::pos2(w as f32/24.,1.))))
+            }
+        }
+    }
+}
+fn modern_overlays(kind:Kind,names:&BTreeSet<String>)->bool{
+    // Do not fall back to legacy UVs for missing modern sprites.
+    names.contains("assets/minecraft/textures/gui/sprites/hud/hotbar.png")
+        ||Overlay::ALL.iter().any(|o|names.contains(&o.modern_path(kind)))
+}
+struct Prepared{kind:Kind,path:String,bg:RgbaImage,items:Vec<(String,&'static str,u32,RgbaImage)>,overlays:Vec<(Overlay,String,RgbaImage)>,issues:Vec<String>}
 fn prepare<F:FnMut(&str)->Result<RgbaImage>>(kind:Kind,names:&BTreeSet<String>,mut load:F,cancel:&AtomicBool)->Result<Prepared>{
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     let path=kind.path();if !names.contains(&path){bail!("Missing container texture: {path}");}
-    let bg=panel(&load(&path)?,kind)?;
-    let mut bytes=bg.as_raw().len()as u64;let mut items=vec![];let mut issues=vec![];
+    let atlas=load(&path)?;let bg=panel(&atlas,kind)?;
+    let mut bytes=bg.as_raw().len()as u64;let mut items=vec![];let mut issues=vec![];let mut overlays=vec![];
+    if kind.furnace(){
+        let modern=modern_overlays(kind,names);
+        for part in Overlay::ALL{
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            let source=if modern{part.modern_path(kind)}else{path.clone()};
+            let result=if modern{
+                if !names.contains(&source){Err(anyhow::anyhow!("Missing progress sprite"))}
+                else{load(&source)}
+            }else{part.legacy_crop(&atlas)};
+            match result{
+                Ok(im) if im.width()>0&&im.height()>0=>{
+                    let n=im.as_raw().len()as u64;
+                    if bytes.saturating_add(n)>LIMIT{issues.push(format!("Texture budget exceeded: {source}"));continue;}
+                    bytes+=n;overlays.push((part,source,im));
+                },
+                Ok(_)=>issues.push(format!("Empty progress sprite: {source}")),
+                Err(e)=>issues.push(format!("{source}: {e:#}")),
+            }
+        }
+    }
+    drop(atlas);
     for (id,label,count) in ITEMS{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         let Some(name)=item_path(names,id)else{issues.push(format!("예시 아이템 텍스처 없음: {id}"));continue;};
@@ -75,24 +134,24 @@ fn prepare<F:FnMut(&str)->Result<RgbaImage>>(kind:Kind,names:&BTreeSet<String>,m
             Err(e)=>issues.push(format!("{name}: {e:#}")),
         }
     }
-    Ok(Prepared{kind,path,bg,items,issues})
+    Ok(Prepared{kind,path,bg,items,overlays,issues})
 }
 struct Pending{rx:mpsc::Receiver<Result<Prepared>>,cancel:Arc<AtomicBool>}
-struct Scene{kind:Kind,path:String,bg:TextureHandle,items:Vec<(String,&'static str,u32,TextureHandle)>,issues:Vec<String>}
-#[derive(Default)]
-pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>}
+struct Scene{kind:Kind,path:String,bg:TextureHandle,items:Vec<(String,&'static str,u32,TextureHandle)>,overlays:Vec<(Overlay,String,TextureHandle)>,issues:Vec<String>}
+pub struct Preview{kind:Kind,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,sample:bool,show_slots:bool,selected:Option<usize>,fuel:u32,progress:u32,animate:bool,animation_start:Option<f64>}
+impl Default for Preview{fn default()->Self{Self{kind:Kind::default(),scene:None,pending:None,error:None,sample:false,show_slots:false,selected:None,fuel:100,progress:50,animate:false,animation_start:None}}}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 fn upload(ui:&Ui,label:&str,im:RgbaImage)->TextureHandle{
     let color=egui::ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
     ui.ctx().load_texture(label,color,TextureOptions::NEAREST)
 }
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;}
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.selected=None;self.animate=false;self.animation_start=None;}
     fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Container preview busy");}
         let lease=Lease::acquire().context("Previous container worker is still stopping")?;
         let kind=self.kind;
-        let names=entries.iter().filter(|e|e.kind=="PNG"&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
+        let names=entries.iter().filter(|e|e.kind=="PNG"&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("container-preview".into()).spawn(move||{
             let result=prepare(kind,&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;hud_preview::decode(&b)},&cancel);
@@ -108,7 +167,8 @@ impl Preview{
             Ok(p) if p.kind==self.kind=>{
                 let bg=upload(ui,"container-background",p.bg);
                 let items=p.items.into_iter().map(|(path,label,count,im)|{let tex=upload(ui,&path,im);(path,label,count,tex)}).collect();
-                self.scene=Some(Scene{kind:p.kind,path:p.path,bg,items,issues:p.issues});
+                let overlays=p.overlays.into_iter().map(|(part,path,im)|{let tex=upload(ui,&path,im);(part,path,tex)}).collect();
+                self.scene=Some(Scene{kind:p.kind,path:p.path,bg,items,overlays,issues:p.issues});
             },
             Ok(_)=>{},Err(e)=>self.error=Some(format!("{e:#}")),
         }
@@ -128,6 +188,21 @@ impl Preview{
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
+        if scene.kind.furnace(){
+            ui.horizontal_wrapped(|ui|{
+                if ui.checkbox(&mut self.animate,"진행 애니메이션 반복").changed(){self.animation_start=None;}
+                ui.add_enabled_ui(!self.animate,|ui|{
+                    ui.add(egui::Slider::new(&mut self.fuel,0..=100).text("연료 %"));
+                    ui.add(egui::Slider::new(&mut self.progress,0..=100).text("제련 %"));
+                });
+            });
+            if self.animate{
+                let now=ui.input(|i|i.time);let start=*self.animation_start.get_or_insert(now);
+                let elapsed=(now-start).max(0.);self.fuel=100-((elapsed%12.)/12.*100.)as u32;self.progress=((elapsed%4.)/4.*100.)as u32;
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
+            ui.weak(format!("연료 {}% · 제련 {}% · 모의 상태, 게임 시간과 무관",self.fuel,self.progress));
+        }
         let geometry=slots(scene.kind);
         let k=(ui.available_width().max(1.)/176.).min(3.);
         let (rect,response)=ui.allocate_exact_size(Vec2::new(176.,scene.kind.height()as f32)*k,egui::Sense::click());
@@ -135,6 +210,14 @@ impl Preview{
         let uv=Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.));
         painter.image(scene.bg.id(),rect,uv,Color32::WHITE);
         let pointer=response.interact_pointer_pos();
+        for (part,path,tex) in &scene.overlays{
+            let percent=match part{Overlay::Flame=>self.fuel,Overlay::Arrow=>self.progress};
+            if let Some((logical,uv))=part.crop(percent){
+                let target=Rect::from_min_size(rect.min+logical.min.to_vec2()*k,logical.size()*k);
+                painter.image(tex.id(),target,uv,Color32::WHITE);
+                if response.clicked()&&pointer.is_some_and(|p|target.contains(p)){open=Some(path.clone());}
+            }
+        }
         for (i,s) in geometry.iter().enumerate(){
             let target=Rect::from_min_size(rect.min+Vec2::new(s.x as f32,s.y as f32)*k,Vec2::splat(16.*k));
             if response.clicked()&&pointer.is_some_and(|p|target.contains(p)){self.selected=Some(i);}
@@ -149,6 +232,7 @@ impl Preview{
         }
         ui.horizontal_wrapped(|ui|{
             if ui.button("배경 PNG 열기").clicked(){open=Some(scene.path.clone());}
+            for (part,path,_) in &scene.overlays{if ui.small_button(format!("{} PNG 열기",part.label())).clicked(){open=Some(path.clone());}}
             if let Some(i)=self.selected{if let Some(s)=geometry.get(i){
                 ui.label(format!("{} 슬롯 {} · ({}, {})",s.group,i+1,s.x,s.y));
                 if self.sample&&s.group=="보관함"{
@@ -165,7 +249,7 @@ impl Preview{
 mod tests{
     use super::*;
     #[test]fn slots_counts_and_bounds(){
-        for (kind,count) in [(Kind::Inventory,46),(Kind::Chest,63),(Kind::DoubleChest,90),(Kind::Crafting,46),(Kind::Furnace,39),(Kind::Hopper,41)]{
+        for (kind,count) in [(Kind::Inventory,46),(Kind::Chest,63),(Kind::DoubleChest,90),(Kind::Crafting,46),(Kind::Furnace,39),(Kind::BlastFurnace,39),(Kind::Smoker,39),(Kind::Hopper,41)]{
             let s=slots(kind);assert_eq!(s.len(),count);
             assert!(s.iter().all(|p|p.x+16<=176&&p.y+16<=kind.height()));
         }
@@ -178,6 +262,21 @@ mod tests{
         assert_eq!(panel(&im,Kind::DoubleChest).unwrap().dimensions(),(176,222));
         assert_eq!(panel(&RgbaImage::new(512,512),Kind::Hopper).unwrap().dimensions(),(352,266));
         assert!(panel(&RgbaImage::new(256,128),Kind::Chest).is_err());
+    }
+    #[test]fn progress_crop_anchors_and_clamps(){
+        assert!(Overlay::Flame.crop(0).is_none());assert!(Overlay::Arrow.crop(0).is_none());
+        let (r,uv)=Overlay::Flame.crop(50).unwrap();assert_eq!(r.min,egui::pos2(56.,43.));assert_eq!(r.bottom(),50.);assert_eq!(uv.min.y,0.5);
+        let (r,uv)=Overlay::Arrow.crop(50).unwrap();assert_eq!(r.min,egui::pos2(79.,34.));assert_eq!(r.width(),12.);assert_eq!(uv.max.x,0.5);
+        assert_eq!(Overlay::Arrow.crop(100),Overlay::Arrow.crop(u32::MAX));
+    }
+    #[test]fn modern_missing_part_never_falls_back_and_legacy_hd_crop(){
+        let kind=Kind::Smoker;let flame=Overlay::Flame.modern_path(kind);
+        let names=BTreeSet::from([kind.path(),flame.clone()]);
+        let p=prepare(kind,&names,|n|Ok(if n==flame{RgbaImage::new(14,14)}else{RgbaImage::new(256,256)}),&AtomicBool::new(false)).unwrap();
+        assert_eq!(p.overlays.len(),1);assert_eq!(p.overlays[0].1,flame);assert!(p.issues.iter().any(|s|s.contains("burn_progress")));
+        let mut im=RgbaImage::new(512,512);im.put_pixel(352,28,image::Rgba([1,2,3,4]));
+        let crop=Overlay::Arrow.legacy_crop(&im).unwrap();assert_eq!(crop.dimensions(),(48,32));assert_eq!(crop.get_pixel(0,0).0,[1,2,3,4]);
+        assert_eq!(Overlay::Flame.legacy_crop(&im).unwrap().dimensions(),(28,28));
     }
     #[test]fn sample_item_fallback_and_missing_guard(){
         let names=BTreeSet::from([Kind::Furnace.path(),"assets/minecraft/textures/items/apple.png".to_owned()]);

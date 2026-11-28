@@ -100,14 +100,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #80, Windows and Mesa GL CI passed): explicit project-local lossless PCM checkpoints with source binding, checksum, bounded restore and atomic publication. See docs/SOUND_DRAFT_RECOVERY.md.
 - Merged (PR #80): opt-in debounced automatic checkpoint, separate manual/auto recovery and confirmed current-source deletion.
 - Merged (PR #81, Windows and Mesa GL CI passed): GUI texture atlas inspector, legacy container/hotbar region presets, screen placement preview and pixel selection bridge. See docs/GUI_ATLAS.md.
-- Source implemented (CI pending): bounded multi-texture HUD scene with modern/legacy resource resolution, heart/hunger/armor/XP state and hotbar selection. See docs/HUD_PREVIEW.md.
-- Source implemented (CI pending): inventory/chest/crafting/furnace/hopper scene preview with bounded background and sample item textures, slot inspection, click navigation. See docs/CONTAINER_PREVIEW.md.
-- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; container progress overlays and sprite scaling metadata; version migration and pack comparison.
+- Merged (PR #82, Windows and Mesa GL CI passed): bounded multi-texture HUD scene with modern/legacy resource resolution, heart/hunger/armor/XP state and hotbar selection. See docs/HUD_PREVIEW.md.
+- Merged (PR #83, Windows and Mesa GL CI passed): inventory/chest/crafting/furnace/hopper scene preview with bounded background and sample item textures, slot inspection, click navigation. See docs/CONTAINER_PREVIEW.md.
+- Source implemented (CI pending): furnace, blast furnace and smoker progress sprites, manual fuel/cook state, looped animation and legacy/modern resolution. See docs/CONTAINER_PROGRESS.md.
+- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; sprite scaling metadata and GUI layout workspace; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #81)
+## Initial regression tests (Windows CI passed through PR #83)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
