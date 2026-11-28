@@ -8,7 +8,7 @@ pub(super) struct Companions{
     inspected:Option<(String,RgbaImage)>,baseline:Option<(String,Vec<u8>)>,confirm:bool,channel:usize,key:Option<usize>,tex:Option<TextureHandle>,notice:Option<String>,
 }
 impl Companions{
-    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,source:&str,im:&RgbaImage,saved:Option<&[u8]>,open:&[&str],suffix:&str,draft:Option<&RgbaImage>)->bool{
+    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,source:&str,im:&RgbaImage,saved:Option<&[u8]>,open:&[&str],suffix:&str,draft:Option<&RgbaImage>,publish_meta:Option<&serde_json::Value>)->bool{
         let mut created=false;
         if pbr_companion_name(source,"n").is_err(){return false;}
         egui::CollapsingHeader::new("프로젝트 PBR 관련 파일").default_open(false).show(ui,|ui|{
@@ -47,19 +47,26 @@ impl Companions{
             }
             let name=pbr_companion_name(source,suffix).expect("validated suffix");
             let absent=matches!(project.pbr_resource_exists(&name),Ok(false));
-            let no_meta=matches!(project.pbr_resource_exists(&format!("{source}.mcmeta")),Ok(false))&&!open.iter().any(|n|n.eq_ignore_ascii_case(&format!("{source}.mcmeta")));
+            let source_meta_closed=!open.iter().any(|n|n.eq_ignore_ascii_case(&format!("{source}.mcmeta")));
+            let source_meta_exists=project.pbr_resource_exists(&format!("{source}.mcmeta"));
+            let no_meta=matches!(&source_meta_exists,Ok(false))&&source_meta_closed;
+            let animated=matches!(&source_meta_exists,Ok(true))&&source_meta_closed&&publish_meta.is_some();
             let target_closed=!open.iter().any(|n|n.eq_ignore_ascii_case(&name)||n.eq_ignore_ascii_case(&format!("{name}.mcmeta")));
-            let enabled=absent&&no_meta&&target_closed&&saved.is_some()&&draft.is_some_and(|d|d.dimensions()==im.dimensions());
-            ui.weak("원본 저장 후 생성/갱신 · 애니메이션 미지원 · 일반 픽셀 편집기로 알파 데이터 수정 주의");
-            if ui.add_enabled(enabled,egui::Button::new(format!("현재 생성 결과를 _{suffix}.png로 추가"))).clicked(){
+            let target_meta_absent=matches!(project.pbr_resource_exists(&format!("{name}.mcmeta")),Ok(false));
+            let enabled=absent&&target_meta_absent&&(no_meta||animated)&&target_closed&&saved.is_some()&&draft.is_some_and(|d|d.dimensions()==im.dimensions());
+            ui.weak("원본 저장 후 생성 · 애니메이션은 새 PNG와 mcmeta 함께 저장 · 기존 애니메이션 갱신 미지원 · 일반 픽셀 편집기로 알파 데이터 수정 주의");
+            if matches!(&source_meta_exists,Ok(true)){ui.weak("원본 mcmeta 저장 및 탭 닫기 후 PBR 설정 다시 읽기. 저장된 메타데이터 전체를 복제합니다.");}
+            if ui.add_enabled(enabled,egui::Button::new(if animated{format!("_{suffix}.png + mcmeta 함께 추가")}else{format!("현재 생성 결과를 _{suffix}.png로 추가")})).clicked(){
                 if let (Some(bytes),Some(data))=(saved,draft){
-                    match project.create_pbr_companion(source,suffix,bytes,data){
+                    let result=if animated{
+                        match publish_meta{Some(m)=>project.create_animated_pbr_companion(source,suffix,bytes,m,data),None=>Err(anyhow::anyhow!("Missing animation metadata"))}
+                    }else{project.create_pbr_companion(source,suffix,bytes,data)};
+                    match result{
                         Ok(n)=>{created=true;self.notice=Some(format!("추가 완료: {n}"));self.inspected=Some((n,data.clone()));self.baseline=None;self.confirm=false;self.key=None;self.tex=None;},
                         Err(e)=>self.notice=Some(format!("추가 실패: {e:#}")),
                     }
                 }
             }
-            let target_meta_absent=matches!(project.pbr_resource_exists(&format!("{name}.mcmeta")),Ok(false));
             let inspected_target=self.baseline.as_ref().is_some_and(|(n,_)|n==&name)&&self.inspected.as_ref().is_some_and(|(n,d)|n==&name&&d.dimensions()==im.dimensions());
             let update_ready=inspected_target&&no_meta&&target_meta_absent&&target_closed&&saved.is_some()&&draft.is_some_and(|d|d.dimensions()==im.dimensions());
             if !update_ready{self.confirm=false;}

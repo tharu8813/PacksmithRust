@@ -86,7 +86,7 @@ pub(super) struct Lab{
 impl Lab{
     pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;self.companions=Default::default();}
     pub(super) fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
-    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str],grid:FrameSize,valid:bool)->bool{
+    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str],grid:FrameSize,valid:bool,publish_meta:Option<&serde_json::Value>)->bool{
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
             let before=self.params;
             let p=&mut self.params;
@@ -145,7 +145,7 @@ impl Lab{
                 if dirty{self.clear_output();}
             }
             ui.weak("합성 이미지 기준 · 투명 픽셀은 중립 재질 · A는 투명도가 아닙니다.");
-            ui.weak("애니메이션은 물리 프레임별 생성 후 외부 PNG로 저장할 수 있습니다. 프로젝트 애니메이션 동반 파일 생성 및 게임 내 렌더링은 미지원.");
+            ui.weak("애니메이션은 물리 프레임별 생성 · 새 프로젝트 동반 PNG + mcmeta 저장 지원 · 게임 내 렌더링 미지원.");
             if allowed{self.store_ui(ui,project,name,im);}
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
             if ui.add_enabled(allowed&&valid,egui::Button::new("LabPBR 맵 생성")).clicked(){
@@ -182,7 +182,7 @@ impl Lab{
             if let Some(n)=&self.notice{ui.label(n);}
         });
         let suffix=if self.params.kind==Kind::Normal{"n"}else{"s"};
-        self.companions.show(ui,project,name,im,saved,open_names,suffix,self.output.as_ref())
+        self.companions.show(ui,project,name,im,saved,open_names,suffix,self.output.as_ref(),publish_meta)
     }
 }
 #[cfg(test)]

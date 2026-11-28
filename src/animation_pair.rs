@@ -84,6 +84,15 @@ fn publish(dir:&Path,i:&Intent)->Result<()>{
 fn compatible(current:&Option<String>,old:&Option<String>,new:&str)->bool{
     current==old||current.as_deref()==Some(new)
 }
+fn write_target(path:&Path,bytes:&[u8],old:&Option<String>)->Result<()>{
+    if old.is_some(){return atomic(path,bytes);}
+    let parent=path.parent().context("Missing animation target directory")?;
+    fs::create_dir_all(parent)?;
+    use std::io::Write;
+    let mut t=tempfile::NamedTempFile::new_in(parent)?;
+    t.write_all(bytes)?;t.as_file().sync_all()?;t.persist_noclobber(path)?;
+    Ok(())
+}
 fn finish(dir:&Path,i:&Intent)->Result<()>{
     let h=&i.header;let(a,b)=paths(dir,&h.name)?;
     let ca=fingerprint(&a,MAX_PNG)?;let cb=fingerprint(&b,MAX_META)?;
@@ -91,14 +100,20 @@ fn finish(dir:&Path,i:&Intent)->Result<()>{
     if !compatible(&ca,&h.old_png,&h.new_png)||!compatible(&cb,&h.old_meta,&h.new_meta){
         bail!("Animation journal conflicts with external changes; journal preserved at {}",path(dir)?.display());
     }
-    if ca.as_deref()!=Some(h.new_png.as_str()){atomic(&a,&i.png)?;}
-    if cb.as_deref()!=Some(h.new_meta.as_str()){atomic(&b,&i.meta)?;}
+    if ca.as_deref()!=Some(h.new_png.as_str()){write_target(&a,&i.png,&h.old_png)?;}
+    if cb.as_deref()!=Some(h.new_meta.as_str()){write_target(&b,&i.meta,&h.old_meta)?;}
     if fingerprint(&a,MAX_PNG)?.as_deref()!=Some(h.new_png.as_str())||fingerprint(&b,MAX_META)?.as_deref()!=Some(h.new_meta.as_str()){bail!("Animation pair verification failed; journal retained");}
     fs::remove_file(path(dir)?)?;Ok(())
 }
 pub(super) fn save(dir:&Path,name:&str,png:&[u8],meta:&[u8])->Result<()>{
     let i=prepare(dir,name,png,meta)?;publish(dir,&i)?;
     finish(dir,&i).context("Paired save interrupted; reopen the project to recover. Journal retained unless both files were verified.")
+}
+pub(super) fn save_new(dir:&Path,name:&str,png:&[u8],meta:&[u8])->Result<()>{
+    let i=prepare(dir,name,png,meta)?;
+    if i.header.old_png.is_some()||i.header.old_meta.is_some(){bail!("New animation pair target already exists");}
+    publish(dir,&i)?;
+    finish(dir,&i).context("New paired save interrupted; reopen project to recover. Journal retained unless both files verified.")
 }
 pub(super) fn recover(dir:&Path)->Result<()>{
     let Some(bytes)=read_optional(&path(dir)?,12+MAX_HEADER+MAX_PNG+MAX_META)?else{return Ok(());};
@@ -114,6 +129,20 @@ mod tests{
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(2,h,Rgba([c,0,0,255]))).write_to(&mut out,image::ImageFormat::Png).unwrap();out.into_inner()
     }
     const META:&[u8]=br#"{"animation":{"width":2,"height":2,"frames":[0,1]}}"#;
+    #[test]fn new_pair_never_replaces_existing_target(){
+        let d=tempfile::tempdir().unwrap();let(a,b)=paths(d.path(),NAME).unwrap();
+        atomic(&b,META).unwrap();
+        assert!(save_new(d.path(),NAME,&png(4,2),META).is_err());
+        assert!(!a.exists());assert_eq!(fs::read(&b).unwrap(),META);assert!(check_clear(d.path()).is_ok());
+        fs::remove_file(&b).unwrap();save_new(d.path(),NAME,&png(4,2),META).unwrap();
+        assert!(save_new(d.path(),NAME,&png(4,3),META).is_err());
+        assert_eq!(fs::read(&a).unwrap(),png(4,2));
+    }
+    #[test]fn new_target_writer_refuses_late_file(){
+        let d=tempfile::tempdir().unwrap();let p=d.path().join("late.png");
+        atomic(&p,b"external").unwrap();
+        assert!(write_target(&p,b"new",&None).is_err());assert_eq!(fs::read(p).unwrap(),b"external");
+    }
     #[test]fn pair_save_and_cleanup(){
         let d=tempfile::tempdir().unwrap();let im=png(4,7);
         save(d.path(),NAME,&im,META).unwrap();let(a,b)=paths(d.path(),NAME).unwrap();
