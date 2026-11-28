@@ -98,6 +98,50 @@ fn time_frame(seconds:f64,rate:u32,total:u64)->u64{
     if !seconds.is_finite(){return 0;}
     (seconds.max(0.)*rate as f64).round().min(total as f64)as u64
 }
+// All view/selection coordinates refer to decoded PCM frames, never pixel or bucket indices.
+#[derive(Clone,Copy,Debug)]
+struct WaveView{zoom:u32,start:u64}
+impl Default for WaveView{fn default()->Self{Self{zoom:1,start:0}}}
+impl WaveView{
+    fn width(self,total:u64,bucket:u64)->u64{
+        let minimum=bucket.saturating_mul(8).min(total).max(1);
+        total.div_ceil(self.zoom.clamp(1,32)as u64).max(minimum).min(total)
+    }
+    fn range(self,total:u64,bucket:u64)->Range{
+        let width=self.width(total,bucket);
+        let start=self.start.min(total.saturating_sub(width));
+        Range{start,end:start+width}
+    }
+    fn set_zoom(&mut self,zoom:u32,total:u64,bucket:u64){
+        let old=self.range(total,bucket);
+        let center=old.start+(old.end-old.start)/2;
+        self.zoom=zoom.clamp(1,32);
+        let width=self.width(total,bucket);
+        self.start=center.saturating_sub(width/2).min(total.saturating_sub(width));
+    }
+}
+fn fraction_frame(range:Range,t:f64)->u64{
+    if !t.is_finite(){return range.start;}
+    range.start+((range.end-range.start)as f64*t.clamp(0.,1.)).round()as u64
+}
+fn selection(a:u64,b:u64,total:u64)->Option<Range>{Range::new(a.min(b),a.max(b),total)}
+fn frame_x(rect:egui::Rect,view:Range,frame:u64)->f32{
+    let t=(frame.clamp(view.start,view.end)-view.start)as f64/(view.end-view.start).max(1)as f64;
+    rect.left()+rect.width()*t as f32
+}
+fn paint_range(painter:&egui::Painter,rect:egui::Rect,view:Range,range:Range,color:Color32){
+    if let Some(r)=Range::new(range.start.max(view.start),range.end.min(view.end),view.end){
+        painter.rect_filled(egui::Rect::from_min_max(Pos2::new(frame_x(rect,view,r.start),rect.top()),Pos2::new(frame_x(rect,view,r.end),rect.bottom())),0.,color);
+    }
+}
+impl Wave{
+    fn envelope(&self,range:Range,ch:usize)->Peak{
+        let first=(range.start/self.span)as usize;
+        let end=(range.end.div_ceil(self.span)as usize).min(self.bins.len());
+        if first>=end||ch>=self.channels{return Peak::default();}
+        self.bins[first..end].iter().fold(Peak::default(),|acc,p|acc.merge(p[ch]))
+    }
+}
 struct ClipSource{pcm:Arc<Vec<i16>>,channels:u16,rate:u32,index:usize,start:usize,end:usize,repeat:bool}
 impl ClipSource{
     fn new(pcm:Arc<Vec<i16>>,channels:u16,rate:u32,start:u64,range:Range,repeat:bool)->Result<Self>{
@@ -156,14 +200,15 @@ struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:b
 pub struct Preview{
     result:Option<Analysis>,error:Option<String>,pending:Option<Pending>,
     playback:Option<Playback>,volume:u32,position:f64,loop_mode:LoopMode,region:Option<Range>,
+    view:WaveView,selected:Option<Range>,drag_anchor:Option<(usize,u64)>,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None}}
 }
 impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
     pub fn stop_playback(&mut self){
-        self.playback=None;self.position=0.;
+        self.playback=None;self.position=0.;self.drag_anchor=None;
         if let Some(p)=&self.pending{if p.playback{p.cancel.store(true,Ordering::Relaxed);}}
     }
     fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool){
@@ -255,6 +300,7 @@ impl Preview{
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let mut seek_request=None;
         let mut loop_changed=false;
+        let mut apply_selection=false;
         if let Some(a)=&self.result{
             let duration=a.wave.frames as f64/a.rate as f64;
             ui.label(format!("Vorbis · {} Hz · {} 채널 · {:.3}초 · {} PCM 프레임",a.rate,a.wave.channels,duration,a.wave.frames));
@@ -287,42 +333,91 @@ impl Preview{
             if mode!=self.loop_mode||region!=old{
                 self.loop_mode=mode;self.region=Some(region);loop_changed=true;
             }
+            let total=a.wave.frames;let bucket=a.wave.span;
+            let mut zoom=self.view.zoom;
+            ui.horizontal_wrapped(|ui|{
+                ui.label("파형 보기");
+                if ui.add(egui::Slider::new(&mut zoom,1..=32).suffix("×")).changed(){self.view.set_zoom(zoom,total,bucket);self.drag_anchor=None;}
+                if ui.button("전체 보기").clicked(){self.view=WaveView::default();self.drag_anchor=None;}
+                if ui.button("재생 위치 중심").clicked(){
+                    let width=self.view.width(total,bucket);
+                    self.view.start=time_frame(self.position,a.rate,total).saturating_sub(width/2).min(total-width);
+                    self.drag_anchor=None;
+                }
+            });
+            let width=self.view.width(total,bucket);
+            if total>width{
+                let mut start=self.view.range(total,bucket).start as f64/a.rate as f64;
+                if ui.add(egui::Slider::new(&mut start,0.0..=(total-width)as f64/a.rate as f64).text("가로 이동 (초)")).changed(){
+                    self.view.start=time_frame(start,a.rate,total).min(total-width);self.drag_anchor=None;
+                }
+            }
+            let view=self.view.range(total,bucket);
+            ui.weak(format!("표시 {:.3}–{:.3}초 · 파형 해상도 {:.3}초/버킷",view.start as f64/a.rate as f64,view.end as f64/a.rate as f64,bucket as f64/a.rate as f64));
+            ui.horizontal_wrapped(|ui|{
+                if let Some(r)=self.selected{
+                    ui.label(format!("선택 {:.3}–{:.3}초 ({:.3}초)",r.start as f64/a.rate as f64,r.end as f64/a.rate as f64,(r.end-r.start)as f64/a.rate as f64));
+                }else{ui.weak("드래그하여 편집 구간 선택");}
+                if ui.add_enabled(self.selected.is_some()&&self.pending.is_none(),egui::Button::new("선택 구간 반복")).clicked(){apply_selection=true;}
+                if ui.add_enabled(self.selected.is_some(),egui::Button::new("선택 해제")).clicked(){self.selected=None;self.drag_anchor=None;}
+                if ui.button("전체 선택").clicked(){self.selected=Range::new(0,total,total);}
+            });
             for ch in 0..a.wave.channels{
                 ui.label(format!("채널 {}",ch+1));
-                let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::click());
-                if self.pending.is_none()&&response.clicked(){if let Some(pos)=response.interact_pointer_pos(){seek_request=Some(duration*((pos.x-rect.left())/rect.width()).clamp(0.,1.)as f64);}}
+                let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::click_and_drag());
+                let to_frame=|pos:Pos2|fraction_frame(view,((pos.x-rect.left())/rect.width())as f64);
+                if self.pending.is_none(){
+                    if response.drag_started(){
+                        let origin=ui.ctx().input(|i|i.pointer.press_origin()).or_else(||response.interact_pointer_pos());
+                        if let Some(pos)=origin{self.drag_anchor=Some((ch,to_frame(pos)));self.selected=None;}
+                    }
+                    if response.dragged()||response.drag_stopped(){
+                        if let (Some((channel,anchor)),Some(pos))=(self.drag_anchor,response.interact_pointer_pos()){
+                            if channel==ch{self.selected=selection(anchor,to_frame(pos),total);}
+                        }
+                    }
+                    if response.drag_stopped()&&self.drag_anchor.is_some_and(|(channel,_)|channel==ch){self.drag_anchor=None;}
+                    if response.clicked(){if let Some(pos)=response.interact_pointer_pos(){seek_request=Some(to_frame(pos)as f64/a.rate as f64);}}
+                }
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,3.,ui.visuals().extreme_bg_color);
                 if self.loop_mode==LoopMode::Region{
                     let r=self.region.unwrap_or(Range{start:0,end:a.wave.frames});
-                    let left=rect.left()+rect.width()*(r.start as f64/a.wave.frames as f64)as f32;
-                    let right=rect.left()+rect.width()*(r.end as f64/a.wave.frames as f64)as f32;
-                    painter.rect_filled(egui::Rect::from_min_max(Pos2::new(left,rect.top()),Pos2::new(right,rect.bottom())),0.,Color32::from_rgba_unmultiplied(90,180,100,40));
+                    paint_range(&painter,rect,view,r,Color32::from_rgba_unmultiplied(90,180,100,40));
                 }
+                if let Some(r)=self.selected{paint_range(&painter,rect,view,r,Color32::from_rgba_unmultiplied(80,145,245,65));}
                 let mid=rect.center().y;let half=rect.height()*0.46;
                 painter.line_segment([Pos2::new(rect.left(),mid),Pos2::new(rect.right(),mid)],Stroke::new(1.,ui.visuals().weak_text_color()));
                 // Aggregate bins by display column instead of drawing thousands of overlapping lines.
-                let cols=(rect.width().ceil()as usize).clamp(1,MAX_BINS).min(a.wave.bins.len().max(1));
+                let visible=view.end-view.start;
+                let cols=(rect.width().ceil()as usize).clamp(1,MAX_BINS).min(visible.div_ceil(bucket).max(1)as usize);
                 for x in 0..cols{
-                    let start=x*a.wave.bins.len()/cols;let end=(x+1)*a.wave.bins.len()/cols;
-                    let peak=a.wave.bins[start..end].iter().fold(Peak::default(),|acc,p|acc.merge(p[ch]));
+                    let start=view.start+x as u64*visible/cols as u64;
+                    let end=view.start+(x+1)as u64*visible/cols as u64;
+                    let peak=a.wave.envelope(Range{start,end},ch);
                     let px=rect.left()+(x as f32+0.5)*rect.width()/cols as f32;
                     let y1=mid-peak.high as f32/32768.*half;let y2=mid-peak.low as f32/32768.*half;
                     painter.line_segment([Pos2::new(px,y1),Pos2::new(px,y2)],Stroke::new(1.,Color32::from_rgb(85,170,220)));
                 }
-                let play_x=rect.left()+rect.width()*(self.position/duration).clamp(0.,1.)as f32;
-                painter.line_segment([Pos2::new(play_x,rect.top()),Pos2::new(play_x,rect.bottom())],Stroke::new(1.5,Color32::from_rgb(255,190,80)));
+                let frame=time_frame(self.position,a.rate,total);
+                if frame>=view.start&&frame<=view.end{
+                    let play_x=frame_x(rect,view,frame);
+                    painter.line_segment([Pos2::new(play_x,rect.top()),Pos2::new(play_x,rect.bottom())],Stroke::new(1.5,Color32::from_rgb(255,190,80)));
+                }
                 if let Some(pos)=ui.ctx().pointer_hover_pos().filter(|p|rect.contains(*p)){
                     let t=((pos.x-rect.left())/rect.width()).clamp(0.,1.);
                     let x=rect.left()+rect.width()*t;
                     painter.line_segment([Pos2::new(x,rect.top()),Pos2::new(x,rect.bottom())],Stroke::new(1.,Color32::WHITE));
-                    painter.text(Pos2::new(x.min(rect.right()-45.).max(rect.left()),rect.top()+2.),egui::Align2::LEFT_TOP,format!("{:.2}s",duration*t as f64),egui::FontId::monospace(10.),ui.visuals().text_color());
+                    painter.text(Pos2::new(x.min(rect.right()-45.).max(rect.left()),rect.top()+2.),egui::Align2::LEFT_TOP,format!("{:.3}s",fraction_frame(view,t as f64)as f64/a.rate as f64),egui::FontId::monospace(10.),ui.visuals().text_color());
                 }
             }
-            ui.horizontal(|ui|{ui.weak("0초");ui.allocate_space(Vec2::new((ui.available_width()-70.).max(0.),0.));ui.weak(format!("{duration:.2}초"));});
+            ui.horizontal(|ui|{ui.weak(format!("{:.3}초",view.start as f64/a.rate as f64));ui.allocate_space(Vec2::new((ui.available_width()-90.).max(0.),0.));ui.weak(format!("{:.3}초",view.end as f64/a.rate as f64));});
+        }
+        if apply_selection{
+            if let Some(r)=self.selected{self.region=Some(r);self.loop_mode=LoopMode::Region;loop_changed=true;}
         }
         if let Some(pos)=seek_request{self.seek(pos);}else if loop_changed{self.seek(self.position);}
-        ui.weak("파형 클릭으로 탐색 · A/B 구간 반복 · 탭 전환 시 정지 · 원본 파일 변경 없음");
+        ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 파형 확대는 저장된 피크 해상도까지 · 원본 파일 변경 없음");
     }
 }
 #[cfg(test)]
@@ -375,6 +470,26 @@ mod tests{
         assert_eq!(time_frame(0.15,100,100),15);assert_eq!(time_frame(f64::NAN,100,100),0);
         assert_eq!(time_frame(9.,100,100),100);
         let pcm=Arc::new(vec![1,2]);assert!(ClipSource::new(pcm,2,100,0,Range{start:0,end:2},true).is_err());
+    }
+    #[test]fn view_zoom_pan_and_short_clips_stay_bounded(){
+        let mut v=WaveView::default();assert_eq!(v.range(10000,128),Range{start:0,end:10000});
+        v.set_zoom(32,10000,128);assert_eq!(v.range(10000,128),Range{start:4488,end:5512});
+        v.start=u64::MAX;assert_eq!(v.range(10000,128),Range{start:8976,end:10000});
+        assert_eq!(v.range(9,128),Range{start:0,end:9});
+        v.set_zoom(0,10000,128);assert_eq!(v.range(10000,128),Range{start:0,end:10000});
+    }
+    #[test]fn frame_coordinates_and_reverse_selection_are_exact(){
+        let r=Range{start:200,end:600};
+        assert_eq!(fraction_frame(r,0.25),300);assert_eq!(fraction_frame(r,-1.),200);assert_eq!(fraction_frame(r,2.),600);
+        assert_eq!(selection(550,300,1000),Some(Range{start:300,end:550}));assert!(selection(300,300,1000).is_none());
+        assert_eq!(selection(2000,500,1000),Some(Range{start:500,end:1000}));
+    }
+    #[test]fn zoom_envelope_uses_actual_bucket_span_and_partial_tail(){
+        let mut w=Wave::new(1).unwrap();let mut pcm=vec![0;257];pcm[0]=-200;pcm[128]=300;pcm[256]=900;
+        w.push(&pcm,&AtomicBool::new(false)).unwrap();let w=w.finish();
+        assert_eq!(w.envelope(Range{start:128,end:256},0),Peak{low:0,high:300});
+        assert_eq!(w.envelope(Range{start:256,end:257},0),Peak{low:0,high:900});
+        assert_eq!(w.envelope(Range{start:127,end:129},0),Peak{low:-200,high:300});
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;
