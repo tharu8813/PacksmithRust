@@ -16,26 +16,33 @@ pub struct Prepared{
     images:BTreeMap<String,ColorImage>,
     issues:Vec<String>,
 }
+impl Prepared{pub fn add_issue(&mut self,issue:String){self.issues.push(issue);}}
 fn decode(path:&Path)->Result<ColorImage>{
     if std::fs::metadata(path)?.len()>MAX_SOURCE_BYTES{bail!("PNG exceeds preview byte limit");}
     let (w,h)=image::ImageReader::open(path)?.into_dimensions()?;
     if w==0||h==0||w>MAX_SOURCE_SIDE||h>MAX_SOURCE_SIDE{bail!("PNG exceeds preview dimensions");}
-    let image=image::ImageReader::open(path)?.decode()?;
+    let image=image::ImageReader::open(path)?.decode()?.to_rgba8();
+    Ok(preview_image(&image))
+}
+fn preview_image(image:&image::RgbaImage)->ColorImage{
+    let (w,h)=image.dimensions();
     // Preserve pixel art and the source aspect ratio. Animation strips remain intact.
     let rgba=if w.max(h)>PREVIEW_SIDE{
         let scale=PREVIEW_SIDE as f32/w.max(h) as f32;
-        image.resize_exact(((w as f32*scale).round()as u32).max(1),((h as f32*scale).round()as u32).max(1),
-            image::imageops::FilterType::Nearest).to_rgba8()
-    }else{image.to_rgba8()};
-    Ok(ColorImage::from_rgba_unmultiplied([rgba.width()as usize,rgba.height()as usize],rgba.as_raw()))
+        image::imageops::resize(image,((w as f32*scale).round()as u32).max(1),((h as f32*scale).round()as u32).max(1),image::imageops::FilterType::Nearest)
+    }else{image.clone()};
+    ColorImage::from_rgba_unmultiplied([rgba.width()as usize,rgba.height()as usize],rgba.as_raw())
 }
 pub fn prepare(project:&Project,mesh:&Mesh,cancel:&AtomicBool)->Result<Prepared>{
+    prepare_with_overlays(project,mesh,&BTreeMap::new(),cancel)
+}
+pub fn prepare_with_overlays(project:&Project,mesh:&Mesh,overlays:&BTreeMap<String,image::RgbaImage>,cancel:&AtomicBool)->Result<Prepared>{
     let names:BTreeSet<_>=mesh.surfaces.iter().filter_map(|s|s.texture.as_ref()).collect();
     let mut out=Prepared::default();
     for (i,name) in names.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){bail!("Cancelled")}
         if i>=MAX_TEXTURES{out.issues.push("Preview texture limit reached (64)".into());break;}
-        let decoded=project.local(name).ok_or_else(||anyhow::anyhow!("Texture not available locally")).and_then(|p|decode(&p));
+        let decoded=if let Some(image)=overlays.get(name){Ok(preview_image(image))}else{project.local(name).ok_or_else(||anyhow::anyhow!("Texture not available locally")).and_then(|p|decode(&p))};
         match decoded{
             Ok(image)=>{out.images.insert(name.clone(),image);}
             Err(e)=>{if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: {e}"));}}
@@ -79,8 +86,8 @@ pub struct Preview{
 }
 impl Preview{
     pub fn clear(&mut self){*self=Self::default();}
-    pub fn set(&mut self,prepared:Prepared){
-        self.clear();self.prepared=prepared;self.open=true;
+    pub fn replace(&mut self,prepared:Prepared){
+        self.prepared=prepared;self.textures.clear();
     }
     fn upload(&mut self,ctx:&egui::Context){
         // Bound uploads per frame; request another frame for outstanding textures.
@@ -96,14 +103,14 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool){
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>){
         if !self.open{return;}
         self.upload(ctx);
         let mut open=self.open;
         egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport"))
             .open(&mut open).default_size([620.,510.]).min_width(340.).resizable(true)
             .show(ctx,|ui|{ui.add_enabled_ui(enabled,|ui|{
-                ui.weak(name);
+                ui.weak(name);if let Some(status)=status{ui.colored_label(Color32::YELLOW,status);}else{ui.weak("자동 갱신 활성화");}
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                     ui.checkbox(&mut self.wireframe,"와이어프레임");
