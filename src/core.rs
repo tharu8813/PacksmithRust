@@ -408,6 +408,28 @@ impl Project {
     pub fn overrides(&self)->Result<BTreeSet<String>> {animation_pair::check_clear(&self.dir)?;let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{animation_pair::check_clear(&self.dir).ok()?;let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{animation_pair::check_clear(&self.dir)?;let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
+    /// Bound full saved-pack content fingerprint; never read vanilla or follow linked paths.
+    pub(crate) fn migration_stamp(&self,names:&BTreeSet<String>,cancel:&AtomicBool)->Result<String>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        if names.len()>200_000{bail!("Pack fingerprint path limit");}
+        let mut left=512u64*1024*1024;let mut hash=Sha1::new();let mut block=[0u8;64*1024];
+        for n in names{
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            let path=joined(&self.pack(),n)?;let mut f=fs::File::open(path)?;let m=f.metadata()?;
+            let size=m.len();if !m.is_file()||size>left{bail!("Pack fingerprint byte limit");}
+            hash.update((n.len()as u64).to_le_bytes());hash.update(n.as_bytes());hash.update(size.to_le_bytes());
+            let mut remain=size;
+            while remain>0{
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                let cap=remain.min(block.len()as u64)as usize;let count=f.read(&mut block[..cap])?;
+                if count==0{bail!("File changed during fingerprint");}
+                remain-=count as u64;left-=count as u64;hash.update(&block[..count]);
+            }
+            if f.read(&mut block[..1])?!=0||f.metadata()?.len()!=size{bail!("File changed during fingerprint");}
+        }
+        if &self.overrides()?!=names{bail!("Saved file list changed");}
+        Ok(format!("{:x}",hash.finalize()))
+    }
     pub(crate) fn read_override_bounded(&self,n:&str,limit:u64,cancel:&AtomicBool)->Result<Vec<u8>>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
