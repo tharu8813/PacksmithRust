@@ -1,7 +1,7 @@
 //! Explicit saved-resource HUD scene. No in-game rendering or pack-stack simulation.
-use crate::{Doc,catalog::Entry,core::Project,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats}};
+use crate::{Doc,catalog::Entry,core::Project,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats},gui_texture_pool::Pool};
 use anyhow::{bail,Context,Result};
-use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,TextureHandle,TextureOptions};
+use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,TextureHandle};
 use image::RgbaImage;
 use std::{collections::{BTreeMap,BTreeSet},io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
 const LIMIT:u64=16*1024*1024;
@@ -101,10 +101,10 @@ fn draws(s:State)->Vec<Draw>{
 struct Pending{rx:mpsc::Receiver<Result<(Prepared,Cache,Stats)>>,cancel:Arc<AtomicBool>}
 struct Scene{layout:Layout,textures:BTreeMap<Part,(String,TextureHandle)>,issues:Vec<String>}
 #[derive(Default)]
-pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,live:Refresh,cache:Cache,stats:Stats}
+pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,live:Refresh,cache:Cache,stats:Stats,gpu:Pool<Part>}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.live.invalidate();self.cache=Cache::default();self.stats=Stats::default();}
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.live.invalidate();self.cache=Cache::default();self.stats=Stats::default();self.gpu=Pool::default();}
     fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc],force:bool)->Result<()>{
         if self.pending.is_some(){bail!("HUD load already active");}
         let lease=Lease::acquire().context("Previous HUD worker is still stopping")?;
@@ -126,9 +126,10 @@ impl Preview{
         match result{
             Ok((p,cache,stats))=>{
                 self.cache=cache;self.stats=stats;
+                self.gpu.retain(|part|p.images.contains_key(part));self.gpu.reset_stats();
                 let textures=p.images.into_iter().map(|(part,(path,im))|{
-                    let color=egui::ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
-                    (part,(path,ui.ctx().load_texture(format!("hud-{part:?}"),color,TextureOptions::NEAREST)))
+                    let tex=self.gpu.put(ui.ctx(),part,&format!("hud-{part:?}"),im);
+                    (part,(path,tex))
                 }).collect();
                 self.scene=Some(Scene{layout:p.layout,textures,issues:p.issues});
             },
@@ -148,7 +149,7 @@ impl Preview{
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
-        ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));
+        ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));ui.weak(self.gpu.stats().summary());
         ui.label(format!("{:?} · {} / {} 텍스처",scene.layout,scene.textures.len(),SPECS.len()));
         ui.horizontal_wrapped(|ui|{
             ui.add(egui::Slider::new(&mut self.state.health,0..=20).text("체력"));

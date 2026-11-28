@@ -1,7 +1,7 @@
 //! Project-local, preview-only GUI composition workspace.
-use crate::{Doc,catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats}};
+use crate::{Doc,catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats},gui_texture_pool::Pool};
 use anyhow::{bail,Context,Result};
-use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,Stroke,StrokeKind,TextureHandle,TextureOptions};
+use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,Stroke,StrokeKind,TextureHandle};
 use image::RgbaImage;
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},io::{Read,Write},path::Path,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
@@ -119,12 +119,12 @@ struct Rendered{name:String,w:u32,h:u32,texture:TextureHandle}
 pub struct Workspace{
     layout:Layout,saved:Layout,selected:Option<usize>,filter:String,assets:Option<Assets>,pending:Option<Pending>,
     rendered:BTreeMap<usize,Rendered>,drag:Option<(usize,u32,u32,Pos2)>,notice:Option<String>,confirm_replace:bool,confirm_load:bool,
-    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,live:Refresh,cache:Cache,stats:Stats,
+    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,live:Refresh,cache:Cache,stats:Stats,gpu:Pool<(String,u32,u32)>,
 }
 impl Drop for Workspace{fn drop(&mut self){self.invalidate();}}
 impl Workspace{
     pub fn dirty(&self)->bool{self.layout!=self.saved}
-    pub fn invalidate(&mut self){self.cache=Cache::default();self.stats=Stats::default();self.invalidate_layout();}
+    pub fn invalidate(&mut self){self.cache=Cache::default();self.stats=Stats::default();self.gpu=Pool::default();self.invalidate_layout();}
     fn invalidate_layout(&mut self){
         if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}
         self.finish_gesture();self.assets=None;self.rendered.clear();self.drag=None;self.live.invalidate();
@@ -162,7 +162,7 @@ impl Workspace{
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Workspace worker stopped"))};
         let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;
         if cancelled{return;}
-        match result{Ok((a,cache,stats))=>{self.cache=cache;self.stats=stats;self.assets=Some(a);self.rendered.clear();},Err(e)=>self.notice=Some(format!("{e:#}"))}
+        match result{Ok((a,cache,stats))=>{self.cache=cache;self.stats=stats;self.assets=Some(a);self.rendered.clear();self.gpu.reset_stats();},Err(e)=>self.notice=Some(format!("{e:#}"))}
     }
     fn texture(&mut self,ui:&Ui,i:usize)->Option<egui::TextureId>{
         let l=self.layout.layers.get(i)?;
@@ -170,8 +170,7 @@ impl Workspace{
             self.rendered.remove(&i);
             let a=self.assets.as_ref()?.items.get(&l.name)?;
             let im=gui_scaling::render(&a.image,a.scaling,l.w,l.h).ok()?;
-            let color=egui::ColorImage::from_rgba_unmultiplied([l.w as usize,l.h as usize],im.as_raw());
-            let texture=ui.ctx().load_texture("gui-workspace-layer",color,TextureOptions::NEAREST);
+            let texture=self.gpu.put(ui.ctx(),(l.name.clone(),l.w,l.h),"gui-workspace-layer",im);
             self.rendered.insert(i,Rendered{name:l.name.clone(),w:l.w,h:l.h,texture});
         }
         self.rendered.get(&i).map(|r|r.texture.id())
@@ -271,6 +270,9 @@ impl Workspace{
             }
         }
         if response.drag_stopped(){self.finish_gesture();}
+        let keys:BTreeSet<_>=self.layout.layers.iter().map(|l|(l.name.clone(),l.w,l.h)).collect();
+        self.gpu.retain(|key|keys.contains(key));
+        if let Some(assets)=&self.assets{self.gpu.retain(|(name,_,_)|assets.items.contains_key(name));}
         for i in 0..self.layout.layers.len(){
             let rect=Self::layer_rect(&self.layout.layers[i],canvas,k);
             if let Some(t)=self.texture(ui,i){painter.image(t,rect,Rect::from_min_max(Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
@@ -317,7 +319,7 @@ impl Workspace{
         if let Some(a)=&self.assets{
             if !a.issues.is_empty(){ui.collapsing(format!("텍스처 진단 {}개",a.issues.len()),|ui|{for e in &a.issues{ui.colored_label(Color32::YELLOW,e);}});}
         }else if !self.layout.layers.is_empty()&&self.pending.is_none(){ui.weak("텍스처 로드가 필요합니다. 노란 영역은 자리 표시자입니다.");}
-        if self.assets.is_some(){ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));}
+        if self.assets.is_some(){ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));ui.weak(self.gpu.stats().summary());}
         if let Some(n)=&self.notice{ui.label(n);}
         open
     }
