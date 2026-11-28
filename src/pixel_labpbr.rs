@@ -106,7 +106,7 @@ impl Lab{
                         let old=self.alternate;
                         specular_controls(ui,&mut self.alternate);
                         dirty|=old!=self.alternate;
-                        dirty|=self.mask.show(ui,im,selection);
+                        dirty|=self.mask.show(ui,im,selection,project,name);
                     });
                 }
                 if dirty{self.clear_output();}
