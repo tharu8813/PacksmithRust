@@ -1,5 +1,5 @@
 //! Project-local, preview-only GUI composition workspace.
-use crate::{catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},hud_preview};
+use crate::{Doc,catalog::Entry,core::{self,Project},gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,Stroke,StrokeKind,TextureHandle,TextureOptions};
 use image::RgbaImage;
@@ -96,7 +96,7 @@ fn save_layout(path:&Path,l:&Layout,overwrite:bool)->Result<()>{
 }
 struct Asset{image:RgbaImage,scaling:Scaling}
 struct Assets{items:BTreeMap<String,Asset>,issues:Vec<String>}
-fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>>(names:&BTreeSet<String>,available:&BTreeSet<String>,mut read:F,cancel:&AtomicBool)->Result<Assets>{
+fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>,P:FnMut(&str)->Result<RgbaImage>>(names:&BTreeSet<String>,available:&BTreeSet<String>,mut read:F,mut png:P,cancel:&AtomicBool)->Result<Assets>{
     if names.len()>MAX_LAYERS{bail!("Too many sprites");}
     let mut items=BTreeMap::new();let mut issues=vec![];let mut used=0u64;
     for name in names{
@@ -104,7 +104,7 @@ fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>>(names:&BTreeSet<String>,available
         let result=(||->Result<Asset>{
             if !sprite(name)||!available.contains(name){bail!("Missing or invalid sprite");}
             let scaling=gui_scaling::read_scaling(name,available,&mut read)?;
-            let b=read(name,MAX_ASSETS)?;let image=hud_preview::decode(&b)?;
+            let image=png(name)?;
             let n=image.as_raw().len()as u64;if used.saturating_add(n)>MAX_ASSETS{bail!("Workspace source texture budget exceeded");}
             used+=n;Ok(Asset{image,scaling})
         })();
@@ -119,14 +119,14 @@ struct Rendered{name:String,w:u32,h:u32,texture:TextureHandle}
 pub struct Workspace{
     layout:Layout,saved:Layout,selected:Option<usize>,filter:String,assets:Option<Assets>,pending:Option<Pending>,
     rendered:BTreeMap<usize,Rendered>,drag:Option<(usize,u32,u32,Pos2)>,notice:Option<String>,confirm_replace:bool,confirm_load:bool,
-    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,
+    history:History,gesture_before:Option<Layout>,grid:bool,snap:bool,grid_step:u32,live:Refresh,
 }
 impl Drop for Workspace{fn drop(&mut self){self.invalidate();}}
 impl Workspace{
     pub fn dirty(&self)->bool{self.layout!=self.saved}
     pub fn invalidate(&mut self){
         if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}
-        self.finish_gesture();self.assets=None;self.rendered.clear();self.drag=None;
+        self.finish_gesture();self.assets=None;self.rendered.clear();self.drag=None;self.live.invalidate();
     }
     fn finish_gesture(&mut self){
         if let Some(before)=self.gesture_before.take(){self.history.record(before,&self.layout);}
@@ -141,17 +141,18 @@ impl Workspace{
             self.notice=Some("배치 기록 복원 · 필요 시 텍스처 다시 로드".into());
         }
     }
-    fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
+    fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
         if self.pending.is_some(){bail!("Workspace load active");}
         let lease=Lease::acquire().context("Previous workspace worker stopping")?;
         let names:BTreeSet<_>=self.layout.layers.iter().map(|l|l.name.clone()).collect();
-        let available:BTreeSet<_>=entries.iter().filter(|e|sprite(&e.name)||gui_scaling::supported(&e.name)).map(|e|e.name.clone()).collect();
+        let mut available:BTreeSet<_>=entries.iter().filter(|e|sprite(&e.name)||gui_scaling::supported(&e.name)).map(|e|e.name.clone()).collect();
+        let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut available);
         let p=p.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("gui-workspace-load".into()).spawn(move||{
-            let result=prepare(&names,&available,|name,limit|p.read_bounded(name,limit,&cancel),&cancel);
+            let result=prepare(&names,&available,|name,limit|snapshot.meta(&p,name,limit,&cancel),|name|snapshot.png(&p,name,MAX_ASSETS,&cancel),&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.assets=None;self.rendered.clear();self.pending=Some(Pending{rx,cancel:flag});self.notice=None;Ok(())
+        self.assets=None;self.rendered.clear();self.pending=Some(Pending{rx,cancel:flag});self.notice=None;self.live.mark(key);Ok(())
     }
     fn poll(&mut self){
         let Some(p)=&self.pending else{return;};
@@ -198,9 +199,11 @@ impl Workspace{
             }
         });
     }
-    pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry])->Option<String>{
+    pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry],docs:&[Doc])->Option<String>{
+        let key=Key::new(gui_live::with_meta(self.layout.layers.iter().map(|l|l.name.clone())),docs);
+        if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.assets=None;self.rendered.clear();}
         self.poll();let mut open=None;
-        ui.weak("편집용 화면 배치 · 저장된 스프라이트/메타데이터 · 게임 UI 자체의 위치를 변경하지 않음");
+        ui.weak("편집용 화면 배치 · 열린 편집 탭 우선 · 최초 로드 후 자동 갱신 · 게임 UI 위치 변경 없음");
         // Finalize an interrupted drag (tab change, collapsed panel or pointer release).
         if self.gesture_before.is_some()&&!ui.input(|i|i.pointer.primary_down()){self.finish_gesture();}
         self.storage(ui,p);
@@ -235,7 +238,9 @@ impl Workspace{
                 });
             });
             if let Some(name)=add{self.finish_gesture();let before=self.layout.clone();match self.layout.add(name){Ok(i)=>{self.invalidate();self.history.record(before,&self.layout);self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
-            if ui.add_enabled(self.pending.is_none()&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,p,entries){self.notice=Some(format!("{e:#}"));}}
+            let key=Key::new(gui_live::with_meta(self.layout.layers.iter().map(|l|l.name.clone())),docs);
+            let requested=ui.add_enabled(self.pending.is_none()&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked();
+            if self.pending.is_none()&&!self.layout.layers.is_empty()&&(requested||self.live.stale(&key)){if let Err(e)=self.start(ui,p,entries,key.clone(),docs){self.live.mark(key);self.notice=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
@@ -349,8 +354,8 @@ mod tests{
     #[test]fn asset_resolution_and_metadata_fail_closed(){
         let n="assets/mod/textures/gui/sprites/button.png".to_owned();let m=format!("{n}.mcmeta");
         let names=BTreeSet::from([n.clone()]);let available=BTreeSet::from([n.clone(),m.clone()]);
-        let p=prepare(&names,&available,|path,_|{assert_eq!(path,m);Ok(br#"{"animation":{}}"#.to_vec())},&AtomicBool::new(false)).unwrap();
+        let p=prepare(&names,&available,|path,_|{assert_eq!(path,m);Ok(br#"{"animation":{}}"#.to_vec())},|_|bail!("unexpected PNG"),&AtomicBool::new(false)).unwrap();
         assert!(p.items.is_empty());assert_eq!(p.issues.len(),1);
-        assert!(prepare(&names,&available,|_,_|bail!("unexpected"),&AtomicBool::new(true)).is_err());
+        assert!(prepare(&names,&available,|_,_|bail!("unexpected"),|_|bail!("unexpected PNG"),&AtomicBool::new(true)).is_err());
     }
 }

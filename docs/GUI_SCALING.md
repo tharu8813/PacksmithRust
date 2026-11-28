@@ -4,4 +4,4 @@ Merged in PR #85; Windows and Mesa GL CI passed. GUI sprite PNG tabs can create 
 
 The project-local layout workspace reuses this scaling renderer; see docs/GUI_WORKSPACE.md.
 
-Scene integration (CI pending): shared 64 KiB static sidecar reader, BOM handling, malformed/animated metadata omitted with diagnostics; missing metadata defaults to stretch. Stretch keeps native resolution; tile/nine-slice use bounded integer HD density when available (512 per side). Full sprite scaled before partial progress UV clipping. Legacy atlas unchanged. Asymmetric border clipping corrected when both borders fit. Four CPU tests authored. Real game and hardware GUI validation pending.
+Scene integration (merged PR #88): shared 64 KiB static sidecar reader, BOM handling, malformed/animated metadata omitted with diagnostics; missing metadata defaults to stretch. Stretch keeps native resolution; tile/nine-slice use bounded integer HD density when available (512 per side). Full sprite scaled before partial progress UV clipping. Legacy atlas unchanged. Asymmetric border clipping corrected when both borders fit. Four CPU tests authored. Real game and hardware GUI validation pending.

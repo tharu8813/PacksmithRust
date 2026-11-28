@@ -1,5 +1,5 @@
 //! Explicit saved-resource HUD scene. No in-game rendering or pack-stack simulation.
-use crate::{catalog::Entry,core::Project,gui_scaling::{self,Scaling}};
+use crate::{Doc,catalog::Entry,core::Project,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,TextureHandle,TextureOptions};
 use image::RgbaImage;
@@ -101,20 +101,21 @@ fn draws(s:State)->Vec<Draw>{
 struct Pending{rx:mpsc::Receiver<Result<Prepared>>,cancel:Arc<AtomicBool>}
 struct Scene{layout:Layout,textures:BTreeMap<Part,(String,TextureHandle)>,issues:Vec<String>}
 #[derive(Default)]
-pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>}
+pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,live:Refresh}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;}
-    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry])->Result<()>{
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.live.invalidate();}
+    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
         if self.pending.is_some(){bail!("HUD load already active");}
         let lease=Lease::acquire().context("Previous HUD worker is still stopping")?;
-        let names:BTreeSet<_>=entries.iter().filter(|e|e.name.starts_with("assets/minecraft/textures/gui/")&&(e.kind=="PNG"||gui_scaling::supported(&e.name))).map(|e|e.name.clone()).collect();
+        let mut names:BTreeSet<_>=entries.iter().filter(|e|e.name.starts_with("assets/minecraft/textures/gui/")&&(e.kind=="PNG"||gui_scaling::supported(&e.name))).map(|e|e.name.clone()).collect();
+        let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut names);
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("hud-preview".into()).spawn(move||{
-            let result=prepare(&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;decode(&b)},|name|gui_scaling::read_scaling(name,&names,|n,limit|project.read_bounded(n,limit,&cancel)),&cancel);
+            let result=prepare(&names,|name|snapshot.png(&project,name,LIMIT,&cancel),|name|gui_scaling::read_scaling(name,&names,|n,limit|snapshot.meta(&project,n,limit,&cancel)),&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;Ok(())
+        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.live.mark(key);Ok(())
     }
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
@@ -131,11 +132,14 @@ impl Preview{
             Err(e)=>self.error=Some(format!("{e:#}")),
         }
     }
-    pub fn show(&mut self,ui:&mut Ui,project:&Project,entries:&[Entry])->Option<String>{
+    pub fn show(&mut self,ui:&mut Ui,project:&Project,entries:&[Entry],docs:&[Doc])->Option<String>{
+        let key=Key::new(gui_live::with_meta(SPECS.iter().flat_map(|s|[modern_path(*s),legacy_path(*s)])),docs);
+        if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
         self.poll(ui);let mut open=None;
-        ui.weak("저장된 minecraft GUI 리소스 기준 · 개별 스프라이트 또는 256² 레거시 아틀라스 · 모의 HUD 화면");
+        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
+        ui.weak("열린 편집 탭 우선 · 최초 로드 후 관련 변경 자동 반영 · 모의 HUD 화면");
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none(),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
