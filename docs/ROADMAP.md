@@ -94,13 +94,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #74, Windows and Mesa GL CI passed): shared PCM clip source, waveform/slider seek, full and A-B loop, loop-aware playhead and paused seek. See docs/SOUND_TRANSPORT.md.
 - Merged (PR #75, Windows and Mesa GL CI passed): bounded waveform zoom/pan, frame-aligned drag selection and selection-to-loop controls. See docs/SOUND_WAVEFORM_SELECTION.md.
 - Merged (PR #76, Windows and Mesa GL CI passed): separate bounded PCM draft, asynchronous trim/delete/silence/gain/normalize/fade, undo/redo, edited playback and dirty guards. See docs/SOUND_PCM_EDIT.md.
-- Source implemented (CI pending): native bounded Vorbis encoding, independent decode verification and guarded normal project save. See docs/SOUND_OGG_SAVE.md.
-- Planned: Windows hardware GUI integration, measured performance; sound event editor, cross-session draft recovery; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #77, Windows and Mesa GL PR CI passed): native bounded Vorbis encoding, independent decode verification and guarded normal project save. See docs/SOUND_OGG_SAVE.md.
+- Source implemented (CI pending): sounds.json event and sound-entry editor with resource picker, typed properties, direct OGG navigation and catalog diagnostics. See docs/SOUND_EVENT_EDITOR.md.
+- Planned: Windows hardware GUI integration, measured performance; sound event playback/resolution, cross-session draft recovery; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #76)
+## Initial regression tests (Windows CI passed through PR #77)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
