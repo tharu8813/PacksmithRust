@@ -60,6 +60,26 @@ fn save_animation_pair(&mut self,i:usize)->Result<()>{
     self.animation.clear();self.timeline.clear();self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();
     self.refresh()?;self.status="PNG + mcmeta 함께 저장 완료".into();Ok(())
 }
+fn apply_sheet_structure(&mut self,i:usize,request:pixel::SheetRequest)->Result<()>{
+    let project=self.project.as_ref().context("No project")?;
+    let png_name=self.docs.get(i).context("No PNG document")?.name.clone();
+    let meta_name=format!("{png_name}.mcmeta");
+    let mi=self.docs.iter().position(|d|d.name==meta_name).context("Open .mcmeta tab first")?;
+    if self.docs[i].dirty()||self.docs[mi].dirty(){bail!("Save both documents before changing frame slots");}
+    let Content::Pixel(pixel)=&self.docs[i].content else{bail!("Expected PNG");};
+    let Content::Json{value,..}=&self.docs[mi].content else{bail!("Expected metadata");};
+    let (draft,new_meta)=pixel.structural_draft(value,request)?;
+    let mut png=Cursor::new(vec![]);
+    image::DynamicImage::ImageRgba8(draft.image.clone()).write_to(&mut png,image::ImageFormat::Png)?;
+    let png=png.into_inner();let meta=serde_json::to_vec_pretty(&new_meta)?;
+    draft.persist_layers(project,&png_name,&png)?;
+    project.save_animation_pair(&png_name,&png,&meta)?;
+    self.docs[i].content=Content::Pixel(draft);
+    self.docs[mi].content=Content::Json{value:new_meta,undo:vec![],redo:vec![]};
+    self.docs[i].mark_saved(png);self.docs[mi].mark_saved(meta);
+    self.animation.clear();self.timeline.clear();self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();
+    self.refresh()?;self.status="프레임 슬롯 변경 및 통합 저장 완료".into();Ok(())
+}
 fn close(&mut self,i:usize){if i>=self.docs.len(){return;}let removed=self.docs.remove(i);if removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.animation.clear();self.timeline.clear();}if self.item_live.source()==Some(removed.name.as_str()){self.clear_item_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.item_live.invalidate();}if self.state_live.source()==Some(removed.name.as_str()){self.clear_state_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.state_live.invalidate();}if self.live.root.as_deref()==Some(removed.name.as_str()){self.live.clear();self.preview.clear();self.resolved_model=None;}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.live.invalidate();}self.active=match self.active{Some(a)if a==i=>if self.docs.is_empty(){None}else{Some(i.min(self.docs.len()-1))},Some(a)if a>i=>Some(a-1),x=>x};}
 fn thumb(&mut self,_ctx:&egui::Context,e:&Entry)->Option<TextureHandle>{if e.kind!="PNG"{return None;}if let Some(t)=self.thumbs.cached(&e.name){return t;}if let Some(path)=self.project.as_ref().and_then(|p|p.local(&e.name)){self.thumbs.request(&e.name,path);}None}
 fn catalog_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){ui.heading(self.category.label());ui.label(RichText::new("리소스 이름이나 ID로 검색하고 바로 편집하세요.").color(MUTED));let mut reset=false;ui.horizontal_wrapped(|ui|{reset|=ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("이름 / ID 검색").desired_width(280.0)).changed();let kinds=["ALL","PNG","JSON","GLSL","OGG","FILE"];egui::ComboBox::from_id_salt("kind").selected_text(&self.kind).show_ui(ui,|ui|{for k in kinds{reset|=ui.selectable_value(&mut self.kind,k.into(),k).changed();}});let ns:std::collections::BTreeSet<_>=self.entries.iter().map(|e|e.namespace.clone()).collect();egui::ComboBox::from_id_salt("namespace").selected_text(&self.namespace).show_ui(ui,|ui|{reset|=ui.selectable_value(&mut self.namespace,"ALL".into(),"전체 네임스페이스").changed();for n in ns{reset|=ui.selectable_value(&mut self.namespace,n.clone(),n).changed();}});ui.selectable_value(&mut self.grid,true,"카드");ui.selectable_value(&mut self.grid,false,"목록");if ui.button("+ 리소스").clicked(){self.show_add=true;}});if matches!(self.category,Category::Block|Category::Item){ui.horizontal(|ui|{reset|=ui.selectable_value(&mut self.group_mode,true,"블록 / 아이템 단위").changed();reset|=ui.selectable_value(&mut self.group_mode,false,"개별 파일").changed();});}if reset{self.page=0;self.selected_group=None;}if self.group_mode&&matches!(self.category,Category::Block|Category::Item){self.group_ui(ui,ctx);return;}let q=self.search.to_lowercase();let found:Vec<_>=self.entries.iter().filter(|e|match self.category{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),x=>e.category==x}).filter(|e|(self.kind=="ALL"||self.kind==e.kind)&&(self.namespace=="ALL"||self.namespace==e.namespace)&&(q.is_empty()||e.name.to_lowercase().contains(&q)||e.title.to_lowercase().contains(&q))).cloned().collect();let max_page=found.len().saturating_sub(1)/PAGE;self.page=self.page.min(max_page);ui.horizontal(|ui|{ui.label(format!("{}개 리소스",found.len()));if ui.add_enabled(self.page>0,egui::Button::new("‹ 이전")).clicked(){self.page-=1;}ui.label(format!("{} / {}",self.page+1,max_page+1));if ui.add_enabled(self.page<max_page,egui::Button::new("다음 ›")).clicked(){self.page+=1;}});ui.separator();let slice:Vec<_>=found.into_iter().skip(self.page*PAGE).take(PAGE).collect();let mut open=None;egui::ScrollArea::vertical().id_salt(("catalog",self.page)).show(ui,|ui|{if slice.is_empty(){ui.label("일치하는 리소스가 없습니다.");}if self.grid{let columns=((ui.available_width()/196.0) as usize).clamp(1,7);for row in slice.chunks(columns){ui.horizontal_top(|ui|{for e in row{ui.group(|ui|{ui.set_width(172.0);ui.vertical_centered(|ui|{if let Some(t)=self.thumb(ctx,e){if ui.add(egui::Image::new((t.id(),t.size_vec2()*(60.0/t.size_vec2().x.max(t.size_vec2().y)))).sense(egui::Sense::click())).clicked(){open=Some(e.name.clone());}}else{ui.add_sized([110.0,60.0],egui::Label::new(RichText::new(e.kind).size(19.0).color(ACCENT)));}if ui.button(RichText::new(&e.title).strong()).on_hover_text(&e.name).clicked(){open=Some(e.name.clone());}ui.label(RichText::new(format!("{} · {}",e.kind,if e.modified{"수정됨"}else{"원본"})).small().color(if e.modified{ACCENT}else{MUTED}));});});}});}}else{for e in slice{ui.horizontal(|ui|{if ui.button(&e.title).on_hover_text(&e.name).clicked(){open=Some(e.name.clone());}ui.label(e.kind);ui.weak(&e.name);if e.modified{ui.colored_label(ACCENT,"수정됨");}});ui.separator();}}});if let Some(n)=open{self.open_resource(n,ctx);}}
@@ -338,7 +358,7 @@ fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, requ
     });
 }
 
-fn editor_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,i:usize){let n=self.docs[i].name.clone();ui.heading(n.rsplit('/').next().unwrap_or(&n));ui.weak(&n);let mut save=false;let mut save_pair=false;let mut close=false;let mut go=None;let mut compile_req=None;let mut graph_req=None;let mut model_req=None;let mut state_model_req=None;let mut state_preview_req=None;let mut item_preview_req=None;let mut create_animation=None;let mut choose_compiler=false;let mut replace=false;let mut changed=false;ui.horizontal_wrapped(|ui|{save=ui.button("저장  Ctrl+S").clicked();
+fn editor_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,i:usize){let n=self.docs[i].name.clone();ui.heading(n.rsplit('/').next().unwrap_or(&n));ui.weak(&n);let mut save=false;let mut save_pair=false;let mut structural_request=None;let mut close=false;let mut go=None;let mut compile_req=None;let mut graph_req=None;let mut model_req=None;let mut state_model_req=None;let mut state_preview_req=None;let mut item_preview_req=None;let mut create_animation=None;let mut choose_compiler=false;let mut replace=false;let mut changed=false;ui.horizontal_wrapped(|ui|{save=ui.button("저장  Ctrl+S").clicked();
     let companion=if n.ends_with(".png"){Some(format!("{n}.mcmeta"))}else if n.ends_with(".png.mcmeta"){n.strip_suffix(".mcmeta").map(str::to_owned)}else{None};
     if companion.as_ref().is_some_and(|name|self.docs.iter().any(|d|&d.name==name)){
         save_pair=ui.button("PNG + mcmeta 함께 저장").on_hover_text("두 탭을 검증하고 복구 저널을 사용해 저장").clicked();
@@ -364,6 +384,7 @@ if n.ends_with(".png"){
 }else if n.ends_with(".png.mcmeta"){
     if let Some(texture)=n.strip_suffix(".mcmeta"){if ui.small_button("PNG 텍스처 / 재생 미리보기 열기").clicked(){go=Some(texture.into());}}
 }
+let png_clean=!self.docs[i].dirty();
 let (earlier,tail)=self.docs.split_at_mut(i);
 let (doc,later)=tail.split_first_mut().unwrap();
 let source_image=n.strip_suffix(".png.mcmeta").and_then(|_|n.strip_suffix(".mcmeta")).and_then(|name|earlier.iter().chain(later.iter()).find(|d|d.name==name)).and_then(|d|match &d.content{Content::Pixel(pixel)=>Some(&pixel.image),_=>None});
@@ -371,9 +392,11 @@ match &mut doc.content{
 Content::Json{value,undo,redo}=>{ui.horizontal(|ui|{ui.colored_label(ACCENT,"속성 편집기");if ui.add_enabled(!undo.is_empty(),egui::Button::new("실행 취소")).clicked(){if let Some(v)=undo.pop(){redo.push(std::mem::replace(value,v));changed=true;}}if ui.add_enabled(!redo.is_empty(),egui::Button::new("다시 실행")).clicked(){if let Some(v)=redo.pop(){undo.push(std::mem::replace(value,v));changed=true;}}});let before=value.clone();egui::ScrollArea::vertical().id_salt((&n,"form")).show(ui,|ui|{ui.push_id(&n,|ui|{if blockstate::supported(&n){if value.get("multipart").is_none(){variants_edit::show(ui,&n,value,&self.entries);}if value.get("variants").is_none(){multipart_edit::show(ui,&p.dir,&n,value,&self.entries);}ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else if n.ends_with(".png.mcmeta"){self.timeline.show(ui,p,&n,value,source_image);ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else if item_definition::supported(&n){item_edit::show(ui,&p.dir,&n,value,&self.entries);ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else{if model_resolver::supported(&n){let resolved=self.resolved_model.as_ref().filter(|(name,_,_)|name==&n&&self.live.status().is_none()).map(|(_,r,_)|r);display_edit::show(ui,&p.dir,&n,value,resolved);}forms::edit(ui,value,&self.refs,0);}});});if *value!=before{changed=true;undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();}},
 Content::Pixel(pixel)=>{
     let meta_name=format!("{n}.mcmeta");
-    let meta=earlier.iter().chain(later.iter()).find(|d|d.name==meta_name).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None});
+    let companion=earlier.iter().chain(later.iter()).find(|d|d.name==meta_name);
+    let meta=companion.and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None});
     if meta.is_some()||self.entries.iter().any(|e|e.name==meta_name){
         changed|=pixel.sheet_ui(ui,p,&n,meta);
+        structural_request=pixel.structural_ui(ui,&p.dir,&n,meta,png_clean&&!changed&&companion.is_some_and(|d|!d.dirty()));
     }
     changed|=pixel.ui(ui,&mut self.pixel_clipboard,&mut self.pixel_palette,p);
 },
@@ -385,7 +408,7 @@ if changed&&n.ends_with(".png"){self.animation.invalidate_image();self.timeline.
 if changed&&(model_resolver::supported(&n)||n.ends_with(".png")||n.ends_with(".png.mcmeta")){self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();}
 if changed&&item_definition::supported(&n){self.reference_graph=None;if self.item_live.source()==Some(n.as_str()){self.item_live.invalidate();}}
 if changed&&blockstate::supported(&n){self.reference_graph=None;if self.state_live.source()==Some(n.as_str()){self.state_live.invalidate();}}
-if save_pair{let r=self.save_animation_pair(i);self.report(r);}else if save{let r=self.save(i);self.report(r);}if close{if self.docs[i].dirty(){self.confirm_close=Some(i);}else{self.close(i);}}if let Some(n)=go{self.open_resource(n,ctx);}if let Some(name)=create_animation{let r=self.create_animation_document(name);self.report(r);}if choose_compiler{self.compiler=rfd::FileDialog::new().pick_file();}if let Some(request)=state_preview_req{
+if let Some(request)=structural_request{let r=self.apply_sheet_structure(i,request);self.report(r);}else if save_pair{let r=self.save_animation_pair(i);self.report(r);}else if save{let r=self.save(i);self.report(r);}if close{if self.docs[i].dirty(){self.confirm_close=Some(i);}else{self.close(i);}}if let Some(n)=go{self.open_resource(n,ctx);}if let Some(name)=create_animation{let r=self.create_animation_document(name);self.report(r);}if choose_compiler{self.compiler=rfd::FileDialog::new().pick_file();}if let Some(request)=state_preview_req{
     if self.docs.iter().any(|d|d.name==request.selection.source)&&self.confirm_close.is_none()&&self.confirm_revert.is_none(){
         if request.open{
             if self.state_live.source()!=Some(request.selection.source.as_str()){self.state_view.clear();self.state_snapshot=None;}
