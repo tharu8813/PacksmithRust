@@ -73,13 +73,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #53, Windows CI passed): bounded generic PBR height/normal map generator, preview and safe external PNG export. See docs/PBR_MAPS.md.
 - Merged (PR #54, Windows CI passed): LabPBR 1.3 normal/specular packing with material controls, channel inspection and no-clobber external export. See docs/LABPBR.md.
 - Merged (PR #55, Windows CI passed): binary per-pixel LabPBR specular material mask, rectangle/single pixel/color selection, independent alternate material, and mask preview. See docs/LABPBR_MASKS.md.
-- Source implemented (CI pending): freehand binary mask brush, bounded independent undo/redo and strict external black/white PNG mask I/O. See docs/LABPBR_MASK_EDIT.md.
-- Planned: normal-map masks, companion file management, frame-aware maps and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #56, Windows CI passed): freehand binary mask brush, bounded independent undo/redo and strict external black/white PNG mask I/O. See docs/LABPBR_MASK_EDIT.md.
+- Source implemented (CI pending): separate normal-map AO/height override mask with independent history and PNG exchange; preserves base XY. See docs/LABPBR_NORMAL_MASK.md.
+- Planned: project material/mask persistence, companion file management, frame-aware maps and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #55)
+## Initial regression tests (Windows CI passed through PR #56)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

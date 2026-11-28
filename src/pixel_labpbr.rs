@@ -73,9 +73,10 @@ mod masks;
 pub(super) struct Lab{
     params:Material,output:Option<RgbaImage>,texture:Option<TextureHandle>,channel:usize,
     preview_key:Option<usize>,notice:Option<String>,mask:masks::Mask,mask_enabled:bool,alternate:Material,
+    normal_mask:masks::Mask,normal_mask_enabled:bool,normal_alternate:masks::NormalOverride,
 }
 impl Lab{
-    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;}
+    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;}
     fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>){
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
@@ -106,7 +107,31 @@ impl Lab{
                         let old=self.alternate;
                         specular_controls(ui,&mut self.alternate);
                         dirty|=old!=self.alternate;
-                        dirty|=self.mask.show(ui,im,selection,project,name);
+                        dirty|=self.mask.show(ui,im,selection,project,name,"s");
+                    });
+                }
+                if dirty{self.clear_output();}
+            }
+            if self.params.kind==Kind::Normal&&allowed{
+                let mut dirty=ui.checkbox(&mut self.normal_mask_enabled,"노멀맵 AO / 높이 영역 마스크").changed();
+                if self.normal_mask_enabled{
+                    ui.group(|ui|{
+                        let before=self.normal_alternate;
+                        ui.strong("선택 영역의 채널 덮어쓰기");
+                        ui.checkbox(&mut self.normal_alternate.ao_enabled,"AO 재정의");
+                        if self.normal_alternate.ao_enabled{
+                            ui.add(egui::Slider::new(&mut self.normal_alternate.ao,0..=255).text("영역 AO"));
+                        }
+                        ui.checkbox(&mut self.normal_alternate.height_enabled,"높이 재정의");
+                        if self.normal_alternate.height_enabled{
+                            ui.checkbox(&mut self.normal_alternate.luma,"밝기 기반 (기본 높이 반전 설정 사용)");
+                            if !self.normal_alternate.luma{
+                                ui.add(egui::Slider::new(&mut self.normal_alternate.fixed_height,1..=255).text("영역 높이"));
+                            }
+                        }
+                        dirty|=before!=self.normal_alternate;
+                        ui.weak("노멀 X/Y는 기본 생성 결과를 유지합니다. AO/높이 마스크는 스페큘러 마스크와 별개입니다.");
+                        dirty|=self.normal_mask.show(ui,im,selection,project,name,"n");
                     });
                 }
                 if dirty{self.clear_output();}
@@ -116,7 +141,11 @@ impl Lab{
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
             if ui.add_enabled(allowed,egui::Button::new("LabPBR 맵 생성")).clicked(){
                 self.clear_output();
-                let result=if self.params.kind==Kind::Specular&&self.mask_enabled{masks::pack_masked(im,self.params,self.alternate,&self.mask)}else{pack(im,self.params)};
+                let result=match self.params.kind{
+                    Kind::Specular if self.mask_enabled=>masks::pack_masked(im,self.params,self.alternate,&self.mask),
+                    Kind::Normal if self.normal_mask_enabled=>masks::pack_normal_masked(im,self.params,self.normal_alternate,&self.normal_mask),
+                    _=>pack(im,self.params),
+                };
                 match result{Ok(v)=>self.output=Some(v),Err(e)=>self.notice=Some(format!("생성 실패: {e:#}"))}
             }
             if let Some(out)=&self.output{
