@@ -117,8 +117,10 @@ fn resolve(root:&str,value:&Value,cancel:&AtomicBool,mut load:impl FnMut(&str)->
     }
     Ok(result)
 }
-pub fn resolve_project(p:&Project,root:&str,value:&Value,cancel:&AtomicBool)->Result<Resolved>{
+pub fn resolve_project(p:&Project,root:&str,value:&Value,cancel:&AtomicBool)->Result<Resolved>{resolve_with_overlays(p,root,value,&BTreeMap::new(),cancel)}
+pub fn resolve_with_overlays(p:&Project,root:&str,value:&Value,overlays:&BTreeMap<String,Value>,cancel:&AtomicBool)->Result<Resolved>{
     resolve(root,value,cancel,|name|{
+        if let Some(v)=overlays.get(name){return Ok(v.clone());}
         let path=p.local(name).ok_or_else(||"Parent unavailable locally".to_owned())?;
         let file=std::fs::File::open(path).map_err(|e|e.to_string())?;
         let mut b=Vec::new();
