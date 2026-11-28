@@ -42,12 +42,12 @@ impl Direction{
         }
     }
 }
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub struct Surface{
     pub element:usize,pub direction:Direction,pub first_index:usize,
     pub texture:Option<String>,pub tint_index:Option<i32>,pub cull_face:Option<Direction>,pub shade:bool,
 }
-#[derive(Debug,Default)]
+#[derive(Clone,Debug,Default)]
 pub struct Mesh{
     pub vertices:Vec<Vertex>,pub indices:Vec<u32>,pub surfaces:Vec<Surface>,
     pub bounds:Option<(V3,V3)>,pub complete:bool,pub issues:Vec<String>,

@@ -123,8 +123,9 @@ pub struct Preview{
     inspector:Inspector,
     compact:CompactPane,
     inspector_width:f32,
+    display_context:Option<crate::display_edit::Context>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
@@ -205,6 +206,32 @@ impl Preview{
                     ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
                     ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 });
+                ui.horizontal_wrapped(|ui|{
+                    let previous=self.display_context;
+                    ui.add_enabled_ui(!self.has_dirty_draft(),|ui|{
+                        egui::ComboBox::from_id_salt("display_preview_context").selected_text(self.display_context.map_or("원본 모델",|c|c.label())).show_ui(ui,|ui|{
+                            ui.selectable_value(&mut self.display_context,None,"원본 모델");
+                            for c in crate::display_edit::Context::ALL{ui.selectable_value(&mut self.display_context,Some(c),c.label());}
+                        });
+                    });
+                    if previous!=self.display_context{
+                        self.clear_selection();
+                        if self.display_context.is_some(){self.camera=Camera{yaw:0.,pitch:0.,zoom:1.};}else{self.camera=Camera::default();}
+                    }
+                });
+                let transformed=if let Some(c)=self.display_context{
+                    match crate::display_edit::effective(resolved,c){
+                        Ok(t)=>Some(crate::display_edit::transform_mesh(mesh,t,c)),
+                        Err(e)=>{ui.colored_label(Color32::YELLOW,format!("표시 변환 오류: {e}"));None}
+                    }
+                }else{None};
+                let display_mode=self.display_context.is_some();
+                let shown=transformed.as_ref().unwrap_or(mesh);
+                if display_mode{
+                    ui.weak("표시 변환 미리보기 · 고정 원점/스케일 · 원본 좌표 편집 비활성화");
+                    if transformed.is_none(){ui.colored_label(Color32::YELLOW,"유효하지 않은 display 설정 · 원본 기하 표시");}
+                }
+                let can_select=can_select&&!display_mode;
                 ui.separator();
                 let gap=ui.spacing().item_spacing.x;
                 if split_width(ui.available_width(),gap*2.+8.,self.inspector_width).is_some(){
@@ -219,7 +246,7 @@ impl Preview{
                         ui.allocate_ui_with_layout(Vec2::new(view_width,height),egui::Layout::top_down(egui::Align::Min),|ui|{
                             ui.set_width(view_width);
                             ui.set_height(height);
-                            self.viewport_ui(ui,mesh,can_select,enabled);
+                            self.viewport_ui(ui,shown,can_select,enabled);
                         });
                         // Explicit divider; independent clipping/scrolling in inspector.
                         let (line,_)=ui.allocate_exact_size(Vec2::new(8.,height),egui::Sense::hover());
@@ -227,7 +254,7 @@ impl Preview{
                         ui.allocate_ui_with_layout(Vec2::new(inspector_width,height),egui::Layout::top_down(egui::Align::Min),|ui|{
                             ui.set_width(inspector_width);
                             ui.set_height(height);
-                            self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command);
+                            if display_mode{ui.label("Display 속성은 모델 JSON 편집기에서 수정하세요.");}else{self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command);}
                         });
                     });
                 }else{
@@ -236,8 +263,8 @@ impl Preview{
                         ui.selectable_value(&mut self.compact,CompactPane::Inspector,"속성 패널");
                     });
                     match self.compact{
-                        CompactPane::Viewport=>self.viewport_ui(ui,mesh,can_select,enabled),
-                        CompactPane::Inspector=>self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command),
+                        CompactPane::Viewport=>self.viewport_ui(ui,shown,can_select,enabled),
+                        CompactPane::Inspector=>{if display_mode{ui.label("Display 속성은 모델 JSON 편집기에서 수정하세요.");}else{self.inspector_ui(ui,editable,resolved,has_parent,can_select&&enabled,source,&mut command,&mut list_command);}},
                     }
                 }
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
@@ -666,7 +693,8 @@ impl Preview{
     fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
-        let packet=crate::depth_preview::packet_selected(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
+        let depth_range=mesh.vertices.iter().map(|v|(0..3).map(|i|(v.position[i]-center[i]).powi(2)).sum::<f32>().sqrt()).fold(diameter,f32::max).max(0.001)*1.001;
+        let packet=crate::depth_preview::packet_selected(mesh,center,depth_range,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
             use crate::depth_preview::AlphaMode;
             if let Some((name,t))=path.and_then(|n|self.textures.get(n).map(|t|(n,t))){
                 let mode=self.alpha_modes.get(name).copied().unwrap_or(AlphaMode::Opaque);
