@@ -1,7 +1,7 @@
 //! Bounded Ogg Vorbis inspection and explicit audio playback.
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Color32,Pos2,Stroke,Vec2};
-use rodio::{OutputStream,Sink,buffer::SamplesBuffer};
+use rodio::{OutputStream,OutputStreamHandle,Sink,Source};
 use lewton::inside_ogg::OggStreamReader;
 use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
 const MAX_INPUT:usize=32*1024*1024;
@@ -83,22 +83,70 @@ fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<
     }
     bail!("OGG packet limit exceeded")
 }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum LoopMode{#[default] Off,Full,Region}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct Range{start:u64,end:u64}
+impl Range{
+    fn new(start:u64,end:u64,total:u64)->Option<Self>{
+        let start=start.min(total);let end=end.min(total);
+        (start<end).then_some(Self{start,end})
+    }
+    fn position(self,frame:u64)->u64{if frame<self.start||frame>=self.end{self.start}else{frame}}
+}
+fn time_frame(seconds:f64,rate:u32,total:u64)->u64{
+    if !seconds.is_finite(){return 0;}
+    (seconds.max(0.)*rate as f64).round().min(total as f64)as u64
+}
+struct ClipSource{pcm:Arc<Vec<i16>>,channels:u16,rate:u32,index:usize,start:usize,end:usize,repeat:bool}
+impl ClipSource{
+    fn new(pcm:Arc<Vec<i16>>,channels:u16,rate:u32,start:u64,range:Range,repeat:bool)->Result<Self>{
+        if !(1..=2).contains(&channels)||rate==0||pcm.len()%channels as usize!=0||range.start>=range.end||range.end> (pcm.len()/channels as usize)as u64{bail!("Invalid clip range");}
+        let channels_usize=channels as usize;
+        Ok(Self{pcm,channels,rate,index:range.position(start)as usize*channels_usize,start:range.start as usize*channels_usize,end:range.end as usize*channels_usize,repeat})
+    }
+}
+impl Iterator for ClipSource{
+    type Item=i16;
+    fn next(&mut self)->Option<i16>{
+        if self.index>=self.end{if !self.repeat{return None;}self.index=self.start;}
+        let sample=self.pcm[self.index];self.index+=1;Some(sample)
+    }
+    fn size_hint(&self)->(usize,Option<usize>){if self.repeat{(usize::MAX,None)}else{let n=self.end-self.index;(n,Some(n))}}
+}
+impl Source for ClipSource{
+    fn current_frame_len(&self)->Option<usize>{if self.repeat{None}else{Some(self.end-self.index)}}
+    fn channels(&self)->u16{self.channels}
+    fn sample_rate(&self)->u32{self.rate}
+    fn total_duration(&self)->Option<Duration>{if self.repeat{None}else{Some(Duration::from_secs_f64((self.end-self.index)as f64/self.channels as f64/self.rate as f64))}}
+}
 struct Playback{
-    sink:Sink,
-    // Keep the output stream alive until the sink has stopped.
+    sink:Sink,handle:OutputStreamHandle,
     _stream:OutputStream,
+    pcm:Arc<Vec<i16>>,channels:u16,rate:u32,range:Range,repeat:bool,origin:u64,
 }
 impl Playback{
-    fn new(a:&Analysis,pcm:Vec<i16>,volume:u32)->Result<Self>{
+    fn new(a:&Analysis,pcm:Vec<i16>,volume:u32,start:u64,range:Range,repeat:bool)->Result<Self>{
         let channels=a.wave.channels as u16;
         if !(1..=2).contains(&channels)||pcm.is_empty()||pcm.len()as u64!=a.wave.frames*channels as u64{bail!("Invalid playback PCM");}
         let (stream,handle)=OutputStream::try_default().context("No usable default audio output device")?;
         let sink=Sink::try_new(&handle).context("Cannot create audio output")?;
-        sink.pause();
-        sink.set_volume(volume_gain(volume));
-        sink.append(SamplesBuffer::new(channels,a.rate,pcm));
-        sink.play();
-        Ok(Self{sink,_stream:stream})
+        let mut p=Self{sink,handle,_stream:stream,pcm:Arc::new(pcm),channels,rate:a.rate,range,repeat,origin:0};
+        p.restart(start,range,repeat,volume,false)?;Ok(p)
+    }
+    fn restart(&mut self,start:u64,range:Range,repeat:bool,volume:u32,paused:bool)->Result<()>{
+        let origin=range.position(start);
+        let source=ClipSource::new(self.pcm.clone(),self.channels,self.rate,origin,range,repeat)?;
+        let sink=Sink::try_new(&self.handle).context("Cannot create audio output")?;
+        sink.pause();sink.set_volume(volume_gain(volume));sink.append(source);
+        self.sink.stop();self.sink=sink;
+        self.range=range;self.repeat=repeat;self.origin=origin;
+        if !paused{self.sink.play();}Ok(())
+    }
+    fn position(&self)->f64{
+        let elapsed=(self.sink.get_pos().as_secs_f64()*self.rate as f64).floor().max(0.)as u64;
+        let frame=if self.repeat{self.range.start+(self.origin-self.range.start+elapsed)%(self.range.end-self.range.start)}else{self.origin.saturating_add(elapsed).min(self.range.end)};
+        frame as f64/self.rate as f64
     }
 }
 impl Drop for Playback{fn drop(&mut self){self.sink.stop();}}
@@ -107,10 +155,10 @@ type DecodeResult=Result<(Analysis,Vec<i16>)>;
 struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool}
 pub struct Preview{
     result:Option<Analysis>,error:Option<String>,pending:Option<Pending>,
-    playback:Option<Playback>,volume:u32,position:f64,
+    playback:Option<Playback>,volume:u32,position:f64,loop_mode:LoopMode,region:Option<Range>,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None}}
 }
 impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
@@ -122,7 +170,8 @@ impl Preview{
         if self.pending.is_some(){return;}
         if bytes.len()>MAX_INPUT{self.error=Some("OGG 분석 한도: 32 MiB".into());return;}
         let Some(lease)=Lease::acquire()else{self.error=Some("다른 사운드 분석이 진행 중입니다. 완료 후 다시 시도하세요.".into());return;};
-        self.stop_playback();
+        let position=self.position;
+        self.stop_playback();self.position=position;
         let bytes=bytes.to_vec();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ctx.clone();
         let result=std::thread::Builder::new().name("vorbis-analysis".into()).spawn(move||{
             let result=decode(bytes,&cancel,playback);drop(lease);let _=tx.send(result);ctx.request_repaint();
@@ -140,16 +189,41 @@ impl Preview{
         match result{
             Ok((a,pcm))=>{
                 self.error=None;
-                if play{match Playback::new(&a,pcm,self.volume){Ok(p)=>self.playback=Some(p),Err(e)=>self.error=Some(format!("{e:#}"))}}
+                if play{
+                    let (range,repeat)=self.range_for(&a);
+                    let start=time_frame(self.position,a.rate,a.wave.frames);
+                    match Playback::new(&a,pcm,self.volume,start,range,repeat){Ok(p)=>{self.position=p.position();self.playback=Some(p);},Err(e)=>self.error=Some(format!("{e:#}"))}
+                }
                 self.result=Some(a);
             },
             Err(e)=>self.error=Some(format!("{e:#}"))
         }
     }
+    fn range_for(&self,a:&Analysis)->(Range,bool){
+        let full=Range{start:0,end:a.wave.frames};
+        match self.loop_mode{
+            LoopMode::Off=>(full,false),
+            LoopMode::Full=>(full,true),
+            LoopMode::Region=>self.region.and_then(|r|Range::new(r.start,r.end,a.wave.frames)).map(|r|(r,true)).unwrap_or((full,false)),
+        }
+    }
+    fn seek(&mut self,seconds:f64){
+        let Some(a)=&self.result else{return;};
+        let (range,repeat)=self.range_for(a);
+        let mut frame=time_frame(seconds,a.rate,a.wave.frames);
+        // The rightmost point is the end marker while stopped; while playing use the last complete frame.
+        if self.playback.is_some()&&!repeat{frame=frame.min(range.end.saturating_sub(1));}
+        if repeat{frame=range.position(frame);}
+        if let Some(p)=&mut self.playback{
+            let paused=p.sink.is_paused();
+            if let Err(e)=p.restart(frame,range,repeat,self.volume,paused){self.error=Some(format!("{e:#}"));return;}
+        }
+        self.position=frame as f64/a.rate as f64;
+    }
     pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8]){
         self.poll();
         if let Some(p)=&self.playback{
-            self.position=p.sink.get_pos().as_secs_f64();
+            self.position=p.position();
             if p.sink.empty(){
                 self.position=self.result.as_ref().map(|a|a.wave.frames as f64/a.rate as f64).unwrap_or(0.);
                 self.playback=None;
@@ -179,16 +253,52 @@ impl Preview{
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if bytes.len()>MAX_INPUT{ui.weak("32 MiB 초과 파일은 분석하지 않습니다. 파일 교체/내보내기는 유지됩니다.");}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
+        let mut seek_request=None;
+        let mut loop_changed=false;
         if let Some(a)=&self.result{
             let duration=a.wave.frames as f64/a.rate as f64;
             ui.label(format!("Vorbis · {} Hz · {} 채널 · {:.3}초 · {} PCM 프레임",a.rate,a.wave.channels,duration,a.wave.frames));
             ui.label(format!("재생 위치 {:.2} / {:.2}초",self.position.clamp(0.,duration),duration));
             ui.weak(format!("피크 {:.1}% · 파형 버킷 {}개",a.wave.peak as f64/32768.*100.,a.wave.bins.len()));
+            let mut mode=self.loop_mode;
+            let mut region=self.region.unwrap_or(Range{start:0,end:a.wave.frames});
+            let old=region;
+            ui.add_enabled_ui(self.pending.is_none(),|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    ui.selectable_value(&mut mode,LoopMode::Off,"반복 끔");
+                    ui.selectable_value(&mut mode,LoopMode::Full,"전체 반복");
+                    ui.selectable_value(&mut mode,LoopMode::Region,"A-B 반복");
+                });
+                if mode==LoopMode::Region{
+                    let mut start=region.start as f64/a.rate as f64;
+                    let mut end=region.end as f64/a.rate as f64;
+                    ui.horizontal_wrapped(|ui|{
+                        ui.add(egui::DragValue::new(&mut start).range(0.0..=duration).speed(0.01).prefix("A ").suffix("s"));
+                        ui.add(egui::DragValue::new(&mut end).range(0.0..=duration).speed(0.01).prefix("B ").suffix("s"));
+                        if ui.button("현재 위치 → A").clicked(){start=self.position;}
+                        if ui.button("현재 위치 → B").clicked(){end=self.position;}
+                    });
+                    if let Some(valid)=Range::new(time_frame(start,a.rate,a.wave.frames),time_frame(end,a.rate,a.wave.frames),a.wave.frames){region=valid;}
+                    else{ui.colored_label(Color32::YELLOW,"A는 B보다 앞서야 합니다.");}
+                }
+                let mut pos=self.position.clamp(0.,duration);
+                if ui.add(egui::Slider::new(&mut pos,0.0..=duration).text("탐색 (초)")).changed(){seek_request=Some(pos);}
+            });
+            if mode!=self.loop_mode||region!=old{
+                self.loop_mode=mode;self.region=Some(region);loop_changed=true;
+            }
             for ch in 0..a.wave.channels{
                 ui.label(format!("채널 {}",ch+1));
-                let (rect,_)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::hover());
+                let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::click());
+                if self.pending.is_none()&&response.clicked(){if let Some(pos)=response.interact_pointer_pos(){seek_request=Some(duration*((pos.x-rect.left())/rect.width()).clamp(0.,1.)as f64);}}
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,3.,ui.visuals().extreme_bg_color);
+                if self.loop_mode==LoopMode::Region{
+                    let r=self.region.unwrap_or(Range{start:0,end:a.wave.frames});
+                    let left=rect.left()+rect.width()*(r.start as f64/a.wave.frames as f64)as f32;
+                    let right=rect.left()+rect.width()*(r.end as f64/a.wave.frames as f64)as f32;
+                    painter.rect_filled(egui::Rect::from_min_max(Pos2::new(left,rect.top()),Pos2::new(right,rect.bottom())),0.,Color32::from_rgba_unmultiplied(90,180,100,40));
+                }
                 let mid=rect.center().y;let half=rect.height()*0.46;
                 painter.line_segment([Pos2::new(rect.left(),mid),Pos2::new(rect.right(),mid)],Stroke::new(1.,ui.visuals().weak_text_color()));
                 // Aggregate bins by display column instead of drawing thousands of overlapping lines.
@@ -211,7 +321,8 @@ impl Preview{
             }
             ui.horizontal(|ui|{ui.weak("0초");ui.allocate_space(Vec2::new((ui.available_width()-70.).max(0.),0.));ui.weak(format!("{duration:.2}초"));});
         }
-        ui.weak("기본 출력 장치 · 모노/스테레오 재생 · 탭 전환 시 정지 · 원본 파일 변경 없음");
+        if let Some(pos)=seek_request{self.seek(pos);}else if loop_changed{self.seek(self.position);}
+        ui.weak("파형 클릭으로 탐색 · A/B 구간 반복 · 탭 전환 시 정지 · 원본 파일 변경 없음");
     }
 }
 #[cfg(test)]
@@ -246,6 +357,24 @@ mod tests{
         p.stop_playback();assert!(flag.load(Ordering::Relaxed));assert_eq!(p.position,0.);
         let (_tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));
         p.pending=Some(Pending{rx,cancel:flag.clone(),playback:false});p.stop_playback();assert!(!flag.load(Ordering::Relaxed));
+    }
+    #[test]fn finite_clip_keeps_interleaved_alignment(){
+        let pcm=Arc::new(vec![10,11,20,21,30,31,40,41]);
+        let clip=ClipSource::new(pcm.clone(),2,100,2,Range{start:1,end:4},false).unwrap();
+        assert_eq!(clip.collect::<Vec<_>>(),vec![30,31,40,41]);assert_eq!(Arc::strong_count(&pcm),1);
+    }
+    #[test]fn repeat_clip_wraps_to_a_without_copying_pcm(){
+        let pcm=Arc::new(vec![10,11,20,21,30,31,40,41]);
+        let clip=ClipSource::new(pcm.clone(),2,100,2,Range{start:1,end:3},true).unwrap();
+        assert_eq!(clip.take(8).collect::<Vec<_>>(),vec![30,31,20,21,30,31,20,21]);
+        assert_eq!(Arc::strong_count(&pcm),1);
+    }
+    #[test]fn clip_bounds_and_seek_are_checked(){
+        assert_eq!(Range::new(4,9,6),Some(Range{start:4,end:6}));
+        assert!(Range::new(6,7,6).is_none());assert!(Range::new(3,2,6).is_none());
+        assert_eq!(time_frame(0.15,100,100),15);assert_eq!(time_frame(f64::NAN,100,100),0);
+        assert_eq!(time_frame(9.,100,100),100);
+        let pcm=Arc::new(vec![1,2]);assert!(ClipSource::new(pcm,2,100,0,Range{start:0,end:2},true).is_err());
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;
