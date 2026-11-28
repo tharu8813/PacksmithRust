@@ -79,7 +79,7 @@ impl Live{
             let result=(||->anyhow::Result<Output>{
                 let model=model_resolver::resolve_with_overlays(&project,&root,&value,&inputs.models,&flag)?;
                 let mesh=crate::generated_item::bake_preview(&project,&root,&model,&mut inputs.textures,&flag)?;
-                let mut prepared=viewport::prepare_with_overlays(&project,&mesh,&inputs.textures,&flag)?;
+                let mut prepared=viewport::prepare_animated(&project,&mesh,&inputs.textures,&inputs.models,&flag)?;
                 if inputs.omitted>0{prepared.add_issue(format!("{} open edits exceeded snapshot limits; their saved versions may be shown",inputs.omitted));}
                 Ok(Output{name:root,model,mesh,prepared})
             })().map_err(|e|format!("{e:#}"));

@@ -14,6 +14,7 @@ const MAX_ISSUES:usize=64;
 pub struct Prepared{
     images:BTreeMap<String,ColorImage>,
     issues:Vec<String>,
+    animated:BTreeMap<String,crate::animated_texture::Sprite>,
 }
 impl Prepared{pub fn add_issue(&mut self,issue:String){self.issues.push(issue);}}
 fn decode(path:&Path)->Result<ColorImage>{
@@ -36,11 +37,32 @@ pub fn prepare(project:&Project,mesh:&Mesh,cancel:&AtomicBool)->Result<Prepared>
     prepare_with_overlays(project,mesh,&BTreeMap::new(),cancel)
 }
 pub fn prepare_with_overlays(project:&Project,mesh:&Mesh,overlays:&BTreeMap<String,image::RgbaImage>,cancel:&AtomicBool)->Result<Prepared>{
+    prepare_animated(project,mesh,overlays,&BTreeMap::new(),cancel)
+}
+pub fn prepare_animated(project:&Project,mesh:&Mesh,overlays:&BTreeMap<String,image::RgbaImage>,metadata:&BTreeMap<String,serde_json::Value>,cancel:&AtomicBool)->Result<Prepared>{
     let names:BTreeSet<_>=mesh.surfaces.iter().filter_map(|s|s.texture.as_ref()).collect();
-    let mut out=Prepared::default();
+    let mut out=Prepared::default();let mut animated_bytes=0usize;
     for (i,name) in names.into_iter().enumerate(){
         if cancel.load(Ordering::Relaxed){bail!("Cancelled")}
         if i>=MAX_TEXTURES{out.issues.push("Preview texture limit reached (64)".into());break;}
+        match crate::animated_texture::prepare(project,name,overlays,metadata,cancel){
+            Ok(Some(mut sprite))=>{
+                let initial=sprite.frame(0,cancel)?;
+                if let Some(image)=initial{
+                    out.images.insert(name.clone(),preview_image(&image));
+                    let bytes=sprite.bytes();
+                    if out.animated.len()<16&&bytes<=32usize.saturating_mul(1024*1024).saturating_sub(animated_bytes){
+                        animated_bytes+=bytes;out.animated.insert(name.clone(),sprite);
+                    }else if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: animation budget reached; first frame only"));}
+                    continue;
+                }
+            },
+            Ok(None)=>{},
+            Err(e)=>{
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: animation: {e:#}; static texture fallback"));}
+            }
+        }
         let decoded=if let Some(image)=overlays.get(name){Ok(preview_image(image))}else{project.local(name).ok_or_else(||anyhow::anyhow!("Texture not available locally")).and_then(|p|decode(&p))};
         match decoded{
             Ok(image)=>{out.images.insert(name.clone(),image);}
@@ -124,8 +146,10 @@ pub struct Preview{
     compact:CompactPane,
     inspector_width:f32,
     display_context:Option<crate::display_edit::Context>,
+    animation_clock:crate::animated_texture::Clock,
+    animation_cursor:usize,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
@@ -133,7 +157,7 @@ impl Preview{
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
     pub fn finish_selection(&mut self,elements:&[serde_json::Value]){if let Some((expected,selection))=self.pending_selection.take(){if expected.as_slice()==elements{self.selected=selection.filter(|i|*i<elements.len());}}}
     pub fn replace(&mut self,prepared:Prepared){
-        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();
+        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();self.animation_clock.reset();self.animation_cursor=0;
     }
     fn upload(&mut self,ctx:&egui::Context){
         // Bound uploads per frame; request another frame for outstanding textures.
@@ -145,11 +169,49 @@ impl Preview{
             self.textures.insert(key,handle);
         }}
         if !self.prepared.images.is_empty(){ctx.request_repaint();}
+        self.animate(ctx);
         if self.fallback.is_none(){
             self.fallback=Some(ctx.load_texture("preview/missing",
                 ColorImage::from_rgba_unmultiplied([2,2],&[255,0,255,255,0,0,0,255,0,0,0,255,255,0,255,255]),
                 TextureOptions::NEAREST));
         }
+    }
+    fn animate(&mut self,ctx:&egui::Context){
+        let keys:Vec<_>=self.prepared.animated.keys().cloned().collect();
+        if keys.is_empty(){return;}
+        let tick=self.animation_clock.tick();
+        let mut updates=0;
+        // Round-robin: a large/fast texture cannot starve later textures.
+        for _ in 0..keys.len(){
+            let key=&keys[self.animation_cursor%keys.len()];
+            self.animation_cursor=(self.animation_cursor+1)%keys.len();
+            let Some(handle)=self.textures.get_mut(key)else{continue;};
+            let Some(sprite)=self.prepared.animated.get_mut(key)else{continue;};
+            match sprite.frame(tick,&AtomicBool::new(false)){
+                Ok(Some(frame))=>{
+                    let image=preview_image(&frame);
+                    self.alpha_modes.insert(key.clone(),crate::depth_preview::AlphaMode::classify(&image));
+                    self.alpha_masks.insert(key.clone(),crate::picking::AlphaMask::new(&image));
+                    handle.set(image,TextureOptions::NEAREST);
+                    updates+=1;
+                    if updates>=4{ctx.request_repaint();break;}
+                },
+                Ok(None)=>{},
+                Err(e)=>{if self.prepared.issues.len()<MAX_ISSUES{self.prepared.issues.push(format!("{key}: animation frame: {e:#}"));}sprite.disable();}
+            }
+        }
+        if self.animation_clock.playing(){ctx.request_repaint_after(std::time::Duration::from_millis(50));}
+    }
+    fn animation_controls(&mut self,ui:&mut egui::Ui){
+        if self.prepared.animated.is_empty(){return;}
+        ui.horizontal_wrapped(|ui|{
+            ui.weak(format!("애니메이션 텍스처 {}개",self.prepared.animated.len()));
+            if ui.button(if self.animation_clock.playing(){"재생 정지"}else{"재생 시작"}).clicked(){
+                self.animation_clock.toggle();ui.ctx().request_repaint();
+            }
+            if ui.button("처음부터").clicked(){self.animation_clock.reset();ui.ctx().request_repaint();}
+            if ui.add_enabled(!self.animation_clock.playing(),egui::Button::new("+ 1 tick")).clicked(){self.animation_clock.step();ui.ctx().request_repaint();}
+        });
     }
     fn has_dirty_draft(&self)->bool{
         self.draft.as_ref().is_some_and(|d|!d.command().is_ok_and(|c|c.expected==c.replacement))||self.uv.as_ref().is_some_and(|d|d.dirty())
@@ -219,6 +281,7 @@ impl Preview{
                         if self.display_context.is_some(){self.camera=Camera{yaw:0.,pitch:0.,zoom:1.};}else{self.camera=Camera::default();}
                     }
                 });
+                self.animation_controls(ui);
                 let transformed=if let Some(c)=self.display_context{
                     match crate::display_edit::effective(resolved,c){
                         Ok(t)=>Some(crate::display_edit::transform_mesh(mesh,t,c)),
@@ -294,6 +357,7 @@ impl Preview{
                         if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
+                    self.animation_controls(ui);
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
@@ -321,6 +385,7 @@ impl Preview{
                         if ui.button("카메라 초기화").clicked(){self.camera=if plan.context.is_some(){Camera{yaw:0.,pitch:0.,zoom:1.}}else{Camera::default()};}
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
+                    self.animation_controls(ui);
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}

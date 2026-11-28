@@ -5,7 +5,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R0 - Native foundation
 - Source implemented: VS Code Windows MSVC debug launch/attach, Cargo tasks and recommended extensions; local F5 and breakpoints unverified.
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #31. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #32. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -47,7 +47,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #29, Windows CI passed): transactional item definition tree and node forms, wrapping, replacement, list authoring and shared model picker. See docs/ITEM_EDITOR.md.
 - Merged (PR #30, Windows CI passed): live item leaf composition, display-context selection/transform and independent debounced preview. See docs/LIVE_ITEM_PREVIEW.md.
 - Merged (PR #31, Windows CI passed): item tint source previews, manual RGB, generated layer and cuboid face color multiplication. See docs/ITEM_TINT.md.
-- Source implemented (CI pending): bounded texture animation metadata parser and standalone PNG playback, frame navigation and preview interpolation. See docs/TEXTURE_ANIMATION.md.
+- Merged (PR #32, Windows CI passed): bounded texture animation metadata parser and standalone PNG playback, frame navigation and preview interpolation. See docs/TEXTURE_ANIMATION.md.
+- Source implemented (CI pending): animated cuboid textures in model/state/item views, tint source integration and bounded playback controls. See docs/ANIMATED_MODEL_TEXTURES.md.
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
@@ -55,7 +56,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #31)
+## Initial regression tests (Windows CI passed through PR #32)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

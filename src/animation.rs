@@ -83,7 +83,7 @@ impl Animation{
         }))
     }
 }
-fn load(project:&Project,name:&str)->Result<Option<Value>>{
+pub(crate) fn load(project:&Project,name:&str)->Result<Option<Value>>{
     let Some(path)=project.local(name)else{return Ok(None);};
     let mut bytes=Vec::new();std::fs::File::open(path)?.take(MAX_META+1).read_to_end(&mut bytes)?;
     if bytes.len()as u64>MAX_META{bail!("Animation metadata exceeds 1 MiB");}

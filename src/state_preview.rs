@@ -99,7 +99,7 @@ pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->R
         append(&mut mesh,baked,p,offset)?;
         offset+=count;
     }
-    let mut prepared=viewport::prepare_with_overlays(project,&mesh,&inputs.textures,cancel)?;
+    let mut prepared=viewport::prepare_animated(project,&mesh,&inputs.textures,&inputs.models,cancel)?;
     if inputs.omitted>0{mesh.complete=false;prepared.add_issue(format!("{} unsaved inputs exceeded snapshot limits; saved files may be shown",inputs.omitted));}
     Ok(Output{plan,mesh,prepared})
 }
