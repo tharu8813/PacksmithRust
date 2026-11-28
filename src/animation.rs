@@ -65,6 +65,9 @@ impl Animation{
     fn start(&self,step:usize)->u64{if step==0{0}else{self.ends[step-1]}}
     fn origin(&self,index:u32)->(u32,u32){((index%self.columns)*self.width,(index/self.columns)*self.height)}
     pub fn frame_image(&self,image:&RgbaImage,sample:Sample)->Result<RgbaImage>{
+        self.frame_image_channels(image,sample,[true;4])
+    }
+    pub(crate) fn frame_image_channels(&self,image:&RgbaImage,sample:Sample,channels:[bool;4])->Result<RgbaImage>{
         if image.dimensions()!=(self.width*self.columns,self.height*self.rows){bail!("Texture dimensions changed");}
         if sample.index>=self.columns*self.rows||sample.next>=self.columns*self.rows||sample.duration==0||sample.elapsed>=sample.duration{bail!("Invalid sample");}
         let scale=(PREVIEW_SIDE as f64/self.width.max(self.height)as f64).min(1.);
@@ -78,7 +81,7 @@ impl Animation{
             let sy=(y as u64*self.height as u64/h as u64)as u32;
             let mut p=*image.get_pixel(x0+sx,y0+sy);
             if mix{let q=image.get_pixel(x1+sx,y1+sy);let a=sample.elapsed as u64;let d=sample.duration as u64;
-                for i in 0..4{p[i]=((p[i]as u64*(d-a)+q[i]as u64*a+d/2)/d)as u8;}
+                for i in 0..4{if channels[i]{p[i]=((p[i]as u64*(d-a)+q[i]as u64*a+d/2)/d)as u8;}}
             }p
         }))
     }

@@ -20,14 +20,8 @@ struct Material{
 }
 fn packed_frame(a:&Animation,sheet:&RgbaImage,tick:u64,specular:bool)->Result<RgbaImage>{
     let sample=a.sample(tick);
-    let mut frame=a.frame_image(sheet,sample)?;
-    // Specular G/B/A are tagged or sentinel-bearing channels, not continuous color.
-    // Blend smoothness only; hold material ID, porosity/scattering mode and emission.
-    if specular&&a.interpolate&&sample.elapsed>0&&sample.index!=sample.next{
-        let old=a.frame_image(sheet,crate::animation::Sample{elapsed:0,..sample})?;
-        for (p,q) in frame.pixels_mut().zip(old.pixels()){p[1]=q[1];p[2]=q[2];p[3]=q[3];}
-    }
-    Ok(frame)
+    // Select channels during the original sample; no second frame or copy pass.
+    a.frame_image_channels(sheet,sample,if specular{[true,false,false,false]}else{[true;4]})
 }
 fn update_frame(current:&mut Option<Arc<RgbaImage>>,sheet:&Option<RgbaImage>,a:&Animation,tick:u64,specular:bool)->Result<bool>{
     let Some(sheet)=sheet else{return Ok(false);};
@@ -257,6 +251,18 @@ mod tests{
         assert_eq!(packed_frame(&a,&sheet,1,true).unwrap().get_pixel(0,0).0,[110,10,0,255]);
         assert_eq!(packed_frame(&a,&sheet,2,true).unwrap().get_pixel(0,0).0,[210,230,70,0]);
         assert_eq!(packed_frame(&a,&sheet,1,false).unwrap().get_pixel(0,0).0,[110,120,35,128]);
+    }
+    #[test]fn single_pass_specular_sampling_matches_previous_two_pass(){
+        let a=Animation::parse(&serde_json::json!({"animation":{"width":2,"height":2,"frametime":5,"interpolate":true,"frames":[1,0,1]}}),2,4).unwrap().unwrap();
+        let sheet=RgbaImage::from_fn(2,4,|x,y|Rgba([(x*71+y*39)as u8,(x*18+y*60)as u8,(x*22+y*45)as u8,255-y as u8*70]));
+        for tick in 0..30{
+            let sample=a.sample(tick);
+            let mut expected=a.frame_image(&sheet,sample).unwrap();
+            let old=a.frame_image(&sheet,crate::animation::Sample{elapsed:0,..sample}).unwrap();
+            for (p,q) in expected.pixels_mut().zip(old.pixels()){p[1]=q[1];p[2]=q[2];p[3]=q[3];}
+            assert_eq!(packed_frame(&a,&sheet,tick,true).unwrap(),expected);
+            assert_eq!(packed_frame(&a,&sheet,tick,false).unwrap(),a.frame_image(&sheet,sample).unwrap());
+        }
     }
     #[test]fn mismatched_animation_isolated_and_metadata_overlay_rejected(){
         let t=tempfile::tempdir().unwrap();let p=project(&t);let base=RgbaImage::new(2,4);save(&p,NAME,&base);
