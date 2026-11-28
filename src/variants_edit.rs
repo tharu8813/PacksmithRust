@@ -101,7 +101,7 @@ fn model_id(name:&str)->Option<String>{
 fn set_number(choice:&mut Value,key:&str,value:u64,default:u64){
     if value==default{choice.as_object_mut().unwrap().remove(key);}else{choice[key]=json!(value);}
 }
-fn choice_ui(ui:&mut egui::Ui,c:&mut Value,search:&mut String,entries:&[Entry]){
+pub(crate) fn choice_ui(ui:&mut egui::Ui,c:&mut Value,search:&mut String,entries:&[Entry]){
     let mut model=c["model"].as_str().unwrap_or("").to_owned();
     ui.horizontal_wrapped(|ui|{
         ui.label("모델 ID");
