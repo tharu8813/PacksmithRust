@@ -73,6 +73,11 @@ fn framing(bounds:([f32;3],[f32;3]))->([f32;3],f32){
     let diameter=(0..3).map(|i|(b[i]-a[i]).powi(2)).sum::<f32>().sqrt().max(0.001);
     (center,diameter)
 }
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+enum Tool{#[default] Move,Resize,Rotate}
+#[derive(Clone,Copy,Debug)]
+struct RingDrag{last:f64,raw:f64}
+const RING_RADIUS:f32=52.;
 pub struct Preview{
     pub open:bool,
     camera:Camera,
@@ -92,12 +97,14 @@ pub struct Preview{
     draft:Option<crate::element_edit::Draft>,
     move_axis:Option<usize>,
     captured_axis:Option<usize>,
+    tool:Tool,
+    ring_drag:Option<RingDrag>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
-    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;}
     pub fn replace(&mut self,prepared:Prepared){
         self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();
     }
@@ -133,7 +140,7 @@ impl Preview{
                     ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
                 });
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
-                ui.weak("클릭: 요소 선택 / 화살표 드래그: 이동 / 빈 곳 드래그: 회전 / 휠: 확대");
+                ui.weak("클릭: 요소 선택 / 핸들 드래그: 변환 / 빈 곳 드래그: 카메라 / 휠: 확대");
                 let can_select=status.is_none()&&self.prepared.images.is_empty();
                 ui.add_enabled_ui(can_select,|ui|{
                     let elements:BTreeSet<_>=mesh.surfaces.iter().map(|s|s.element).collect();
@@ -153,25 +160,38 @@ impl Preview{
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
                 let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
                 let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
-                if !can_select||!enabled||self.draft.is_none(){self.captured_axis=None;}
+                if !can_select||!enabled||self.draft.is_none(){self.captured_axis=None;self.ring_drag=None;}
                 if can_select&&enabled&&response.is_pointer_button_down_on()&&ui.input(|i|i.pointer.button_pressed(egui::PointerButton::Primary)){
-                    self.captured_axis=response.interact_pointer_pos().zip(mesh.bounds).and_then(|(p,b)|self.gizmo(rect,b).and_then(|(o,t)|crate::element_edit::hit_axis([p.x,p.y],[o.x,o.y],t.map(|p|[p.x,p.y]))));
+                    self.captured_axis=None;self.ring_drag=None;
+                    if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){
+                        if self.tool==Tool::Rotate{
+                            if let Some((o,u,v))=self.ring(rect,bounds){
+                                if let Some(last)=crate::element_edit::ring_hit([pos.x,pos.y],[o.x,o.y],[u.x,u.y],[v.x,v.y],RING_RADIUS){
+                                    if let Some(r)=self.draft.as_ref().and_then(|d|d.rotation.as_ref()){self.ring_drag=Some(RingDrag{last,raw:r.angle});}
+                                }
+                            }
+                        }else{
+                            self.captured_axis=self.gizmo(rect,bounds).and_then(|(o,t)|crate::element_edit::hit_axis([pos.x,pos.y],[o.x,o.y],t.map(|p|[p.x,p.y])));
+                        }
+                    }
                 }
                 if response.dragged_by(egui::PointerButton::Primary){
                     let delta=ui.input(|i|i.pointer.delta());
-                    if let Some(axis)=self.captured_axis.or(self.move_axis){
+                    if self.ring_drag.is_some(){
+                        if can_select&&enabled{if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.drag_ring(rect,bounds,pos);}}
+                    }else if let Some(axis)=self.captured_axis.or(if self.tool==Tool::Move{self.move_axis}else{None}){
                         if can_select&&enabled{if let Some(bounds)=mesh.bounds{self.drag_axis(rect,bounds,axis,delta);}}
                     }else{self.camera.orbit(delta);}
                     ctx.request_repaint();
                 }
-                if response.hovered(){
+                if response.hovered()&&self.captured_axis.is_none()&&self.ring_drag.is_none(){
                     let wheel=ui.input(|i|i.smooth_scroll_delta.y);
                     self.camera.zoom=(self.camera.zoom*(wheel*0.002).exp()).clamp(0.3,4.);
                 }
-                if can_select&&self.captured_axis.is_none()&&self.move_axis.is_none()&&response.clicked_by(egui::PointerButton::Primary){
+                if can_select&&self.captured_axis.is_none()&&self.ring_drag.is_none()&&(self.tool!=Tool::Move||self.move_axis.is_none())&&response.clicked_by(egui::PointerButton::Primary){
                     if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.pick(rect,pos,mesh,bounds);}else{self.clear_selection();}
                 }
-                if !ui.input(|i|i.pointer.button_down(egui::PointerButton::Primary)){self.captured_axis=None;}
+                if !ui.input(|i|i.pointer.button_down(egui::PointerButton::Primary)){self.captured_axis=None;self.ring_drag=None;}
                 let painter=ui.painter_at(rect);
                 painter.rect_filled(rect,4.,Color32::from_rgb(15,20,28));
                 if let Some(bounds)=mesh.bounds{
@@ -201,7 +221,7 @@ impl Preview{
             return;
         };
         if !self.draft.as_ref().is_some_and(|d|d.index==i&&d.expected==*value){
-            self.draft=Draft::new(i,value).ok();self.move_axis=None;self.captured_axis=None;
+            self.draft=Draft::new(i,value).ok();self.move_axis=None;self.captured_axis=None;self.ring_drag=None;
         }
         let Some(draft)=&mut self.draft else{ui.weak("유효한 from/to 좌표가 필요합니다.");return;};
         ui.group(|ui|{
@@ -215,12 +235,26 @@ impl Preview{
                     for x in &mut draft.size{ui.add(egui::DragValue::new(x).speed(0.25).max_decimals(4));}ui.end_row();
                 });
                 ui.horizontal_wrapped(|ui|{
+                    ui.label("기즈모");
+                    let previous=self.tool;
+                    ui.selectable_value(&mut self.tool,Tool::Move,"이동");
+                    ui.selectable_value(&mut self.tool,Tool::Resize,"크기");
+                    ui.selectable_value(&mut self.tool,Tool::Rotate,"회전");
+                    if previous!=self.tool{self.captured_axis=None;self.ring_drag=None;self.move_axis=None;}
+                    if self.tool==Tool::Rotate{
+                        if ui.add_enabled(draft.rotation.is_none(),egui::Button::new("회전 사용")).clicked(){draft.enable_rotation();}
+                        if let Some(r)=&mut draft.rotation{for (i,label) in ["X","Y","Z"].into_iter().enumerate(){ui.selectable_value(&mut r.axis,i,label);}}
+                    }
+                });
+                if self.tool==Tool::Resize{ui.weak("양의 축 핸들: from 고정, 크기 변경 (회전 전 좌표)");}
+                if self.tool==Tool::Rotate{ui.weak("선택 축의 링 드래그: 22.5° 단위, -45°~45°");}
+                if self.tool==Tool::Move{ui.horizontal_wrapped(|ui|{
                     ui.label("드래그 동작");
                     ui.selectable_value(&mut self.move_axis,None,"카메라");
                     for (axis,label) in ["X 이동","Y 이동","Z 이동"].into_iter().enumerate(){
                         ui.selectable_value(&mut self.move_axis,Some(axis),label);
                     }
-                });
+                });}
                 ui.collapsing("회전 설정",|ui|{
                     let mut enabled=draft.rotation.is_some();
                     if ui.checkbox(&mut enabled,"요소 회전 사용").changed(){
@@ -249,7 +283,7 @@ impl Preview{
                     }
                     if ui.button("초안 초기화").clicked(){if let Ok(original)=Draft::new(i,value){*draft=original;}}
                 });
-                ui.weak("화살표 또는 지정한 축으로 드래그. 청록색 선은 초안. 적용 후 3D 갱신 / 실행 취소 1회. 저장은 Ctrl+S.");
+                ui.weak("청록색 선은 초안. 적용 후 3D 갱신 / 실행 취소 1회. 저장은 Ctrl+S.");
             });
         });
     }
@@ -260,9 +294,31 @@ impl Preview{
         let p=self.camera.rotate(direction);
         if let Some(draft)=&mut self.draft{
             if let Some(amount)=crate::element_edit::axis_delta([delta.x,delta.y],[p[0],-p[1]],scale){
-                let max=32.-draft.size[axis];
-                if max.is_finite()&&max>=-16.{draft.position[axis]=(draft.position[axis]+amount).clamp(-16.,max);}
+                if self.tool==Tool::Resize{crate::element_edit::resize_axis(draft,axis,amount);}else{
+                    let max=32.-draft.size[axis];
+                    if max.is_finite()&&max>=-16.{draft.position[axis]=(draft.position[axis]+amount).clamp(-16.,max);}
+                }
             }
+        }
+    }
+    fn ring(&self,rect:Rect,bounds:([f32;3],[f32;3]))->Option<(Pos2,Vec2,Vec2)>{
+        let draft=self.draft.as_ref()?;draft.command().ok()?;
+        let rotation=draft.rotation.as_ref()?;if rotation.axis>=3{return None;}
+        let (center,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let p=self.camera.rotate(std::array::from_fn(|i|((draft.position[i]+rotation.origin[i])/16.)as f32-center[i]));
+        let origin=rect.center()+Vec2::new(p[0],-p[1])*scale;
+        let projected=|axis:usize|{let mut p=[0.;3];p[axis]=1.;let p=self.camera.rotate(p);Vec2::new(p[0],-p[1])};
+        let u=projected((rotation.axis+1)%3);let v=projected((rotation.axis+2)%3);
+        if (u.x*v.y-u.y*v.x).abs()<0.12{return None;}
+        Some((origin,u,v))
+    }
+    fn drag_ring(&mut self,rect:Rect,bounds:([f32;3],[f32;3]),pos:Pos2){
+        let Some((o,u,v))=self.ring(rect,bounds)else{return;};
+        let Some(next)=crate::element_edit::ring_angle([pos.x,pos.y],[o.x,o.y],[u.x,u.y],[v.x,v.y])else{return;};
+        if let (Some(drag),Some(rotation))=(&mut self.ring_drag,self.draft.as_mut().and_then(|d|d.rotation.as_mut())){
+            drag.raw=(drag.raw+crate::element_edit::angle_delta(drag.last,next).to_degrees()).clamp(-45.,45.);
+            drag.last=next;rotation.angle=crate::element_edit::snap_angle(drag.raw);
         }
     }
     fn gizmo(&self,rect:Rect,bounds:([f32;3],[f32;3]))->Option<(Pos2,[Pos2;3])>{
@@ -302,12 +358,25 @@ impl Preview{
                 }
             }
         }
+        if self.tool==Tool::Rotate{
+            if let Some((o,u,v))=self.ring(rect,bounds){
+                let points:Vec<_>=(0..=64).map(|i|{let a=i as f32*std::f32::consts::TAU/64.;o+(u*a.cos()+v*a.sin())*RING_RADIUS}).collect();
+                let axis=draft.rotation.as_ref().map(|r|r.axis).unwrap_or(1);
+                let color=[Color32::LIGHT_RED,Color32::LIGHT_GREEN,Color32::LIGHT_BLUE][axis];
+                let hover=painter.ctx().pointer_hover_pos().and_then(|p|crate::element_edit::ring_hit([p.x,p.y],[o.x,o.y],[u.x,u.y],[v.x,v.y],RING_RADIUS)).is_some();
+                painter.add(egui::Shape::line(points,egui::Stroke::new(if hover||self.ring_drag.is_some(){3.}else{1.5},color)));
+                painter.circle_filled(o,3.,color);
+                painter.text(o,egui::Align2::CENTER_BOTTOM,format!("{}°",draft.rotation.as_ref().unwrap().angle),egui::FontId::monospace(12.),color);
+            }else{painter.text(origin,egui::Align2::CENTER_CENTER,"회전 축 또는 카메라 방향 확인",egui::FontId::proportional(12.),Color32::LIGHT_GRAY);}
+            return;
+        }
         let hovered=painter.ctx().pointer_hover_pos().and_then(|p|crate::element_edit::hit_axis([p.x,p.y],[origin.x,origin.y],tips.map(|p|[p.x,p.y])));
         for (i,(label,color)) in [("X",Color32::LIGHT_RED),("Y",Color32::LIGHT_GREEN),("Z",Color32::LIGHT_BLUE)].into_iter().enumerate(){
             let tip=tips[i];
             if (tip-origin).length()<9.{continue;}
             let active=self.captured_axis.or(self.move_axis)==Some(i)||hovered==Some(i);
-            painter.arrow(origin,tip-origin,egui::Stroke::new(if active{3.}else{1.5},color));
+            let stroke=egui::Stroke::new(if active{3.}else{1.5},color);
+            if self.tool==Tool::Resize{painter.line_segment([origin,tip],stroke);painter.rect_filled(Rect::from_center_size(tip,Vec2::splat(if active{11.}else{8.})),1.,color);}else{painter.arrow(origin,tip-origin,stroke);}
             painter.text(tip,egui::Align2::CENTER_CENTER,label,egui::FontId::monospace(11.),color);
         }
     }
