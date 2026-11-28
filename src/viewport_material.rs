@@ -5,7 +5,7 @@ use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Color32,ColorImage,TextureHandle,TextureOptions,Ui};
 use image::RgbaImage;
 use serde_json::Value;
-use std::{collections::BTreeMap,io::{Cursor,Read},path::Path,sync::atomic::{AtomicBool,Ordering}};
+use std::{collections::BTreeMap,io::{Cursor,Read},path::Path,sync::{Arc,atomic::{AtomicBool,Ordering}}};
 const MAX_MAPS:usize=32;
 const MAX_BYTES:usize=16*1024*1024;
 const MAX_FILE:u64=16*1024*1024;
@@ -13,7 +13,7 @@ const MAX_PIXELS:u64=1024*1024;
 const MAX_ISSUES:usize=32;
 const SIDE:u32=128;
 #[derive(Default)]
-struct Material{normal:Option<RgbaImage>,specular:Option<RgbaImage>}
+struct Material{normal:Option<Arc<RgbaImage>>,specular:Option<Arc<RgbaImage>>}
 #[derive(Default)]
 pub(super) struct Prepared{items:BTreeMap<String,Material>,issues:Vec<String>,bytes:usize,count:usize}
 fn decode(path:&Path,dims:(u32,u32))->Result<RgbaImage>{
@@ -42,6 +42,10 @@ fn has_meta(project:&Project,name:&str,metadata:&BTreeMap<String,Value>)->Result
     Ok(metadata.contains_key(&n)||project.pbr_resource_exists(&n)?)
 }
 impl Prepared{
+    pub(super) fn has_materials(&self)->bool{!self.items.is_empty()}
+    pub(super) fn gpu_inputs(&self,textures:&BTreeMap<String,TextureHandle>)->BTreeMap<egui::TextureId,crate::depth_preview::MaterialMaps>{
+        self.items.iter().filter_map(|(name,m)|textures.get(name).map(|t|(t.id(),crate::depth_preview::MaterialMaps{normal:m.normal.clone(),specular:m.specular.clone()}))).collect()
+    }
     fn issue(&mut self,name:&str,e:impl std::fmt::Display){if self.issues.len()<MAX_ISSUES{self.issues.push(format!("{name}: {e}"));}}
     pub(super) fn prepare_one(&mut self,project:&Project,name:&str,overlays:&BTreeMap<String,RgbaImage>,metadata:&BTreeMap<String,Value>,cancel:&AtomicBool){
         if cancel.load(Ordering::Relaxed)||self.items.contains_key(name){return;}
@@ -77,7 +81,7 @@ impl Prepared{
             match result{
                 Ok(im)=>{
                     self.bytes+=im.as_raw().len();self.count+=1;
-                    if normal{material.normal=Some(im);}else{material.specular=Some(im);}
+                    if normal{material.normal=Some(Arc::new(im));}else{material.specular=Some(Arc::new(im));}
                 },
                 Err(e)=>self.issue(&path,e),
             }
@@ -91,7 +95,7 @@ impl Inspector{
     pub(super) fn show(&mut self,ui:&mut Ui,p:&Prepared,stale:bool){
         if p.items.is_empty()&&p.issues.is_empty(){return;}
         egui::CollapsingHeader::new(format!("PBR 연결 재질 · {}개",p.items.len())).default_open(false).show(ui,|ui|{
-            ui.weak("저장된 원시 채널 확인 · 현재 모델에는 PBR 조명이 적용되지 않습니다.");
+            ui.weak("저장된 원시 채널 확인 · GPU PBR 조명은 별도 옵션으로 활성화합니다.");
             if stale{ui.colored_label(Color32::YELLOW,"이전 미리보기 스냅샷");}
             if !self.selected.as_ref().is_some_and(|n|p.items.contains_key(n)){self.selected=p.items.keys().next().cloned();}
             egui::ComboBox::from_id_salt("viewport-pbr-material").selected_text(self.selected.as_deref().unwrap_or("재질 없음")).show_ui(ui,|ui|{
@@ -139,7 +143,7 @@ mod tests{
         let base=RgbaImage::from_pixel(2,2,Rgba([10,20,30,255]));save(&p,NAME,&base);
         let n=pbr_companion_name(NAME,"n").unwrap();let packed=RgbaImage::from_pixel(2,2,Rgba([128,128,7,0]));save(&p,&n,&packed);
         let mut m=Prepared::default();m.prepare_one(&p,NAME,&BTreeMap::new(),&BTreeMap::new(),&AtomicBool::new(false));
-        assert_eq!(m.items[NAME].normal.as_ref().unwrap(),&packed);assert!(m.items[NAME].specular.is_none());
+        assert_eq!(m.items[NAME].normal.as_deref().unwrap(),&packed);assert!(m.items[NAME].specular.is_none());
         assert_eq!(channel_image(&packed,2).pixels[0],Color32::from_gray(7));assert_eq!(channel_image(&packed,3).pixels[0],Color32::BLACK);
         assert_eq!(channel_image(&packed,4).pixels[0],Color32::from_rgb(128,128,7));
     }

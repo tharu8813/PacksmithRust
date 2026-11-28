@@ -155,8 +155,9 @@ pub struct Preview{
     animation_clock:crate::animated_texture::Clock,
     animation_cursor:usize,
     material_inspector:materials::Inspector,
+    pbr_enabled:bool,pbr_light:crate::depth_preview::Lighting,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0,material_inspector:Default::default()}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0,material_inspector:Default::default(),pbr_enabled:false,pbr_light:Default::default()}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
@@ -208,6 +209,21 @@ impl Preview{
             }
         }
         if self.animation_clock.playing(){ctx.request_repaint_after(std::time::Duration::from_millis(50));}
+    }
+    fn pbr_controls(&mut self,ui:&mut egui::Ui){
+        if !self.prepared.materials.has_materials(){return;}
+        let available=self.use_depth&&!self.unlit&&self.depth.error().is_none()&&self.depth.pbr_error().is_none();
+        ui.add_enabled(available,egui::Checkbox::new(&mut self.pbr_enabled,"GPU PBR 조명 (실험)"));
+        if let Some(e)=self.depth.pbr_error(){ui.colored_label(Color32::YELLOW,format!("PBR 초기화 실패 · 일반 렌더링: {e}"));}
+        if self.pbr_enabled&&available{
+            ui.horizontal_wrapped(|ui|{
+                ui.add(egui::Slider::new(&mut self.pbr_light.azimuth,-180..=180).text("광원 방위각"));
+                ui.add(egui::Slider::new(&mut self.pbr_light.elevation,-90..=90).text("고도"));
+                ui.add(egui::Slider::new(&mut self.pbr_light.intensity,0..=300).text("광원 %"));
+                ui.add(egui::Slider::new(&mut self.pbr_light.ambient,0..=100).text("환경광 %"));
+            });
+            ui.weak("정적 LabPBR 근사 · 미연결 재질 및 조명 끈 면은 일반 렌더링");
+        }
     }
     fn animation_controls(&mut self,ui:&mut egui::Ui){
         if self.prepared.animated.is_empty(){return;}
@@ -289,6 +305,7 @@ impl Preview{
                     }
                 });
                 self.animation_controls(ui);
+                self.pbr_controls(ui);
                 self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                 let transformed=if let Some(c)=self.display_context{
                     match crate::display_edit::effective(resolved,c){
@@ -366,6 +383,7 @@ impl Preview{
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
                     self.animation_controls(ui);
+                self.pbr_controls(ui);
                 self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
@@ -395,6 +413,7 @@ impl Preview{
                         ui.checkbox(&mut self.wireframe,"와이어프레임");ui.checkbox(&mut self.two_sided,"양면");ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     });
                     self.animation_controls(ui);
+                self.pbr_controls(ui);
                 self.material_inspector.show(ui,&self.prepared.materials,status.is_some());
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
@@ -796,7 +815,7 @@ impl Preview{
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
         let depth_range=mesh.vertices.iter().map(|v|(0..3).map(|i|(v.position[i]-center[i]).powi(2)).sum::<f32>().sqrt()).fold(diameter,f32::max).max(0.001)*1.001;
-        let packet=crate::depth_preview::packet_selected(mesh,center,depth_range,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
+        let mut packet=crate::depth_preview::packet_selected(mesh,center,depth_range,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
             use crate::depth_preview::AlphaMode;
             if let Some((name,t))=path.and_then(|n|self.textures.get(n).map(|t|(n,t))){
                 let mode=self.alpha_modes.get(name).copied().unwrap_or(AlphaMode::Opaque);
@@ -804,6 +823,7 @@ impl Preview{
             }
             self.fallback.as_ref().map(|t|(t.id(),AlphaMode::Opaque))
         },self.selected);
+        if self.pbr_enabled&&!self.unlit&&self.depth.pbr_error().is_none(){packet.material_inputs(self.prepared.materials.gpu_inputs(&self.textures),self.pbr_light);}
         self.depth.paint(painter,rect,packet,self.wireframe);
     }
     fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
