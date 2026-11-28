@@ -62,14 +62,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #42, Windows CI passed): exact non-mutating selection move composite preview with bounded fallback. See docs/PIXEL_MOVE_PREVIEW.md.
 - Merged (PR #43, Windows CI passed): alpha-aware spatial filters, exact native-resolution cached preview and bounded application. See docs/PIXEL_FILTERS.md.
 - Merged (PR #44, Windows CI passed): RGB median-cut/project palette quantization, Floyd–Steinberg and Bayer dithering. See docs/PIXEL_QUANTIZE.md.
-- Source implemented (CI pending): fixed-grid animation source frame selection, copy/swap/clear and native layer editing. See docs/PIXEL_SHEET.md.
+- Merged (PR #45, Windows CI passed): fixed-grid animation source frame selection, copy/swap/clear and native layer editing. See docs/PIXEL_SHEET.md.
 - Source implemented (CI pending): explicit paired animation save with checksummed recovery journal and guarded project mutations. See docs/ANIMATION_PAIR_SAVE.md.
-- Planned: structural sheet slot insertion/deletion with coordinated metadata/history, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): bounded structural sheet insert/duplicate/delete with immediate paired save and history reset. See docs/ANIMATION_STRUCTURE.md.
+- Planned: coordinated cross-document undo/redo, frame import/export, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #44)
+## Initial regression tests (Windows CI passed through PR #45)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

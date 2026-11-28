@@ -21,6 +21,9 @@ mod pixel_filters;
 mod pixel_quantize;
 #[path="pixel_sheet.rs"]
 mod pixel_sheet;
+#[path="pixel_sheet_structure.rs"]
+mod pixel_sheet_structure;
+pub(crate) use pixel_sheet_structure::Request as SheetRequest;
 pub use pixel_palette::Palette;
 pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
