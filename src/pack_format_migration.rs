@@ -7,6 +7,11 @@ use std::{io::Write,path::Path,sync::atomic::{AtomicBool,Ordering}};
 const LIMIT:u64=256*1024;
 const VERSION_FIELDS:[&str;4]=["pack_format","supported_formats","min_format","max_format"];
 pub(crate) struct Draft{before:Option<String>,after:Option<Vec<u8>>,notes:Vec<String>,blocked:Option<String>}
+impl Draft{
+    pub(crate) fn available(&self)->bool{self.after.is_some()}
+    pub(crate) fn blocked(&self)->Option<&str>{self.blocked.as_deref()}
+    pub(crate) fn notes(&self)->impl Iterator<Item=&str>{self.notes.iter().map(String::as_str)}
+}
 fn convert(value:&Value,target:Option<(u32,u32)>)->Result<(Value,Vec<String>)>{
     let f=target.context("대상 바닐라의 리소스팩 포맷을 알 수 없음")?;
     if f.0==0||(f.0<65&&f.1!=0){bail!("지원하지 않는 대상 포맷");}

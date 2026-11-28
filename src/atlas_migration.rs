@@ -9,6 +9,12 @@ const LIMIT:u64=16*1024*1024;
 struct Sprite{source:String,target:String,pixels:RgbaImage,reference:RgbaImage}
 #[derive(Default)]
 pub(crate) struct Draft{sprites:Vec<Sprite>,issues:Vec<String>}
+impl Draft{
+    pub(crate) fn planned(&self)->impl Iterator<Item=(&str,&str)>{
+        self.sprites.iter().map(|s|(s.source.as_str(),s.target.as_str()))
+    }
+    pub(crate) fn diagnostics(&self)->impl Iterator<Item=&str>{self.issues.iter().map(String::as_str)}
+}
 fn split(im:&RgbaImage,r:(u32,u32,u32,u32))->Result<RgbaImage>{
     let(w,h)=im.dimensions();if w<256||w!=h||w%256!=0||w as u64*h as u64>4*1024*1024{bail!("Expected bounded square 256px atlas or integer HD multiple");}
     let(x,y,a,b)=r;
