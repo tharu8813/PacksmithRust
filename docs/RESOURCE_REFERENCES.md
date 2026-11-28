@@ -1,0 +1,5 @@
+# JSON resource reference navigation
+
+- Source implemented: typed direct references for model parents/textures/overrides, blockstate variants/multipart and nested item definitions; Minecraft default namespace, custom namespace and nested paths are preserved. Texture aliases and builtin parents are not treated as files.
+- Editor exposes current-value direct references and an explicit background graph scan, with click-to-open navigation. The scan uses current root JSON plus saved local dependency JSON, never downloads or writes files. Missing means absent from the loaded catalog, not guaranteed absent from Minecraft; texture Found means catalog membership only. Repeated means already visited (not necessarily a cycle). Cached malformed/oversized JSON is reported separately; aliases, full model inheritance, newer specialized item renderer internals, legacy path remapping and shader references are not resolved.
+- Limits: 128 visited JSON nodes, 512 edges, 2 MiB per dependency JSON, 64 item-definition recursion depth; cancellation between edges. A stale graph is a labelled snapshot, cleared on catalog refresh. Five tests authored; CI pending.
