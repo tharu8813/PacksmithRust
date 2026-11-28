@@ -87,7 +87,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #67, Windows CI passed): animated LabPBR material synchronization with albedo frame publication, matching metadata and tagged-channel interpolation guards. See docs/PBR_VIEWPORT_ANIMATION.md.
 - Merged (PR #68, Windows CI passed): optional analytic environment reflection presets, roughness response, porosity wetness and subsurface backlight approximation. See docs/PBR_ENVIRONMENT.md.
 - Source implemented (CI pending): optional bounded parallax occlusion preview from LabPBR normal A, per-face UV bounds and original alpha coverage. See docs/PBR_PARALLAX.md.
-- Planned: animated GPU upload optimization and runtime GL verification; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): per-channel GPU texture reuse/subimage updates, single-pass packed animation sampling and disabled-effect shader guards. See docs/PBR_GPU_OPTIMIZATION.md.
+- Planned: runtime GL verification and measured performance; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.

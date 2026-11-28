@@ -283,7 +283,8 @@ vec3 material_light(vec3 albedo,vec2 sample_uv){
     float emission=sm.a*255.0>=254.5?0.0:sm.a*255.0/254.0;
     vec3 reflected=reflect(-view,n);
     vec3 env_f=f0+(1.0-f0)*pow(1.0-nv,5.0);
-    vec3 env=environment_radiance(reflected,rough)*env_f*environment_strength*nm.b;
+    vec3 env=vec3(0.0);
+    if(environment_strength>0.0){env=environment_radiance(reflected,rough)*env_f*environment_strength*nm.b;}
     // An optional backlight/wrap approximation, not volumetric transmission.
     float back=max(-dot(n,l),0.0);
     float wrap=max(0.0,(dot(n,l)+0.4)/1.4-nl);
@@ -297,13 +298,25 @@ fn pbr_fragment()->String{
     // Only fully opaque samples may use displaced color/material coordinates.
     vec2 sample_uv=v_uv;
     vec4 sample_color=t;
-    if(t.a>=0.999){
+    if(t.a>=0.999&&parallax_scale>0.0&&has_normal!=0&&v_material_enabled>=0.5){
         vec2 candidate=material_uv(v_uv);
         vec4 displaced=texture(tex,candidate);
         if(displaced.a>=0.999){sample_uv=candidate;sample_color=displaced;}
     }
     vec3 rgb=material_light(clamp(sample_color.rgb/max(sample_color.a,0.001),0.0,1.0),sample_uv);
     "#)
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum MapUpdate{Keep,Create,Remove,SubImage,Resize}
+fn map_update(old:Option<&Arc<image::RgbaImage>>,new:Option<&Arc<image::RgbaImage>>)->MapUpdate{
+    match(old,new){
+        (None,None)=>MapUpdate::Keep,
+        (None,Some(_))=>MapUpdate::Create,
+        (Some(_),None)=>MapUpdate::Remove,
+        (Some(a),Some(b)) if Arc::ptr_eq(a,b)=>MapUpdate::Keep,
+        (Some(a),Some(b)) if a.dimensions()==b.dimensions()=>MapUpdate::SubImage,
+        (Some(_),Some(_))=>MapUpdate::Resize,
+    }
 }
 struct RawTextures{maps:MaterialMaps,normal:Option<glow::Texture>,specular:Option<glow::Texture>}
 impl RawTextures{
@@ -326,6 +339,31 @@ impl RawTextures{
             match Self::upload(gl,im){Ok(t)=>out.specular=Some(t),Err(e)=>{out.destroy(gl);return Err(e);}}
         }
         Ok(out)
+    }
+    unsafe fn sync_map(gl:&glow::Context,texture:&mut Option<glow::Texture>,old:&mut Option<Arc<image::RgbaImage>>,new:&Option<Arc<image::RgbaImage>>)->Result<(),String>{
+        match map_update(old.as_ref(),new.as_ref()){
+            MapUpdate::Keep=>return Ok(()),
+            MapUpdate::Remove=>{if let Some(t)=texture.take(){gl.delete_texture(t);}},
+            MapUpdate::Create|MapUpdate::Resize=>{
+                let im=new.as_ref().ok_or("Missing new material image")?;
+                let t=Self::upload(gl,im)?;
+                if let Some(previous)=texture.replace(t){gl.delete_texture(previous);}
+            },
+            MapUpdate::SubImage=>{
+                let im=new.as_ref().ok_or("Missing updated material image")?;
+                let t=texture.ok_or("Missing cached material texture")?;
+                gl.bind_texture(glow::TEXTURE_2D,Some(t));
+                gl.tex_sub_image_2d(glow::TEXTURE_2D,0,0,0,im.width()as i32,im.height()as i32,glow::RGBA,glow::UNSIGNED_BYTE,glow::PixelUnpackData::Slice(Some(im.as_raw())));
+                let error=gl.get_error();
+                if error!=glow::NO_ERROR{return Err(format!("PBR texture update GL error {error:#x}"));}
+            },
+        }
+        *old=new.clone();Ok(())
+    }
+    unsafe fn sync(&mut self,gl:&glow::Context,maps:&MaterialMaps)->Result<(),String>{
+        if self.maps.same(maps){return Ok(());}
+        Self::sync_map(gl,&mut self.normal,&mut self.maps.normal,&maps.normal)?;
+        Self::sync_map(gl,&mut self.specular,&mut self.maps.specular,&maps.specular)
     }
     unsafe fn destroy(self,gl:&glow::Context){for t in [self.normal,self.specular].into_iter().flatten(){gl.delete_texture(t);}}
 }
@@ -366,13 +404,16 @@ impl Gpu{
         Self::program(gl,"#version 330 core",fragment).or_else(|first|Self::program(gl,"#version 300 es\nprecision highp float;",fragment).map_err(|second|format!("{first}; {second}")))
     }
     unsafe fn sync_materials(&mut self,gl:&glow::Context,packet:&Packet)->Result<(),String>{
-        let old:Vec<_>=self.materials.keys().filter(|id|!packet.materials.get(id).is_some_and(|m|self.materials[*id].maps.same(m))).copied().collect();
+        let old:Vec<_>=self.materials.keys().filter(|id|!packet.materials.contains_key(id)).copied().collect();
         for id in old{if let Some(t)=self.materials.remove(&id){t.destroy(gl);}}
         if packet.materials.is_empty(){return Ok(());}
         if self.pbr_program.is_none(){self.pbr_program=Some(Self::compile(gl,&pbr_fragment())?);}
         gl.active_texture(glow::TEXTURE1);
         let result=(||->Result<(),String>{
-            for (id,maps) in &packet.materials{if !self.materials.contains_key(id){self.materials.insert(*id,RawTextures::new(gl,maps)?);}}
+            for (id,maps) in &packet.materials{
+                if let Some(cached)=self.materials.get_mut(id){cached.sync(gl,maps)?;}
+                else{self.materials.insert(*id,RawTextures::new(gl,maps)?);}
+            }
             Ok(())
         })();
         gl.bind_texture(glow::TEXTURE_2D,None);gl.active_texture(glow::TEXTURE0);
@@ -561,6 +602,25 @@ mod tests{
     #[test]fn raw_map_identity_tracks_snapshot_not_pixel_alpha(){
         let im=Arc::new(image::RgbaImage::new(1,1));let a=MaterialMaps{normal:Some(im.clone()),specular:None};
         assert!(a.same(&a.clone()));assert!(!a.same(&MaterialMaps{normal:Some(Arc::new((*im).clone())),specular:None}));
+    }
+    #[test]fn map_update_uses_subimage_only_for_matching_dimensions(){
+        let a=Arc::new(image::RgbaImage::new(2,2));let same=a.clone();
+        let changed=Arc::new(image::RgbaImage::from_pixel(2,2,image::Rgba([10,20,30,0])));
+        let resized=Arc::new(image::RgbaImage::new(2,4));
+        assert_eq!(map_update(None,None),MapUpdate::Keep);
+        assert_eq!(map_update(Some(&a),Some(&same)),MapUpdate::Keep);
+        assert_eq!(map_update(Some(&a),Some(&changed)),MapUpdate::SubImage);
+        assert_eq!(map_update(Some(&a),Some(&resized)),MapUpdate::Resize);
+        assert_eq!(map_update(None,Some(&a)),MapUpdate::Create);
+        assert_eq!(map_update(Some(&a),None),MapUpdate::Remove);
+    }
+    #[test]fn changing_one_map_preserves_sibling_upload_identity(){
+        let n=Arc::new(image::RgbaImage::new(2,2));let s=Arc::new(image::RgbaImage::new(2,2));
+        let old=MaterialMaps{normal:Some(n.clone()),specular:Some(s.clone())};
+        let new=MaterialMaps{normal:Some(n),specular:Some(Arc::new(image::RgbaImage::new(2,2)))};
+        assert!(!old.same(&new));
+        assert_eq!(map_update(old.normal.as_ref(),new.normal.as_ref()),MapUpdate::Keep);
+        assert_eq!(map_update(old.specular.as_ref(),new.specular.as_ref()),MapUpdate::SubImage);
     }
     #[test]fn optional_material_effects_default_off_and_clamp(){
         assert_eq!(Lighting::default().effects(),[0.;3]);
