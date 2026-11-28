@@ -54,7 +54,7 @@ fn apply_uv_lock(mesh:&mut Mesh,x:u64,y:u64)->Result<()>{
     }
     Ok(())
 }
-fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
+pub(crate) fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
     if out.surfaces.len()+part.surfaces.len()>MAX_SURFACES{bail!("Composite surface limit exceeded");}
     if ![0,90,180,270].contains(&p.x)||![0,90,180,270].contains(&p.y){bail!("Invalid state rotation");}
     if p.uvlock{apply_uv_lock(&mut part,p.x,p.y)?;}
@@ -78,16 +78,19 @@ fn append(out:&mut Mesh,mut part:Mesh,p:&Part,element_offset:usize)->Result<()>{
     out.vertices.extend(part.vertices);out.indices.extend(part.indices.into_iter().map(|i|i+vertex_offset));out.surfaces.extend(part.surfaces);
     Ok(())
 }
+pub(crate) fn load_model(project:&Project,name:&str,inputs:&Inputs)->Result<serde_json::Value>{
+    let value=if let Some(v)=inputs.models.get(name){v.clone()}else{
+        let path=project.local(name).with_context(||format!("Model unavailable locally: {name}"))?;
+        let mut bytes=Vec::new();std::fs::File::open(path)?.take(MAX_JSON+1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64>MAX_JSON{bail!("Model exceeds 2 MiB: {name}");}
+        serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?
+    };Ok(value)
+}
 pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->Result<Output>{
     let mut mesh=Mesh{complete:true,..Default::default()};let mut offset=0;
     for p in &plan.parts{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
-        let value=if let Some(v)=inputs.models.get(&p.path){v.clone()}else{
-            let path=project.local(&p.path).with_context(||format!("Model unavailable locally: {}",p.path))?;
-            let mut bytes=Vec::new();std::fs::File::open(path)?.take(MAX_JSON+1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64>MAX_JSON{bail!("Model exceeds 2 MiB: {}",p.path);}
-            serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?
-        };
+        let value=load_model(project,&p.path,&inputs)?;
         let resolved=model_resolver::resolve_with_overlays(project,&p.path,&value,&inputs.models,cancel)?;
         let count=if crate::generated_item::supported(&resolved){1}else{resolved.elements.len()};
         if offset+count>MAX_ELEMENTS{bail!("Composite element limit exceeded");}
