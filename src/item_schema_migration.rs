@@ -14,6 +14,11 @@ const MAX_PARENTS:usize=32;
 struct Pair{model:String,definition:String,model_bytes:Vec<u8>,definition_bytes:Vec<u8>}
 #[derive(Default)]
 pub(crate) struct Draft{pairs:Vec<Pair>,issues:Vec<String>,checked:usize,omitted:usize}
+impl Draft{
+    pub(crate) fn planned(&self)->impl Iterator<Item=(&str,&str)>{self.pairs.iter().map(|p|(p.model.as_str(),p.definition.as_str()))}
+    pub(crate) fn diagnostics(&self)->impl Iterator<Item=&str>{self.issues.iter().map(String::as_str)}
+    pub(crate) fn omitted(&self)->usize{self.omitted}
+}
 fn note(d:&mut Draft,msg:String){if d.issues.len()<256{d.issues.push(msg);}else{d.omitted+=1;}}
 fn definition_path(model:&str)->Option<String>{
     let (ns,tail)=model.strip_prefix("assets/")?.split_once('/')?;
