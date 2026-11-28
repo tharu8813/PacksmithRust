@@ -89,12 +89,14 @@ pub struct Preview{
     alpha_masks:BTreeMap<String,crate::picking::AlphaMask>,
     selected:Option<usize>,
     selected_face:Option<crate::mesh::Direction>,
+    draft:Option<crate::element_edit::Draft>,
+    move_axis:Option<usize>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
-    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;}
     pub fn replace(&mut self,prepared:Prepared){
         self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();self.alpha_masks.clear();
     }
@@ -114,8 +116,9 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>){
-        if !self.open{return;}
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>)->Option<crate::element_edit::Command>{
+        if !self.open{return None;}
+        let mut command=None;
         self.upload(ctx);
         let mut open=self.open;
         egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport"))
@@ -144,19 +147,23 @@ impl Preview{
                     });
                 });
                 if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
+                self.transform_ui(ui,editable,can_select&&enabled,&mut command);
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
                 let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
                 let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
                 if response.dragged_by(egui::PointerButton::Primary){
-                    self.camera.orbit(ui.input(|i|i.pointer.delta()));
+                    let delta=ui.input(|i|i.pointer.delta());
+                    if let Some(axis)=self.move_axis{
+                        if can_select&&enabled{if let Some(bounds)=mesh.bounds{self.drag_axis(rect,bounds,axis,delta);}}
+                    }else{self.camera.orbit(delta);}
                     ctx.request_repaint();
                 }
                 if response.hovered(){
                     let wheel=ui.input(|i|i.smooth_scroll_delta.y);
                     self.camera.zoom=(self.camera.zoom*(wheel*0.002).exp()).clamp(0.3,4.);
                 }
-                if can_select&&response.clicked_by(egui::PointerButton::Primary){
+                if can_select&&self.move_axis.is_none()&&response.clicked_by(egui::PointerButton::Primary){
                     if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.pick(rect,pos,mesh,bounds);}else{self.clear_selection();}
                 }
                 let painter=ui.painter_at(rect);
@@ -164,6 +171,7 @@ impl Preview{
                 if let Some(bounds)=mesh.bounds{
                     if self.use_depth&&self.depth.error().is_none(){self.paint_depth(&painter,rect,mesh,bounds);self.axes(&painter,rect);}
                     else{self.paint(&painter,rect,mesh,bounds);}
+                    if can_select{self.draw_transform(&painter,rect,mesh,bounds);}
                 }
                 else{painter.text(rect.center(),egui::Align2::CENTER_CENTER,"표시할 모델 기하가 없습니다.",egui::FontId::proportional(14.),Color32::LIGHT_GRAY);}
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
@@ -175,7 +183,100 @@ impl Preview{
                 });}
             });});
         self.open=open;
+        command
     }
+
+    fn transform_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,enabled:bool,command:&mut Option<crate::element_edit::Command>){
+        use crate::element_edit::Draft;
+        let current=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|v|(i,v)));
+        let Some((i,value))=current else{
+            self.draft=None;self.move_axis=None;
+            if self.selected.is_some(){ui.weak("상속된 요소 또는 현재 편집할 수 없는 요소입니다. 원본 모델에서 수정하세요.");}
+            return;
+        };
+        if !self.draft.as_ref().is_some_and(|d|d.index==i&&d.expected==*value){
+            self.draft=Draft::new(i,value).ok();self.move_axis=None;
+        }
+        let Some(draft)=&mut self.draft else{ui.weak("유효한 from/to 좌표가 필요합니다.");return;};
+        ui.group(|ui|{
+            ui.strong(format!("요소 {} 변환",i+1));
+            ui.add_enabled_ui(enabled,|ui|{
+                egui::Grid::new("element_transform_values").num_columns(4).show(ui,|ui|{
+                    ui.label("");for axis in ["X","Y","Z"]{ui.strong(axis);}ui.end_row();
+                    ui.label("위치 (from)");
+                    for x in &mut draft.position{ui.add(egui::DragValue::new(x).speed(0.25).max_decimals(4));}ui.end_row();
+                    ui.label("크기");
+                    for x in &mut draft.size{ui.add(egui::DragValue::new(x).speed(0.25).max_decimals(4));}ui.end_row();
+                });
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("드래그 동작");
+                    ui.selectable_value(&mut self.move_axis,None,"카메라");
+                    for (axis,label) in ["X 이동","Y 이동","Z 이동"].into_iter().enumerate(){
+                        ui.selectable_value(&mut self.move_axis,Some(axis),label);
+                    }
+                });
+                let result=draft.command();
+                if let Err(e)=&result{ui.colored_label(Color32::YELLOW,e.to_string());}
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(result.as_ref().is_ok_and(|c|c.replacement!=c.expected),egui::Button::new("적용")).clicked(){
+                        if let Ok(c)=result{*command=Some(c);}
+                    }
+                    if ui.button("초안 초기화").clicked(){if let Ok(original)=Draft::new(i,value){*draft=original;}}
+                });
+                ui.weak("축 이동은 지정한 축으로 드래그합니다. 적용 후 3D 갱신 / 실행 취소 1회. 저장은 Ctrl+S.");
+            });
+        });
+    }
+    fn drag_axis(&mut self,rect:Rect,bounds:([f32;3],[f32;3]),axis:usize,delta:Vec2){
+        let (_,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let mut direction=[0.;3];direction[axis]=1.;
+        let p=self.camera.rotate(direction);
+        if let Some(draft)=&mut self.draft{
+            if let Some(amount)=crate::element_edit::axis_delta([delta.x,delta.y],[p[0],-p[1]],scale){
+                draft.position[axis]=(draft.position[axis]+amount).clamp(-16.,32.);
+            }
+        }
+    }
+    fn draw_transform(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
+        let Some(draft)=&self.draft else{return;};
+        if draft.command().is_err(){return;}
+        let (center,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let project=|p:[f32;3]|{
+            let q=self.camera.rotate(std::array::from_fn(|i|p[i]-center[i]));
+            rect.center()+Vec2::new(q[0],-q[1])*scale
+        };
+        let offset=draft.offset().map(|x|x as f32/16.);
+        let mut lo=[f32::INFINITY;3];let mut hi=[f32::NEG_INFINITY;3];
+        for surface in mesh.surfaces.iter().filter(|s|s.element==draft.index){
+            if let Some(ids)=mesh.indices.get(surface.first_index..surface.first_index+6){
+                for &id in ids{if let Some(v)=mesh.vertices.get(id as usize){for i in 0..3{lo[i]=lo[i].min(v.position[i]);hi[i]=hi[i].max(v.position[i]);}}}
+            }
+        }
+        if !lo.iter().all(|x|x.is_finite()){return;}
+        let origin=project(std::array::from_fn(|i|(lo[i]+hi[i])*0.5+offset[i]));
+        for (i,(label,color)) in [("X",Color32::LIGHT_RED),("Y",Color32::LIGHT_GREEN),("Z",Color32::LIGHT_BLUE)].into_iter().enumerate(){
+            let mut axis=[0.;3];axis[i]=1.;let p=self.camera.rotate(axis);
+            let tip=origin+Vec2::new(p[0],-p[1])*45.;
+            painter.arrow(origin,tip-origin,egui::Stroke::new(if self.move_axis==Some(i){3.}else{1.5},color));
+            painter.text(tip,egui::Align2::CENTER_CENTER,label,egui::FontId::monospace(11.),color);
+        }
+        if offset.iter().any(|x|x.abs()>0.00001){
+            for surface in mesh.surfaces.iter().filter(|s|s.element==draft.index){
+                if let Some(ids)=mesh.indices.get(surface.first_index..surface.first_index+6){
+                    for tri in ids.chunks_exact(3){
+                        for j in 0..3{
+                            if let (Some(a),Some(b))=(mesh.vertices.get(tri[j]as usize),mesh.vertices.get(tri[(j+1)%3]as usize)){
+                                painter.line_segment([project(std::array::from_fn(|i|a.position[i]+offset[i])),project(std::array::from_fn(|i|b.position[i]+offset[i]))],egui::Stroke::new(1.,Color32::from_rgb(110,220,230)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn pick(&mut self,rect:Rect,pos:Pos2,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;

@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -275,7 +275,29 @@ egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.
 egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{if let Some(p)=&self.pending{ui.spinner();ui.label(&p.label);if !["ZIP 가져오기","ZIP 내보내기","GLSL 컴파일 검사"].contains(&p.label.as_str())&&ui.button("취소 요청").clicked(){p.cancel.store(true,Ordering::Relaxed);}}else{ui.colored_label(ACCENT,"●");ui.label(&self.status);}ui.separator();ui.label(format!("{} resources · {} tabs",self.entries.len(),self.docs.len()));});});
 egui::SidePanel::left("navigation").resizable(false).default_width(188.0).show(ctx,|ui|{ui.heading("WORKSPACE");ui.weak(self.project.as_ref().map(|p|p.meta.name.as_str()).unwrap_or("프로젝트 없음"));ui.separator();ui.add_enabled_ui(!blocked&&self.project.is_some(),|ui|{egui::ScrollArea::vertical().show(ui,|ui|{for c in Category::ALL{let count=self.entries.iter().filter(|e|match c{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),_=>e.category==c}).count();if ui.selectable_label(self.active.is_none()&&self.category==c,format!("{}  ({count})",c.label())).clicked(){self.category=c;self.active=None;self.page=0;self.selected_group=None;}}});});});
 egui::CentralPanel::default().show(ctx,|ui|{ui.add_enabled_ui(!blocked,|ui|{if self.project.is_none(){ui.add_space(70.0);ui.vertical_centered(|ui|{ui.label(RichText::new("Packsmith Studio").size(38.0).strong().color(ACCENT));ui.label("Minecraft Java Edition · Resource Workbench");ui.add_space(24.0);ui.label("버전별 바닐라 리소스를 다운로드하고, 원본을 보존하면서 편집하세요.");if ui.button("새 작업 시작").clicked(){self.show_new=true;self.start_versions(ctx);}});return;}let mut active=self.active;egui::ScrollArea::horizontal().id_salt("tabs").show(ui,|ui|{ui.horizontal(|ui|{if ui.selectable_label(active.is_none(),"라이브러리").clicked(){active=None;}for (i,d) in self.docs.iter().enumerate(){let name=d.name.rsplit('/').next().unwrap_or(&d.name);if ui.selectable_label(active==Some(i),format!("{}{}",if d.dirty(){"● "}else{""},name)).on_hover_text(&d.name).clicked(){active=Some(i);}}});});self.active=active;ui.separator();if let Some(i)=self.active{self.editor_ui(ui,ctx,i);}else{self.catalog_ui(ui,ctx);}});});self.new_ui(ctx);self.add_ui(ctx);self.tick_preview(ctx);
-if let Some((name,_,baked))=&self.resolved_model{self.preview.show(ctx,name,baked,!blocked,self.live.status());}else if self.preview.open{
+if let Some((name,resolved,baked))=&self.resolved_model{
+    let edit=self.docs.iter().find(|d|d.name==*name).and_then(|doc|match &doc.content{
+        Content::Json{value,..}=>element_edit::editable(value,&resolved.elements),
+        _=>None
+    });
+    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit);
+    if let Some(command)=command{
+        let name=name.clone();
+        let result=(||->Result<()>{
+            if self.live.status().is_some()||self.live.root.as_deref()!=Some(name.as_str()){anyhow::bail!("Preview is stale");}
+            let doc=self.docs.iter_mut().find(|d|d.name==name).context("Model tab is closed")?;
+            let Content::Json{value,undo,redo}=&mut doc.content else{anyhow::bail!("Not a model document");};
+            let before=value.clone();
+            if element_edit::apply(value,&command)?{
+                undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();
+                self.reference_graph=None;self.live.invalidate();self.status="모델 요소 수정 완료 · Ctrl+S로 저장".into();
+                ctx.request_repaint();
+            }
+            Ok(())
+        })();
+        self.report(result);
+    }
+}else if self.preview.open{
 let mut open=true;egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport")).open(&mut open).show(ctx,|ui|{ui.label(self.live.status().unwrap_or("모델 준비 중…"));});self.preview.open=open;}
 if let Some(i)=self.confirm_close{egui::Window::new("저장하지 않은 변경 사항").collapsible(false).show(ctx,|ui|{ui.label("편집한 파일을 저장하시겠습니까?");ui.horizontal(|ui|{if ui.button("저장 후 닫기").clicked(){let r=self.save(i);if r.is_ok(){self.close(i);self.confirm_close=None;}self.report(r);}if ui.button("버리고 닫기").clicked(){self.close(i);self.confirm_close=None;}if ui.button("취소").clicked(){self.confirm_close=None;}});});}
 if let Some(revert_index)=self.confirm_revert{egui::Window::new("수정본 삭제 확인").collapsible(false).show(ctx,|ui|{ui.label("저장된 수정본과 현재 편집 내용을 삭제합니다. 원본 캐시는 변경하지 않습니다.");ui.horizontal(|ui|{if ui.button("삭제 / 복원").clicked(){if let Some(p)=self.project.as_ref(){let i=revert_index;let n=self.docs[i].name.clone();let r=p.revert(&n);if r.is_ok(){self.close(i);let r=self.refresh();self.report(r);}else{self.report(r);}}self.confirm_revert=None;}if ui.button("취소").clicked(){self.confirm_revert=None;}});});}

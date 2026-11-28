@@ -5,7 +5,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R0 - Native foundation
 - Source implemented: VS Code Windows MSVC debug launch/attach, Cargo tasks and recommended extensions; local F5 and breakpoints unverified.
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #10. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #11. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -26,7 +26,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #8, Windows CI passed): debounced live model/texture preview with open-document snapshots, single background worker and generation gating. See docs/LIVE_PREVIEW.md.
 - Merged (PR #9, Windows CI passed): native Glow depth-tested preview with alpha cutout and legacy fallback. See docs/DEPTH_VIEWPORT.md.
 - Merged (PR #10, Windows CI passed): automatic alpha classification, separate opaque and translucent passes, triangle depth ordering, cutout toggle. See docs/TRANSLUCENT_PREVIEW.md.
-- Source implemented (CI pending): alpha-aware orthographic element picking, element selector and GPU/fallback selection highlight. See docs/ELEMENT_PICKING.md.
+- Merged (PR #11, Windows CI passed): alpha-aware orthographic element picking, element selector and GPU/fallback selection highlight. See docs/ELEMENT_PICKING.md.
+- Source implemented (CI pending): transactional local element transform inspector, XYZ constrained drag and translation ghost, undo integration. See docs/ELEMENT_TRANSFORM.md.
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
@@ -34,7 +35,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #10)
+## Initial regression tests (Windows CI passed through PR #11)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
