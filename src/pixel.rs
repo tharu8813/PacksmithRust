@@ -1,5 +1,5 @@
 use eframe::egui::{self,Color32,TextureHandle,TextureOptions,Vec2,Ui};
-use image::{Pixel as _,Rgba,RgbaImage};
+use image::{Rgba,RgbaImage};
 use std::{collections::VecDeque,sync::Arc};
 const MAX_LAYERS:usize=32;
 const LIVE_BYTES:usize=128*1024*1024;
@@ -33,6 +33,17 @@ impl Stack{
         self.layers[i-1]=Layer::new(name,image);self.layers.remove(i);self.active=i-1;true
     }
 }
+// Integer straight-alpha source-over with round-to-nearest, including alpha.
+fn over(dst:&mut Rgba<u8>,src:Rgba<u8>){
+    let sa=src[3]as u32;let da=dst[3]as u32;
+    if sa==0{return;}if sa==255||da==0{*dst=src;return;}
+    let a=sa*255+da*(255-sa);
+    for k in 0..3{
+        let c=src[k]as u32*sa*255+dst[k]as u32*da*(255-sa);
+        dst[k]=((c+a/2)/a)as u8;
+    }
+    dst[3]=((a+127)/255)as u8;
+}
 fn compose(layers:&[Layer],dims:(u32,u32))->RgbaImage{
     let mut visible=layers.iter().filter(|l|l.visible&&l.opacity>0);
     let Some(first)=visible.next()else{return RgbaImage::new(dims.0,dims.1);};
@@ -43,7 +54,7 @@ fn compose(layers:&[Layer],dims:(u32,u32))->RgbaImage{
         for (dst,src) in image.pixels_mut().zip(layer.pixels.pixels()){
             if src[3]==0{continue;}
             let mut p=*src;p[3]=((p[3]as u16*layer.opacity as u16+127)/255)as u8;
-            if p[3]!=0{dst.blend(&p);}
+            if p[3]!=0{over(dst,p);}
         }
     }
     image
@@ -227,6 +238,10 @@ impl Pixel{
 mod tests{
     use super::*;
     fn solid(p:[u8;4])->RgbaImage{RgbaImage::from_pixel(1,1,Rgba(p))}
+    #[test]fn source_over_preserves_opaque_alpha_and_transparent_identity(){
+        for alpha in 0..=255u8{let mut dst=Rgba([255,0,0,255]);over(&mut dst,Rgba([0,0,255,alpha]));assert_eq!(dst.0,[255-alpha,0,alpha,255]);}
+        let mut dst=Rgba([1,2,3,0]);over(&mut dst,Rgba([4,5,6,127]));assert_eq!(dst.0,[4,5,6,127]);
+    }
     #[test]fn one_layer_byte_exact_including_hidden_rgb(){let im=solid([12,34,56,0]);assert_eq!(Stack::new(im.clone()).composite(),im);}
     #[test]fn visibility_opacity_order_and_alpha(){
         let mut s=Stack::new(solid([255,0,0,255]));
