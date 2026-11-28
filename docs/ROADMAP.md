@@ -56,14 +56,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #36, Windows CI passed): project-local versioned layer storage, integrity checks and restoration. See docs/LAYER_STORAGE.md.
 - Merged (PR #37, Windows CI passed): active-layer rectangle selection, project-session clipboard, bounded move and transform, brush/fill clipping. See docs/PIXEL_SELECTION.md.
 - Merged (PR #38, Windows CI passed): pixel-aligned line, rectangle and ellipse tools with scanline preview and single-operation history. See docs/PIXEL_SHAPES.md.
-- Source implemented (CI pending): project-local RGBA palette, recent colors, sampled color extraction and selection-aware replacement. See docs/PIXEL_PALETTE.md.
+- Merged (PR #39, Windows CI passed): project-local RGBA palette, recent colors, sampled color extraction and selection-aware replacement. See docs/PIXEL_PALETTE.md.
 - Source implemented (CI pending): canvas-focused keyboard commands, Shift aspect/angle constraints and bounded 1–16px outline width. See docs/PIXEL_SHORTCUTS.md.
-- Planned: effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): active-layer image adjustments and bounded before/after preview. See docs/PIXEL_EFFECTS.md.
+- Planned: PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #38)
+## Initial regression tests (Windows CI passed through PR #39)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
