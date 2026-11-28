@@ -108,6 +108,35 @@ impl Vanilla {
     fn object_path(&self, a:&Asset)->Result<PathBuf> { if a.hash.len()!=40 || !a.hash.bytes().all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)) {bail!("Invalid asset hash");} Ok(self.cache.join("objects").join(&a.hash[..2]).join(&a.hash)) }
     pub fn local(&self,name:&str)->Option<PathBuf> { let p=joined(&self.folder().join("jar_assets"),name).ok()?; if p.is_file(){return Some(p)} self.ready.index.get(name).and_then(|a|self.object_path(a).ok().filter(|p|p.is_file() && fs::metadata(p).is_ok_and(|m|m.len()==a.size))) }
     pub fn get(&self,name:&str,cancel:&AtomicBool)->Result<PathBuf> { let p=joined(&self.folder().join("jar_assets"),name)?; if p.is_file(){return Ok(p)} let a=self.ready.index.get(name).context("Resource not found")?; let path=self.object_path(a)?; fetch(&client()?,&format!("{OBJECTS}/{}/{}",&a.hash[..2],a.hash),&path,Some(&a.hash),Some(a.size),cancel)?; Ok(path) }
+    /// Offline fingerprint of the same vanilla resource resolution used by get().
+    /// JAR-extracted bytes take precedence over the external asset index.
+    pub(crate) fn compare_fingerprint(&self,name:&str,budget:&mut u64,cancel:&AtomicBool)->Result<(u64,String)>{
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        if !self.ready.files.contains(name){bail!("Not in vanilla catalog");}
+        let path=joined(&self.folder().join("jar_assets"),name)?;
+        match fs::metadata(&path){
+            Ok(meta)=>{
+                if !meta.is_file(){bail!("Not a regular file");}
+                let size=meta.len();
+                if size>64*1024*1024||size>*budget{bail!("Comparison byte limit");}
+                let mut f=fs::File::open(&path)?;let mut hash=Sha1::new();let mut read=0u64;let mut block=[0u8;64*1024];
+                while read<size{
+                    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                    let cap=(size-read).min(block.len() as u64)as usize;
+                    let n=f.read(&mut block[..cap])?;if n==0{bail!("File changed during comparison");}
+                    read+=n as u64;*budget-=n as u64;hash.update(&block[..n]);
+                }
+                if f.read(&mut block[..1])?!=0||f.metadata()?.len()!=size{bail!("File changed during comparison");}
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                Ok((size,format!("{:x}",hash.finalize())))
+            },
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{
+                let a=self.ready.index.get(name).context("Extracted asset missing")?;
+                self.object_path(a)?;Ok((a.size,a.hash.clone()))
+            },
+            Err(e)=>Err(e.into()),
+        }
+    }
     pub fn prepare(mut self,v:&Version,full:bool,cancel:&AtomicBool,progress:&Progress<'_>)->Result<Self> {
         if v.id!=self.version {bail!("Version mismatch");} let c=client()?; let folder=self.folder();
         if self.ready.files.is_empty() {

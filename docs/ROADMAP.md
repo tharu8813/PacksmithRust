@@ -111,13 +111,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #90, Windows and Mesa GL CI passed): revision-keyed decoded resource cache for HUD, containers and workspace; bounded retention, explicit reload bypass, read/reuse counters. See docs/GUI_LIVE.md.
 - Merged (PR #91, Windows and Mesa GL CI passed): exact-pixel GUI texture reuse and bounded partial egui updates, texture transfer counters for HUD/container/workspace. See docs/GUI_TEXTURE_POOL.md.
 - Merged (PR #92, Windows and Mesa GL CI passed): target vanilla catalog GUI compatibility audit, orphan/PNG/metadata diagnostics, bounded pages and editor navigation. See docs/GUI_COMPAT.md.
-- Source implemented (CI pending): GUI stability pass, conventional container slot coordinates and chest atlas split, busy-worker refresh retry and empty-workspace cache release. See docs/GUI_STABILITY.md.
-- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; version migration and pack comparison.
+- Merged (PR #93, Windows and Mesa GL CI passed): GUI stability pass, conventional container slot coordinates and chest atlas split, busy-worker refresh retry and empty-workspace cache release. See docs/GUI_STABILITY.md.
+- Source implemented (CI pending): offline vanilla version comparison, bounded content fingerprinting, six change states, project override flags, filtering and source navigation. See docs/VERSION_COMPARE.md.
+- Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; migration path mapping, conflict preflight, safe publication and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #92)
+## Initial regression tests (Windows CI passed through PR #93)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
