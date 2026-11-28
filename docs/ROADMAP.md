@@ -116,13 +116,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #95, Windows and Mesa GL CI passed): removed-to-added migration candidates, exact hash/size, directory rules, filename fallback, ambiguity and occupied-target diagnostics. See docs/VERSION_COMPARE.md.
 - Merged (PR #96, Windows and Mesa GL CI passed): conservative legacy HUD atlas split into target-validated PNG fragments, preview, no-clobber ZIP export. See docs/ATLAS_MIGRATION.md.
 - Merged (PR #97, Windows and Mesa GL CI passed): six furnace-family atlas regions, selective fragment export, vanilla comparison preview, case-insensitive path conflicts and one-source atlas retention. See docs/ATLAS_MIGRATION.md.
-- Source implemented (CI pending): typed model/blockstate/item JSON reference rewrite drafts with unique hash evidence, unresolved reference guards and selective no-clobber ZIP fragments. See docs/JSON_MIGRATION.md.
+- Merged (PR #98, Windows and Mesa GL CI passed): typed model/blockstate/item JSON reference rewrite drafts with unique hash evidence, unresolved reference guards and selective no-clobber ZIP fragments. See docs/JSON_MIGRATION.md.
+- Source implemented (CI pending): conservative static legacy item model/modern definition pair bridge, parent-chain checks and selective ZIP. See docs/ITEM_SCHEMA_MIGRATION.md.
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict preflight, safe publication and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #97)
+## Initial regression tests (Windows CI passed through PR #98)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
