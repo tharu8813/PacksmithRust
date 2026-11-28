@@ -4,7 +4,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 
 ## R0 - Native foundation
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #4. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #5. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -19,7 +19,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Planned: virtualized grid, persistent recent sessions, robust undo grouping, workspace-level autosave/backup and guided import recovery, rich JSON schemas per game version.
 
 ## R3 - Professional rendering and authoring
-- Source implemented in current PR (CI pending): bounded file-parent resolution, texture alias resolution, inherited element/texture/display data and face texture inspection. See docs/MODEL_RESOLUTION.md.
+- Merged (PR #5, Windows CI passed): bounded file-parent resolution, texture alias resolution, inherited element/texture/display data and face texture inspection. See docs/MODEL_RESOLUTION.md.
+- Source implemented (CI pending): CPU cuboid mesh generation, default and explicit UVs, UV rotation, element rotation/rescale, material metadata, partial diagnostics. See docs/MESH_BAKING.md.
 - Planned: textured 3D model rendering with GPU (evaluate wgpu vs existing Glow renderer), UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
