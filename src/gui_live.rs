@@ -2,7 +2,7 @@
 use crate::{Doc,Content,core::Project,hud_preview};
 use anyhow::{bail,Result};
 use image::RgbaImage;
-use std::{collections::{BTreeMap,BTreeSet},io::{self,Write},sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}}};
+use std::{cell::{Cell,RefCell},collections::{BTreeMap,BTreeSet},io::{self,Write},sync::{Arc,atomic::{AtomicBool,AtomicU64,Ordering}}};
 const MAX_BYTES:usize=16*1024*1024;
 const MAX_META:usize=64*1024;
 static NEXT:AtomicU64=AtomicU64::new(1);
@@ -78,6 +78,62 @@ impl Snapshot{
         }
     }
 }
+// Retain only successful decoded resources from the previous accepted scene.
+// Revisions are None for saved resources; explicit reload/catalog refresh clears them.
+#[derive(Clone)]
+enum CachedData{Image(Arc<RgbaImage>),Meta(Arc<Vec<u8>>)}
+impl CachedData{fn len(&self)->usize{match self{Self::Image(im)=>im.as_raw().len(),Self::Meta(b)=>b.len()}}}
+#[derive(Clone)]
+struct Cached{revision:Option<u64>,data:CachedData}
+#[derive(Clone,Default)]
+pub(crate) struct Cache{items:BTreeMap<String,Cached>,bytes:usize}
+impl Cache{
+    fn prune(&mut self,key:&Key,snapshot:&Snapshot){
+        self.items.retain(|name,e|key.needed.contains(name)&&e.revision==key.stamp(name)&&!matches!(snapshot.data.get(name),Some(Data::Rejected(_))));
+        self.bytes=self.items.values().map(|e|e.data.len()).sum();
+    }
+    fn insert(&mut self,name:&str,revision:Option<u64>,data:CachedData){
+        if let Some(old)=self.items.remove(name){self.bytes-=old.data.len();}
+        let n=data.len();
+        if n<=MAX_BYTES.saturating_sub(self.bytes){self.bytes+=n;self.items.insert(name.to_owned(),Cached{revision,data});}
+    }
+}
+impl Key{
+    fn stamp(&self,name:&str)->Option<u64>{self.open.iter().find(|(n,_)|n==name).map(|(_,r)|*r)}
+}
+#[derive(Clone,Copy,Default)]
+pub(crate) struct Stats{pub(crate) hits:usize,pub(crate) reads:usize}
+pub(crate) struct Reader<'a>{
+    cache:RefCell<Cache>,key:&'a Key,snapshot:&'a Snapshot,project:&'a Project,cancel:&'a AtomicBool,
+    hits:Cell<usize>,reads:Cell<usize>,
+}
+impl<'a> Reader<'a>{
+    pub(crate) fn new(mut cache:Cache,key:&'a Key,snapshot:&'a Snapshot,project:&'a Project,cancel:&'a AtomicBool)->Self{
+        cache.prune(key,snapshot);Self{cache:RefCell::new(cache),key,snapshot,project,cancel,hits:Cell::new(0),reads:Cell::new(0)}
+    }
+    pub(crate) fn png(&self,name:&str,limit:u64)->Result<RgbaImage>{
+        if self.cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        if let Some(Cached{data:CachedData::Image(im),..})=self.cache.borrow().items.get(name){
+            self.hits.set(self.hits.get()+1);return Ok((**im).clone());
+        }
+        self.reads.set(self.reads.get()+1);
+        let im=self.snapshot.png(self.project,name,limit,self.cancel)?;
+        if self.key.needed.contains(name){self.cache.borrow_mut().insert(name,self.key.stamp(name),CachedData::Image(Arc::new(im.clone())));}
+        Ok(im)
+    }
+    pub(crate) fn meta(&self,name:&str,limit:u64)->Result<Vec<u8>>{
+        if self.cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        if let Some(Cached{data:CachedData::Meta(b),..})=self.cache.borrow().items.get(name){
+            if b.len()as u64<=limit{self.hits.set(self.hits.get()+1);return Ok((**b).clone());}
+            bail!("Cached metadata exceeds limit");
+        }
+        self.reads.set(self.reads.get()+1);
+        let b=self.snapshot.meta(self.project,name,limit,self.cancel)?;
+        if self.key.needed.contains(name){self.cache.borrow_mut().insert(name,self.key.stamp(name),CachedData::Meta(Arc::new(b.clone())));}
+        Ok(b)
+    }
+    pub(crate) fn finish(self)->(Cache,Stats){(self.cache.into_inner(),Stats{hits:self.hits.get(),reads:self.reads.get()})}
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -90,6 +146,25 @@ mod tests{
         docs[1].revision=revision();assert!(!r.stale(&Key::new(needed.clone(),&docs)));
         docs[0].revision=revision();assert!(r.stale(&Key::new(needed.clone(),&docs)));
         assert!(r.stale(&Key::new(needed,&[])));
+    }
+    #[test]fn cache_keeps_only_matching_revisions_and_dependencies(){
+        let a="a.png";let b="b.png";let c="c.png";
+        let mut cache=Cache::default();
+        cache.insert(a,Some(1),CachedData::Image(Arc::new(RgbaImage::new(2,2))));
+        cache.insert(b,None,CachedData::Meta(Arc::new(vec![1,2])));
+        cache.insert(c,None,CachedData::Meta(Arc::new(vec![3])));
+        let key=Key{needed:BTreeSet::from([a.into(),b.into()]),open:vec![(a.into(),2)]};
+        cache.prune(&key,&Snapshot::default());
+        assert_eq!(cache.items.len(),1);assert!(cache.items.contains_key(b));assert_eq!(cache.bytes,2);
+        let mut snapshot=Snapshot::default();snapshot.data.insert(b.into(),Data::Rejected("limit".into()));
+        cache.prune(&key,&snapshot);assert!(cache.items.is_empty());assert_eq!(cache.bytes,0);
+    }
+    #[test]fn cache_budget_and_replace(){
+        let mut cache=Cache::default();
+        cache.insert("a",None,CachedData::Image(Arc::new(RgbaImage::new(2048,2048))));
+        cache.insert("b",None,CachedData::Meta(Arc::new(vec![1])));assert_eq!(cache.bytes,MAX_BYTES);assert!(!cache.items.contains_key("b"));
+        cache.insert("a",None,CachedData::Meta(Arc::new(vec![1,2])));
+        cache.insert("b",None,CachedData::Meta(Arc::new(vec![3])));assert_eq!(cache.bytes,3);
     }
     #[test]fn new_sidecar_and_budget_are_explicit(){
         let name="assets/mod/textures/gui/sprites/button.png.mcmeta";

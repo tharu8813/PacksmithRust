@@ -1,5 +1,5 @@
 //! Explicit saved-resource HUD scene. No in-game rendering or pack-stack simulation.
-use crate::{Doc,catalog::Entry,core::Project,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot}};
+use crate::{Doc,catalog::Entry,core::Project,gui_scaling::{self,Scaling},gui_live::{self,Key,Refresh,Snapshot,Cache,Reader,Stats}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,TextureHandle,TextureOptions};
 use image::RgbaImage;
@@ -98,31 +98,34 @@ fn draws(s:State)->Vec<Draw>{
     if s.crosshair{add(Part::Crosshair,152.5,82.5,15.,15.,1.);}
     out
 }
-struct Pending{rx:mpsc::Receiver<Result<Prepared>>,cancel:Arc<AtomicBool>}
+struct Pending{rx:mpsc::Receiver<Result<(Prepared,Cache,Stats)>>,cancel:Arc<AtomicBool>}
 struct Scene{layout:Layout,textures:BTreeMap<Part,(String,TextureHandle)>,issues:Vec<String>}
 #[derive(Default)]
-pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,live:Refresh}
+pub struct Preview{state:State,scene:Option<Scene>,pending:Option<Pending>,error:Option<String>,live:Refresh,cache:Cache,stats:Stats}
 impl Drop for Preview{fn drop(&mut self){self.clear();}}
 impl Preview{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.live.invalidate();}
-    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc])->Result<()>{
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.scene=None;self.error=None;self.live.invalidate();self.cache=Cache::default();self.stats=Stats::default();}
+    fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry],key:Key,docs:&[Doc],force:bool)->Result<()>{
         if self.pending.is_some(){bail!("HUD load already active");}
         let lease=Lease::acquire().context("Previous HUD worker is still stopping")?;
         let mut names:BTreeSet<_>=entries.iter().filter(|e|e.name.starts_with("assets/minecraft/textures/gui/")&&(e.kind=="PNG"||gui_scaling::supported(&e.name))).map(|e|e.name.clone()).collect();
         let snapshot=Snapshot::capture(&key,docs);snapshot.extend_names(&mut names);
+        let cache=if force{Cache::default()}else{self.cache.clone()};let worker_key=key.clone();
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("hud-preview".into()).spawn(move||{
-            let result=prepare(&names,|name|snapshot.png(&project,name,LIMIT,&cancel),|name|gui_scaling::read_scaling(name,&names,|n,limit|snapshot.meta(&project,n,limit,&cancel)),&cancel);
+            let reader=Reader::new(cache,&worker_key,&snapshot,&project,&cancel);
+            let result=prepare(&names,|name|reader.png(name,LIMIT),|name|gui_scaling::read_scaling(name,&names,|n,limit|reader.meta(n,limit)),&cancel).map(|prepared|{let (cache,stats)=reader.finish();(prepared,cache,stats)});
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.live.mark(key);Ok(())
+        self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;if force{self.cache=Cache::default();}self.live.mark(key);Ok(())
     }
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("HUD worker stopped"))};
         let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{return;}
         match result{
-            Ok(p)=>{
+            Ok((p,cache,stats))=>{
+                self.cache=cache;self.stats=stats;
                 let textures=p.images.into_iter().map(|(part,(path,im))|{
                     let color=egui::ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
                     (part,(path,ui.ctx().load_texture(format!("hud-{part:?}"),color,TextureOptions::NEAREST)))
@@ -136,15 +139,16 @@ impl Preview{
         let key=Key::new(gui_live::with_meta(SPECS.iter().flat_map(|s|[modern_path(*s),legacy_path(*s)])),docs);
         if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
         self.poll(ui);let mut open=None;
-        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
+        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
         ui.weak("열린 편집 탭 우선 · 최초 로드 후 관련 변경 자동 반영 · 모의 HUD 화면");
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none(),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
         if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
+        ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));
         ui.label(format!("{:?} · {} / {} 텍스처",scene.layout,scene.textures.len(),SPECS.len()));
         ui.horizontal_wrapped(|ui|{
             ui.add(egui::Slider::new(&mut self.state.health,0..=20).text("체력"));
