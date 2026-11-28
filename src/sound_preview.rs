@@ -273,6 +273,45 @@ fn transform(source:&Snapshot,r:Range,op:Edit,cancel:&AtomicBool)->Result<Option
     wave.push(&out,cancel)?;
     Ok(Some(Snapshot{pcm:Arc::new(out),analysis:Analysis{rate:source.analysis.rate,wave:wave.finish()},revision:0}))
 }
+// Explicitly cap encoded output before allocation; no temporary files or external encoder.
+#[derive(Default)]
+struct BoundedOgg(Vec<u8>);
+impl std::io::Write for BoundedOgg{
+    fn write(&mut self,b:&[u8])->std::io::Result<usize>{
+        if self.0.len().saturating_add(b.len())>MAX_INPUT{return Err(std::io::Error::other("Encoded OGG exceeds 32 MiB"));}
+        self.0.try_reserve(b.len()).map_err(|_|std::io::Error::other("Encoded OGG allocation failed"))?;
+        self.0.extend_from_slice(b);Ok(b.len())
+    }
+    fn flush(&mut self)->std::io::Result<()>{Ok(())}
+}
+struct Encoded{bytes:Vec<u8>,analysis:Analysis,revision:u64,quality:u32}
+fn encode_snapshot(s:&Snapshot,quality:u32,cancel:&AtomicBool)->Result<Encoded>{
+    use std::num::{NonZeroU32,NonZeroU8};
+    use vorbis_rs::{VorbisEncoderBuilder,VorbisBitrateManagementStrategy};
+    let ch=s.analysis.wave.channels;let frames=s.analysis.wave.frames;
+    if !(1..=2).contains(&ch)||frames==0||s.pcm.len()as u64!=frames*ch as u64||s.pcm.len()as u64>MAX_SAMPLES||quality>10{bail!("Invalid encoding parameters");}
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    let rate=NonZeroU32::new(s.analysis.rate).context("Invalid sample rate")?;
+    let channels=NonZeroU8::new(ch as u8).context("Invalid channel count")?;
+    let mut builder=VorbisEncoderBuilder::new(rate,channels,BoundedOgg::default()).context("Vorbis encoder setup failed")?;
+    builder.bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr{target_quality:quality as f32/10.});
+    let mut encoder=builder.build().context("Vorbis encoder cannot encode this format")?;
+    let mut planar=vec![Vec::<f32>::with_capacity(1024);ch];
+    for block in s.pcm.chunks(1024*ch){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        for v in &mut planar{v.clear();}
+        for frame in block.chunks_exact(ch){for (i,&v) in frame.iter().enumerate(){planar[i].push(v as f32/32768.);}}
+        encoder.encode_audio_block(&planar).context("Vorbis encode failed")?;
+    }
+    let bytes=encoder.finish().context("Vorbis finalization failed")?.0;
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    // Verify the finalized stream with our independent decoder, without retaining a second PCM buffer.
+    let (analysis,_)=decode(bytes.clone(),cancel,false).context("Encoded OGG verification failed")?;
+    if analysis.rate!=s.analysis.rate||analysis.wave.channels!=ch||analysis.wave.frames!=frames{bail!("Encoded stream duration/channel/rate mismatch");}
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    Ok(Encoded{bytes,analysis,revision:s.revision,quality})
+}
+struct EncodePending{rx:mpsc::Receiver<Result<Encoded>>,cancel:Arc<AtomicBool>}
 struct EditPending{rx:mpsc::Receiver<Result<Option<Snapshot>>>,cancel:Arc<AtomicBool>}
 type DecodeResult=Result<(Analysis,Vec<i16>)>;
 struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool,editing:Option<DraftLease>}
@@ -281,18 +320,19 @@ pub struct Preview{
     playback:Option<Playback>,volume:u32,position:f64,loop_mode:LoopMode,region:Option<Range>,
     view:WaveView,selected:Option<Range>,drag_anchor:Option<(usize,u64)>,
     draft:Option<Draft>,edit_pending:Option<EditPending>,gain:u32,confirm_discard:bool,
+    encode_pending:Option<EncodePending>,encoded:Option<Encoded>,quality:u32,confirm_encode:bool,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false,encode_pending:None,encoded:None,quality:5,confirm_encode:false}}
 }
-impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
+impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.encode_pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
     pub fn stop_playback(&mut self){
         self.playback=None;self.position=0.;self.drag_anchor=None;
         if let Some(p)=&self.pending{if p.playback{p.cancel.store(true,Ordering::Relaxed);}}
     }
-    pub fn draft_dirty(&self)->bool{self.edit_pending.is_some()||self.draft.as_ref().is_some_and(|d|d.current.revision!=0)}
-    fn busy(&self)->bool{self.pending.is_some()||self.edit_pending.is_some()}
+    pub fn draft_dirty(&self)->bool{self.edit_pending.is_some()||self.encode_pending.is_some()||self.draft.as_ref().is_some_and(|d|d.current.revision!=0)}
+    fn busy(&self)->bool{self.pending.is_some()||self.edit_pending.is_some()||self.encode_pending.is_some()}
     fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool,editing:bool){
         if self.busy()||self.draft.is_some(){return;}
         if bytes.len()>MAX_INPUT{self.error=Some("OGG 분석 한도: 32 MiB".into());return;}
@@ -332,6 +372,7 @@ impl Preview{
         self.stop_playback();self.loop_mode=LoopMode::Off;self.region=None;self.selected=None;self.view=Default::default();self.drag_anchor=None;
     }
     fn sync_draft(&mut self){
+        self.encoded=None;self.confirm_encode=false;
         self.reset_edit_view();
         self.result=self.draft.as_ref().map(|d|d.current.analysis.clone());
     }
@@ -371,6 +412,46 @@ impl Preview{
             Err(e)=>self.error=Some(format!("{e:#}")),
         }
     }
+    fn encode_draft(&mut self,ctx:&egui::Context){
+        if self.busy(){return;}
+        let Some(d)=&self.draft else{return;};
+        if d.current.revision==0{return;}
+        let Some(lease)=Lease::acquire()else{self.error=Some("다른 오디오 작업 진행 중".into());return;};
+        let snapshot=d.current.clone();let quality=self.quality;
+        self.stop_playback();self.encoded=None;self.confirm_encode=false;
+        let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ctx.clone();
+        match std::thread::Builder::new().name("vorbis-encode".into()).spawn(move||{
+            let result=encode_snapshot(&snapshot,quality,&cancel);drop(lease);let _=tx.send(result);ctx.request_repaint();
+        }){
+            Ok(_)=>{self.encode_pending=Some(EncodePending{rx,cancel:flag});self.error=None;},
+            Err(e)=>self.error=Some(e.to_string()),
+        }
+    }
+    fn poll_encode(&mut self){
+        let Some(p)=&self.encode_pending else{return;};
+        let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Audio encoding worker stopped"))};
+        let cancelled=p.cancel.load(Ordering::Relaxed);self.encode_pending=None;
+        if cancelled{return;}
+        match result{
+            Ok(e) if self.draft.as_ref().is_some_and(|d|d.current.revision==e.revision)&&self.quality==e.quality=>{self.encoded=Some(e);self.error=None;},
+            Ok(_)=>self.error=Some("인코딩 결과가 현재 초안과 일치하지 않습니다.".into()),
+            Err(e)=>self.error=Some(format!("{e:#}")),
+        }
+    }
+    pub fn encoded_for_save(&self)->Result<&[u8]>{
+        if self.busy(){bail!("오디오 작업이 진행 중입니다.");}
+        let d=self.draft.as_ref().context("No audio draft")?;
+        let e=self.encoded.as_ref().filter(|e|e.revision==d.current.revision&&e.quality==self.quality).context("현재 초안을 먼저 OGG로 인코딩하고 검증하세요.")?;
+        Ok(&e.bytes)
+    }
+    // Called only after Project::save succeeds. On failure, retain all draft/history/encoded data.
+    pub fn mark_encoded_saved(&mut self,bytes:&[u8]){
+        if self.encoded_for_save().is_ok_and(|encoded|encoded==bytes){
+            let e=self.encoded.take().unwrap();
+            self.reset_edit_view();self.draft=None;self.result=Some(e.analysis);
+            self.confirm_encode=false;self.confirm_discard=false;self.error=None;
+        }
+    }
     fn range_for(&self,a:&Analysis)->(Range,bool){
         let full=Range{start:0,end:a.wave.frames};
         match self.loop_mode{
@@ -393,7 +474,7 @@ impl Preview{
         self.position=frame as f64/a.rate as f64;
     }
     pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8]){
-        self.poll();self.poll_edit();
+        self.poll();self.poll_edit();self.poll_encode();
         if let Some(p)=&self.playback{
             self.position=p.position();
             if p.sink.empty(){
@@ -425,6 +506,7 @@ impl Preview{
         if self.busy(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(p)=&self.edit_pending{ui.horizontal(|ui|{ui.spinner();ui.label("PCM 편집 중");if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}});}
         if bytes.len()>MAX_INPUT{ui.weak("32 MiB 초과 파일은 분석하지 않습니다. 파일 교체/내보내기는 유지됩니다.");}
+        if let Some(p)=&self.encode_pending{ui.horizontal(|ui|{ui.spinner();ui.label("OGG 인코딩 및 재검증 중");if ui.button("인코딩 취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}});}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let mut seek_request=None;
         let mut loop_changed=false;
@@ -553,7 +635,7 @@ impl Preview{
         if self.draft.is_none(){
             if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,egui::Button::new("편집 시작 · 모노/스테레오")).clicked(){self.start(bytes,ui.ctx(),false,true);}
         }else{
-            ui.colored_label(Color32::YELLOW,"현재 초안은 OGG로 저장할 수 없습니다. 원본은 변경되지 않습니다.");
+            ui.weak("편집 초안은 저장에 성공할 때까지 유지됩니다. OGG 인코딩은 손실 압축이며 원본 태그는 유지되지 않습니다.");
             let (undo,redo)=self.draft.as_ref().map(|d|(!d.undo.is_empty(),!d.redo.is_empty())).unwrap_or_default();
             let mut history=0i32;
             ui.add_enabled_ui(!self.busy(),|ui|{
@@ -575,13 +657,28 @@ impl Preview{
                     });
                 });
             });
-            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.confirm_discard=false;}
+            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.encoded=None;self.confirm_discard=false;self.confirm_encode=false;}
             else if history!=0{
                 if let Some(d)=&mut self.draft{if history<0{d.undo();}else{d.redo();}}
                 self.sync_draft();
             }else if let Some(op)=edit_request{self.edit(op,ui.ctx());}
+            if self.draft.is_some(){
+                ui.separator();ui.strong("OGG 인코딩 / 저장");
+                let dirty=self.draft.as_ref().is_some_and(|d|d.current.revision!=0);
+                let busy=self.busy();let mut encode=false;
+                ui.add_enabled_ui(!busy&&dirty,|ui|{
+                    if ui.add(egui::Slider::new(&mut self.quality,0..=10).text("Vorbis VBR 품질")).changed(){self.encoded=None;self.confirm_encode=false;}
+                    ui.checkbox(&mut self.confirm_encode,"손실 압축 및 원본 태그 제외 확인");
+                    if ui.add_enabled(self.confirm_encode,egui::Button::new("OGG 인코딩 및 검증")).clicked(){encode=true;}
+                });
+                if encode{self.encode_draft(ui.ctx());}
+                if let Some(e)=&self.encoded{
+                    ui.label(format!("검증 완료 · {} bytes · {} Hz · {} 채널 · {} 프레임",e.bytes.len(),e.analysis.rate,e.analysis.wave.channels,e.analysis.wave.frames));
+                    ui.strong("Ctrl+S 또는 상단 저장 버튼으로 프로젝트에 반영하세요.");
+                }
+            }
         }
-        ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 편집 후 파형 재분석 · 원본 파일 변경 없음");
+        ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 편집 후 파형 재분석 · 저장 전 원본 OGG 유지");
     }
 }
 #[cfg(test)]
@@ -685,6 +782,19 @@ mod tests{
         let edited=transform(&s,Range{start:1,end:2},Edit::Silence,&AtomicBool::new(false)).unwrap().unwrap();
         d.apply(edited);assert_ne!(d.current.revision,0);assert!(d.undo());assert_eq!(d.current.revision,0);assert!(d.redo());assert_ne!(d.current.revision,0);
         for _ in 0..12{d.apply(s.clone());}assert!(d.undo.len()<=HISTORY_COUNT);assert!(d.redo.is_empty());
+    }
+    #[test]fn vorbis_round_trip_validates_real_stream(){
+        let rate=44100;let frames=8192;let mut pcm=Vec::new();
+        for i in 0..frames{let t=i as f64/rate as f64;pcm.push((12000.*(t*440.*std::f64::consts::TAU).sin())as i16);pcm.push((8000.*(t*660.*std::f64::consts::TAU).sin())as i16);}
+        let mut wave=Wave::new(2).unwrap();wave.push(&pcm,&AtomicBool::new(false)).unwrap();
+        let s=Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate,wave:wave.finish()},revision:1};
+        let e=encode_snapshot(&s,5,&AtomicBool::new(false)).unwrap();
+        assert!(e.bytes.starts_with(b"OggS"));assert_eq!(e.analysis.wave.frames,frames);assert_eq!(e.analysis.wave.channels,2);assert_eq!(e.analysis.rate,rate);assert!(e.analysis.wave.peak>1000);
+    }
+    #[test]fn encoding_invalid_quality_and_cancelled_are_rejected(){
+        let s=fixture();assert!(encode_snapshot(&s,11,&AtomicBool::new(false)).is_err());
+        assert!(encode_snapshot(&s,5,&AtomicBool::new(true)).is_err());
+        let mut sink=BoundedOgg(vec![0;MAX_INPUT]);assert!(std::io::Write::write(&mut sink,&[1]).is_err());assert_eq!(sink.0.len(),MAX_INPUT);
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;

@@ -94,7 +94,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #74, Windows and Mesa GL CI passed): shared PCM clip source, waveform/slider seek, full and A-B loop, loop-aware playhead and paused seek. See docs/SOUND_TRANSPORT.md.
 - Merged (PR #75, Windows and Mesa GL CI passed): bounded waveform zoom/pan, frame-aligned drag selection and selection-to-loop controls. See docs/SOUND_WAVEFORM_SELECTION.md.
 - Source implemented (CI pending): separate bounded PCM draft, asynchronous trim/delete/silence/gain/normalize/fade, undo/redo, edited playback and dirty guards. See docs/SOUND_PCM_EDIT.md.
-- Planned: Windows hardware GUI integration, measured performance; OGG encoding/publication, sound event editor; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): native bounded Vorbis encoding, independent decode verification and guarded normal project save. See docs/SOUND_OGG_SAVE.md.
+- Planned: Windows hardware GUI integration, measured performance; sound event editor, cross-session draft recovery; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
