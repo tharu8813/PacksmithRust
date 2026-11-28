@@ -104,8 +104,10 @@ pub struct Preview{
     pending_selection:Option<(Vec<serde_json::Value>,Option<usize>)>,
     uv:Option<crate::uv_edit::Draft>,
     faces:crate::face_edit::Panel,
+    add_browser:crate::texture_browser::Browser,
+    uv_browser:crate::texture_browser::Browser,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default()}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default()}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
@@ -131,7 +133,7 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool)->Option<crate::element_edit::Action>{
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool,source:&mut crate::texture_browser::Source<'_>)->Option<crate::element_edit::Action>{
         if !self.open{return None;}
         let mut command=None;
         let mut list_command=None;
@@ -150,14 +152,14 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 ui.weak("클릭: 요소 선택 / 핸들 드래그: 변환 / 빈 곳 드래그: 카메라 / 휠: 확대");
                 let can_select=status.is_none()&&self.prepared.images.is_empty();
-                self.elements_ui(ui,&resolved.elements,editable,has_parent,can_select&&enabled,&mut list_command);
+                self.elements_ui(ui,&resolved.elements,editable,has_parent,can_select&&enabled,&mut list_command,source);
                 if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
                 let uv_dirty=self.uv.as_ref().is_some_and(|d|d.dirty());
                 self.transform_ui(ui,editable,can_select&&enabled&&!uv_dirty,&mut command);
-                self.uv_ui(ui,editable,resolved,can_select&&enabled,&mut command);
+                self.uv_ui(ui,editable,resolved,can_select&&enabled,&mut command,source);
                 let clean=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement))&&!self.uv.as_ref().is_some_and(|d|d.dirty());
                 if let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e))){
-                    self.faces.show(ui,index,element,can_select&&enabled&&clean,&mut command);
+                    self.faces.show(ui,index,element,can_select&&enabled&&clean,&mut command,source);
                 }else{self.faces=Default::default();}
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
@@ -215,7 +217,7 @@ impl Preview{
         list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform))
     }
 
-    fn elements_ui(&mut self,ui:&mut egui::Ui,resolved:&[serde_json::Value],editable:Option<&[serde_json::Value]>,has_parent:bool,enabled:bool,command:&mut Option<crate::element_edit::ListCommand>){
+    fn elements_ui(&mut self,ui:&mut egui::Ui,resolved:&[serde_json::Value],editable:Option<&[serde_json::Value]>,has_parent:bool,enabled:bool,command:&mut Option<crate::element_edit::ListCommand>,source:&mut crate::texture_browser::Source<'_>){
         use crate::element_edit::{ListCommand,ListOp,MAX_EDIT_ELEMENTS,element_label};
         if self.selected.is_some_and(|i|i>=resolved.len()){self.clear_selection();}
         ui.collapsing(format!("모델 요소 ({})",resolved.len()),|ui|{
@@ -241,6 +243,7 @@ impl Preview{
                     ui.horizontal_wrapped(|ui|{
                         ui.label("새 요소 텍스처");
                         ui.add(egui::TextEdit::singleline(&mut self.add_texture).desired_width(130.).char_limit(512));
+                        self.add_browser.show(ui,&mut self.add_texture,source);
                         if ui.add_enabled(local.len()<MAX_EDIT_ELEMENTS,egui::Button::new("직육면체 추가")).clicked(){
                             *command=Some(make(ListOp::Add{texture:self.add_texture.trim().into()}));self.delete_confirm=None;
                         }
@@ -352,7 +355,7 @@ impl Preview{
         });
     }
 
-    fn uv_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,enabled:bool,command:&mut Option<crate::element_edit::Command>){
+    fn uv_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,enabled:bool,command:&mut Option<crate::element_edit::Command>,source:&mut crate::texture_browser::Source<'_>){
         use crate::uv_edit::{Draft,DIRECTIONS};
         let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e)))else{self.uv=None;return;};
         let Some(faces)=element.get("faces").and_then(serde_json::Value::as_object)else{self.uv=None;return;};
@@ -382,6 +385,7 @@ impl Preview{
                 ui.horizontal_wrapped(|ui|{
                     ui.label("텍스처");
                     ui.add(egui::TextEdit::singleline(&mut d.texture).desired_width(160.).char_limit(512));
+                    self.uv_browser.show(ui,&mut d.texture,source);
                     egui::ComboBox::from_id_salt("uv_alias").selected_text("별칭").show_ui(ui,|ui|{
                         for key in resolved.textures.keys().take(256){let alias=format!("#{key}");if ui.selectable_label(d.texture==alias,&alias).clicked(){d.texture=alias;}}
                     });
@@ -389,9 +393,9 @@ impl Preview{
                 let path=if let Some(alias)=d.texture.strip_prefix('#'){
                     resolved.textures.get(alias).and_then(|t|t.as_ref().ok()).cloned()
                 }else{crate::references::target(&d.texture,"textures","png")};
-                let texture=path.as_ref().and_then(|p|self.textures.get(p));
+                let texture=path.as_ref().and_then(|p|self.textures.get(p).cloned().or_else(||source.thumbnail(p)));
                 if let Some(path)=&path{ui.weak(path);}else{ui.colored_label(Color32::YELLOW,"텍스처 참조를 해석할 수 없습니다.");}
-                if texture.is_none(){ui.weak("현재 로딩된 텍스처 없음 · 적용 후 다시 로딩");}
+                if texture.is_none(){ui.weak("텍스처 준비 중 또는 미캐시 · 적용 후 다시 확인");}else if path.as_ref().is_some_and(|p|!self.textures.contains_key(p)){ui.weak("저장된 파일의 64px 썸네일 · 적용 후 실제 미리보기 갱신");}
                 if ui.checkbox(&mut d.explicit,"UV 직접 지정").changed(){d.reset_drag();}
                 ui.horizontal_wrapped(|ui|{
                     ui.label("회전");
@@ -408,7 +412,7 @@ impl Preview{
                         if ui.button("자동 UV 값").clicked(){d.uv=d.default_uv;}
                     });
                 });
-                d.canvas(ui,texture);
+                d.canvas(ui,texture.as_ref());
                 ui.weak("UV 0~16 · 사각형 내부 이동 / 오른쪽 아래 핸들 크기 조절. 회전/반전은 적용 후 3D 반영.");
                 let result=d.command();
                 if let Err(error)=&result{ui.colored_label(Color32::YELLOW,error.to_string());}

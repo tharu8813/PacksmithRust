@@ -1,5 +1,5 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -283,7 +283,8 @@ if let Some((name,resolved,baked))=&self.resolved_model{
     });
     let edit=if resolved.builtin.is_none(){root_value.and_then(|value|element_edit::editable(value,&resolved.elements))}else{None};
     let has_parent=root_value.is_some_and(|value|value.get("parent").is_some());
-    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit,resolved,has_parent);
+    let mut texture_source=texture_browser::Source{entries:&self.entries,project:self.project.as_ref(),thumbs:&mut self.thumbs,aliases:&resolved.textures};
+    let command=self.preview.show(ctx,name,baked,!blocked,self.live.status(),edit,resolved,has_parent,&mut texture_source);
     if let Some(command)=command{
         let name=name.clone();
         let result=(||->Result<()>{
