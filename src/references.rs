@@ -33,7 +33,7 @@ fn section(name:&str)->Option<&str>{
 }
 pub fn supported(name:&str)->bool{matches!(section(name),Some("models"|"blockstates"|"items"))}
 
-fn target(id:&str,folder:&str,ext:&str)->Option<String>{
+pub(crate) fn target(id:&str,folder:&str,ext:&str)->Option<String>{
     if id.starts_with('#'){return None}
     let (ns,path)=id.split_once(':').unwrap_or(("minecraft",id));
     if ns.is_empty()||!ns.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b)){return None}
