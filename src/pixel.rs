@@ -7,6 +7,9 @@ mod layer_store;
 mod pixel_selection;
 #[path="pixel_shapes.rs"]
 mod pixel_shapes;
+#[path="pixel_palette.rs"]
+mod pixel_palette;
+pub use pixel_palette::Palette;
 pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
 const LIVE_BYTES:usize=128*1024*1024;
@@ -74,12 +77,12 @@ fn trim(history:&mut Vec<Stack>){
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default()}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -183,7 +186,7 @@ impl Pixel{
         }
         self.width=nw;self.height=nh;self.last=None;self.selection.clear();true
     }
-    pub fn ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard)->bool{
+    pub fn ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette,project:&crate::core::Project)->bool{
         let mut changed=false;
         ui.horizontal_wrapped(|ui|{
             for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드"),(Tool::Select,"영역 선택"),(Tool::Move,"영역 이동")]{
@@ -207,6 +210,7 @@ impl Pixel{
         changed|=self.layer_ui(ui);
         changed|=self.selection_ui(ui,clipboard);
         if changed{self.changed();}
+        if self.palette_ui(ui,palette,project){self.changed();changed=true;}
         ui.label(format!("{} × {} px · RGBA · 레이어 {}개",self.image.width(),self.image.height(),self.stack.layers.len()));
         if self.refresh{
             let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
@@ -247,7 +251,7 @@ impl Pixel{
             }else{self.last=None;}
             self.selection.paint(ui,rect,self.zoom);
         });
-        if stroke_changed{self.changed();ui.ctx().request_repaint();}
+        if stroke_changed{if matches!(self.tool,Tool::Pen|Tool::Fill|Tool::Line|Tool::Rectangle|Tool::RectangleFilled|Tool::Ellipse|Tool::EllipseFilled){palette.record(self.color);}self.changed();ui.ctx().request_repaint();}
         changed||stroke_changed
     }
 }

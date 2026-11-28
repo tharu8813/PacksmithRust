@@ -163,6 +163,10 @@ impl Project {
     pub fn has_override(&self,name:&str)->Result<bool>{
         Ok(joined(&self.pack(),name)?.is_file())
     }
+    pub fn palette_path(&self)->Result<PathBuf>{
+        check_import_backup(&self.dir)?;
+        joined(&self.dir,".packsmith-palette.json")
+    }
     pub fn layer_path(&self,name:&str,png:&[u8])->Result<PathBuf>{
         check_import_backup(&self.dir)?;
         safe_path(name)?;
