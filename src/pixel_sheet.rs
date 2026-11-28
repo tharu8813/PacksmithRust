@@ -74,10 +74,10 @@ struct PreviewKey{grid:Grid,revision:u64,src:u32,dst:u32}
 #[derive(Default)]
 pub(super) struct Sheet{
     source:Option<(PathBuf,String)>,local:Option<Result<Option<Value>,String>>,
-    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,io:FrameIo,batch_export:BatchExport,
+    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,io:FrameIo,batch_export:BatchExport,thumbs:Thumbnails,
 }
 impl Sheet{
-    fn invalidate(&mut self){self.preview=None;self.a=None;self.b=None;}
+    pub(super) fn invalidate(&mut self){self.preview=None;self.a=None;self.b=None;self.thumbs.key=None;}
 }
 impl Pixel{
     pub(crate) fn sheet_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,open:Option<&Value>)->bool{
@@ -107,6 +107,7 @@ impl Pixel{
                 if ui.button("다음").clicked(){s.src=(s.src+1).min(max);}
                 ui.label("대상 슬롯");ui.add(egui::DragValue::new(&mut s.dst).range(0..=max));
             });
+            s.thumbs.show(ui,&self.image,g,&a,self.stack.revision,&mut s.src,&mut s.dst);
             let k=PreviewKey{grid:g,revision:self.stack.revision,src:s.src,dst:s.dst};
             if s.preview!=Some(k){
                 let qa=g.cell(s.src).unwrap();let qb=g.cell(s.dst).unwrap();
@@ -148,6 +149,88 @@ impl Pixel{
         });self.sheet=s;changed
     }
 }
+
+const THUMB_PAGE:u32=24;
+const THUMB_SIDE:u32=64;
+fn thumb_range(count:u32,page:u32)->std::ops::Range<u32>{
+    let pages=count.div_ceil(THUMB_PAGE);
+    let start=page.min(pages.saturating_sub(1))*THUMB_PAGE;
+    start..(start+THUMB_PAGE).min(count)
+}
+fn thumb_image(im:&RgbaImage,q:Region)->RgbaImage{
+    let scale=(THUMB_SIDE as f64/q.w.max(q.h) as f64).min(1.);
+    let w=((q.w as f64*scale).round() as u32).max(1);
+    let h=((q.h as f64*scale).round() as u32).max(1);
+    RgbaImage::from_fn(w,h,|x,y|{
+        let sx=((2*x as u64+1)*q.w as u64/(2*w as u64)) as u32;
+        let sy=((2*y as u64+1)*q.h as u64/(2*h as u64)) as u32;
+        *im.get_pixel(q.x+sx.min(q.w-1),q.y+sy.min(q.h-1))
+    })
+}
+#[derive(Default)]
+struct Thumbnails{
+    page:u32,target:bool,key:Option<(Grid,u64,u32)>,textures:Vec<Option<TextureHandle>>,
+}
+impl Thumbnails{
+    fn show(&mut self,ui:&mut Ui,im:&RgbaImage,g:Grid,a:&Animation,revision:u64,src:&mut u32,dst:&mut u32){
+        egui::CollapsingHeader::new("프레임 썸네일 탐색").default_open(false).show(ui,|ui|{
+            let count=g.count();let pages=count.div_ceil(THUMB_PAGE);
+            self.page=self.page.min(pages.saturating_sub(1));
+            ui.horizontal_wrapped(|ui|{
+                ui.selectable_value(&mut self.target,false,"원본 선택");
+                ui.selectable_value(&mut self.target,true,"대상 선택");
+                if ui.button("원본 위치").clicked(){self.page=*src/THUMB_PAGE;}
+                if ui.button("대상 위치").clicked(){self.page=*dst/THUMB_PAGE;}
+            });
+            ui.horizontal_wrapped(|ui|{
+                if ui.add_enabled(self.page>0,egui::Button::new("이전 페이지")).clicked(){self.page-=1;}
+                if ui.add_enabled(self.page+1<pages,egui::Button::new("다음 페이지")).clicked(){self.page+=1;}
+                let mut page=self.page+1;
+                if ui.add(egui::DragValue::new(&mut page).range(1..=pages)).changed(){self.page=page-1;}
+                ui.label(format!("/ {pages} 페이지"));
+            });
+            let range=thumb_range(count,self.page);
+            ui.weak(format!("슬롯 #{}–#{} · 원본 S / 대상 T · 미사용 슬롯 포함",range.start,range.end-1));
+            let key=(g,revision,self.page);
+            if self.key!=Some(key){
+                self.textures.resize_with(range.len(),||None);
+                for (i,index) in range.clone().enumerate(){
+                    let q=g.cell(index).expect("validated frame grid");
+                    pixel_effects::upload(ui,&mut self.textures[i],"sheet-slot-thumbnail",&thumb_image(im,q));
+                }
+                self.key=Some(key);
+            }
+            let mut uses=vec![0usize;count as usize];
+            for f in &a.frames{uses[f.index as usize]+=1;}
+            ui.horizontal_wrapped(|ui|{
+                for (i,index) in range.enumerate(){
+                    let Some(t)=&self.textures[i]else{continue;};
+                    ui.push_id(index,|ui|{
+                        ui.vertical(|ui|{
+                            let (rect,response)=ui.allocate_exact_size(egui::Vec2::splat(64.),egui::Sense::click());
+                            let painter=ui.painter_at(rect);
+                            for y in 0..8{for x in 0..8{
+                                painter.rect_filled(egui::Rect::from_min_size(rect.min+egui::vec2(x as f32*8.,y as f32*8.),egui::Vec2::splat(8.)),0.,Color32::from_gray(if (x+y)%2==0{85}else{140}));
+                            }}
+                            let size=t.size_vec2()*(64./t.size_vec2().max_elem());
+                            painter.image(t.id(),egui::Rect::from_center_size(rect.center(),size),egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+                            let marker=match(index==*src,index==*dst){(true,true)=>" ST",(true,false)=>" S",(false,true)=>" T",_=>""};
+                            let selected=if self.target{index==*dst}else{index==*src};
+                            if selected{painter.rect_stroke(rect,0.,egui::Stroke::new(2.,ui.visuals().selection.stroke.color),egui::StrokeKind::Inside);}
+                            let clicked=response.on_hover_text(format!("슬롯 #{index} · 재생 {}회",uses[index as usize])).clicked();
+                            if ui.selectable_label(selected,format!("#{index}{marker}")).clicked()||clicked{
+                                if self.target{*dst=index;}else{*src=index;}
+                            }
+                            ui.weak(format!("{}회",uses[index as usize]));
+                        });
+                    });
+                }
+            });
+            ui.weak("썸네일 클릭은 슬롯 번호만 변경하며 실제 픽셀이나 재생 순서를 수정하지 않습니다.");
+        });
+    }
+}
+
 const MAX_INPUT_BYTES:usize=32*1024*1024;
 const MAX_INPUT_PIXELS:u64=4*1024*1024;
 pub(super) fn read_frame(path:&Path)->AnyResult<RgbaImage>{
@@ -359,6 +442,32 @@ mod tests{
     use super::*;use image::Rgba;use crate::pixel::Layer;
     fn grid()->Grid{Grid{w:2,h:1,cols:2,rows:2}}
     fn fixture()->Pixel{Pixel::new(RgbaImage::from_fn(4,2,|x,y|Rgba([x as u8,y as u8,100,if x==1{0}else{255}])))}
+    #[test]fn thumbnail_pages_are_bounded_and_clamped(){
+        assert_eq!(thumb_range(0,0),0..0);
+        assert_eq!(thumb_range(1,99),0..1);
+        assert_eq!(thumb_range(25,0),0..24);
+        assert_eq!(thumb_range(25,1),24..25);
+        assert_eq!(thumb_range(4096,u32::MAX),4080..4096);
+    }
+    #[test]fn thumbnail_uses_native_slot_and_preserves_aspect(){
+        let p=fixture();
+        let im=thumb_image(&p.image,grid().cell(3).unwrap());
+        assert_eq!(im,grid().cell(3).unwrap().crop(&p.image).unwrap());
+        let wide=RgbaImage::from_pixel(256,32,Rgba([7,8,9,100]));
+        let thumb=thumb_image(&wide,Region{x:0,y:0,w:256,h:32});
+        assert_eq!(thumb.dimensions(),(64,8));
+        assert_eq!(thumb.get_pixel(0,0).0,[7,8,9,100]);
+    }
+    #[test]fn thumbnail_cache_invalidates_during_same_revision_stroke(){
+        let mut p=fixture();
+        p.snapshot();
+        let rev=p.stack.revision;
+        p.sheet.thumbs.key=Some((grid(),rev,0));
+        p.stack.active_mut().put_pixel(0,0,Rgba([1,2,3,4]));
+        p.changed();
+        assert_eq!(p.stack.revision,rev);
+        assert!(p.sheet.thumbs.key.is_none());
+    }
     #[test]fn grid_row_major_and_metadata(){
         let a=Animation::parse(&serde_json::json!({"animation":{"width":2,"height":1,"frames":[3,0,3]}}),4,2).unwrap().unwrap();
         let g=Grid::of(&a);assert_eq!(g,grid());assert_eq!(g.cell(3),Some(Region{x:2,y:1,w:2,h:1}));assert!(g.cell(4).is_none());assert_eq!(a.frames[0].index,3);
