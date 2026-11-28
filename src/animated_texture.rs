@@ -26,6 +26,7 @@ pub struct Sprite{
 }
 impl Sprite{
     pub fn bytes(&self)->usize{self.sheet.as_raw().len()}
+    pub(crate) fn animation(&self)->&Animation{&self.animation}
     pub fn disable(&mut self){self.disabled=true;}
     pub fn frame(&mut self,tick:u64,cancel:&AtomicBool)->Result<Option<RgbaImage>>{
         if self.disabled{return Ok(None);}

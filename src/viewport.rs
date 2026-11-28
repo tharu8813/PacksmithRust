@@ -52,11 +52,15 @@ pub fn prepare_animated(project:&Project,mesh:&Mesh,overlays:&BTreeMap<String,im
             Ok(Some(mut sprite))=>{
                 let initial=sprite.frame(0,cancel)?;
                 if let Some(image)=initial{
+                    out.materials.prepare_animated_one(project,name,overlays,metadata,cancel,sprite.animation());
                     out.images.insert(name.clone(),preview_image(&image));
                     let bytes=sprite.bytes();
                     if out.animated.len()<16&&bytes<=32usize.saturating_mul(1024*1024).saturating_sub(animated_bytes){
                         animated_bytes+=bytes;out.animated.insert(name.clone(),sprite);
-                    }else if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: animation budget reached; first frame only"));}
+                    }else{
+                        out.materials.freeze(name);
+                        if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: animation budget reached; first frame only"));}
+                    }
                     continue;
                 }
             },
@@ -201,11 +205,12 @@ impl Preview{
                     self.alpha_modes.insert(key.clone(),crate::depth_preview::AlphaMode::classify(&image));
                     self.alpha_masks.insert(key.clone(),crate::picking::AlphaMask::new(&image));
                     handle.set(image,TextureOptions::NEAREST);
+                    self.prepared.materials.advance(key,tick);
                     updates+=1;
                     if updates>=4{ctx.request_repaint();break;}
                 },
                 Ok(None)=>{},
-                Err(e)=>{if self.prepared.issues.len()<MAX_ISSUES{self.prepared.issues.push(format!("{key}: animation frame: {e:#}"));}sprite.disable();}
+                Err(e)=>{if self.prepared.issues.len()<MAX_ISSUES{self.prepared.issues.push(format!("{key}: animation frame: {e:#}"));}sprite.disable();self.prepared.materials.freeze(key);}
             }
         }
         if self.animation_clock.playing(){ctx.request_repaint_after(std::time::Duration::from_millis(50));}
@@ -222,7 +227,7 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.pbr_light.intensity,0..=300).text("광원 %"));
                 ui.add(egui::Slider::new(&mut self.pbr_light.ambient,0..=100).text("환경광 %"));
             });
-            ui.weak("정적 LabPBR 근사 · 미연결 재질 및 조명 끈 면은 일반 렌더링");
+            ui.weak("LabPBR 근사 · 애니메이션 재질은 원본과 동기화 · 미연결 재질 및 조명 끈 면은 일반 렌더링");
         }
     }
     fn animation_controls(&mut self,ui:&mut egui::Ui){
