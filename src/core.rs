@@ -63,6 +63,16 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     tmp.persist(path)?;
     Ok(())
 }
+const PBR_FILE_LIMIT:u64=16*1024*1024;
+fn read_pbr_bytes(path:&Path)->Result<Vec<u8>>{
+    let f=fs::File::open(path)?;
+    let m=f.metadata()?;
+    if !m.is_file()||m.len()>PBR_FILE_LIMIT{bail!("PBR file exceeds size limit or is not a regular file");}
+    let mut bytes=vec![];
+    f.take(PBR_FILE_LIMIT+1).read_to_end(&mut bytes)?;
+    if bytes.len()as u64>PBR_FILE_LIMIT{bail!("PBR file exceeds size limit");}
+    Ok(bytes)
+}
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> { atomic(path, &serde_json::to_vec_pretty(value)?) }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> { let b = fs::read(path)?; Ok(serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&b))?) }
 fn client() -> Result<Client> { Ok(Client::builder().user_agent("PacksmithStudioRust/0.1").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180)).build()?) }
@@ -193,14 +203,7 @@ impl Project {
     pub fn create_pbr_companion(&self,source:&str,suffix:&str,saved:&[u8],im:&image::RgbaImage)->Result<String>{
         let name=pbr_companion_name(source,suffix)?;
         if self.pbr_resource_exists(&name)?||self.pbr_resource_exists(&format!("{name}.mcmeta"))?{bail!("Companion or its animation metadata already exists");}
-        if self.pbr_resource_exists(&format!("{source}.mcmeta"))?{bail!("Animated source requires frame-aware generation");}
-        let local=self.local(source).context("Saved source PNG is not locally available")?;
-        let f=fs::File::open(local)?;
-        if !f.metadata()?.is_file()||f.metadata()?.len()!=saved.len()as u64{bail!("Saved source changed; reopen texture");}
-        let mut current=Vec::new();f.take(saved.len()as u64+1).read_to_end(&mut current)?;
-        if current!=saved{bail!("Saved source changed; reopen texture");}
-        let dims=image::ImageReader::with_format(io::Cursor::new(saved),image::ImageFormat::Png).into_dimensions()?;
-        if dims!=im.dimensions()||im.width()==0||im.height()==0||im.width() as u64*im.height() as u64>1024*1024{bail!("Invalid companion dimensions");}
+        self.validate_pbr_source(source,saved,im)?;
         let path=joined(&self.pack(),&name)?;
         let parent=path.parent().context("Missing companion directory")?;
         fs::create_dir_all(parent)?;
@@ -209,6 +212,63 @@ impl Project {
         temp.as_file().sync_all()?;
         temp.persist_noclobber(&path)?;
         Ok(name)
+    }
+    fn validate_pbr_source(&self,source:&str,saved:&[u8],im:&image::RgbaImage)->Result<()>{
+        if self.pbr_resource_exists(&format!("{source}.mcmeta"))?{bail!("Animated source requires frame-aware generation");}
+        let local=self.local(source).context("Saved source PNG is not locally available")?;
+        let f=fs::File::open(local)?;
+        if !f.metadata()?.is_file()||f.metadata()?.len()!=saved.len()as u64{bail!("Saved source changed; reopen texture");}
+        let mut current=Vec::new();f.take(saved.len()as u64+1).read_to_end(&mut current)?;
+        if current!=saved{bail!("Saved source changed; reopen texture");}
+        let dims=image::ImageReader::with_format(io::Cursor::new(saved),image::ImageFormat::Png).into_dimensions()?;
+        if dims!=im.dimensions()||im.width()==0||im.height()==0||im.width() as u64*im.height() as u64>1024*1024{bail!("Invalid companion dimensions");}
+        Ok(())
+    }
+    pub fn read_pbr_override(&self,name:&str)->Result<Option<Vec<u8>>>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        let path=joined(&self.pack(),name)?;
+        match fs::symlink_metadata(&path){
+            Ok(m) if m.is_file()=>Ok(Some(read_pbr_bytes(&path)?)),
+            Ok(_)=>bail!("Companion is not a regular file"),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    pub fn update_pbr_companion(&self,source:&str,suffix:&str,saved:&[u8],expected:&[u8],im:&image::RgbaImage)->Result<PathBuf>{
+        let name=pbr_companion_name(source,suffix)?;
+        self.validate_pbr_source(source,saved,im)?;
+        if self.pbr_resource_exists(&format!("{name}.mcmeta"))?{bail!("Animated companion update is unsupported");}
+        let current=self.read_pbr_override(&name)?.context("Only project overrides may be updated")?;
+        if current!=expected{bail!("Companion changed; inspect again");}
+        let dims=image::ImageReader::with_format(io::Cursor::new(&current),image::ImageFormat::Png).into_dimensions()?;
+        if dims!=im.dimensions(){bail!("Existing companion dimensions differ");}
+        // Decode bounded original before backup/publication; corrupt input is not replaceable here.
+        image::load_from_memory_with_format(&current,image::ImageFormat::Png)?;
+        let target=joined(&self.pack(),&name)?;
+        let parent=target.parent().context("Missing companion directory")?;
+        let mut temp=tempfile::NamedTempFile::new_in(parent)?;
+        image::DynamicImage::ImageRgba8(im.clone()).write_to(temp.as_file_mut(),image::ImageFormat::Png)?;
+        temp.as_file().sync_all()?;
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        let version=format!("{:x}",Sha1::digest(&current));
+        let backup=joined(&self.dir,&format!(".packsmith-pbr-backups/{key}/{version}.png"))?;
+        let bparent=backup.parent().context("Missing backup directory")?;
+        fs::create_dir_all(bparent)?;
+        let mut b=tempfile::NamedTempFile::new_in(bparent)?;
+        b.write_all(&current)?;b.as_file().sync_all()?;
+        match b.persist_noclobber(&backup){
+            Ok(_)=>{},
+            Err(e) if e.error.kind()==io::ErrorKind::AlreadyExists=>{
+                // Recheck the guarded path; never accept a mismatched existing backup.
+                joined(&self.dir,&format!(".packsmith-pbr-backups/{key}/{version}.png"))?;
+                if read_pbr_bytes(&backup)?!=current{bail!("Existing PBR backup differs");}
+            },
+            Err(e)=>return Err(e.into()),
+        }
+        self.validate_pbr_source(source,saved,im)?;
+        if self.pbr_resource_exists(&format!("{name}.mcmeta"))?||self.read_pbr_override(&name)?.as_deref()!=Some(expected){bail!("Companion changed during preparation; inspect again");}
+        temp.persist(joined(&self.pack(),&name)?)?;
+        Ok(backup)
     }
     pub fn pbr_path(&self,name:&str,version:&str)->Result<PathBuf>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
@@ -337,6 +397,46 @@ mod import_transaction_tests {
         let dest=pbr_companion_name(n,"n").unwrap();Arc::make_mut(&mut p.vanilla.ready).files.insert(dest.clone());
         assert!(p.create_pbr_companion(n,"n",&src,&im).is_err());
         assert!(!p.pack().join(dest).exists());
+    }
+    #[test]
+    fn pbr_update_backups_and_exact_channels(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        let old=image::RgbaImage::from_pixel(2,2,image::Rgba([120,45,67,0]));
+        let new=image::RgbaImage::from_pixel(2,2,image::Rgba([10,230,99,254]));
+        let name=p.create_pbr_companion(n,"s",&src,&old).unwrap();let bytes=p.read_pbr_override(&name).unwrap().unwrap();
+        let backup=p.update_pbr_companion(n,"s",&src,&bytes,&new).unwrap();
+        assert!(backup.starts_with(p.dir.join(".packsmith-pbr-backups")));assert_eq!(fs::read(&backup).unwrap(),bytes);
+        assert_eq!(image::open(p.pack().join(&name)).unwrap().to_rgba8(),new);
+        assert!(p.update_pbr_companion(n,"s",&src,&bytes,&old).is_err());
+        let latest=p.read_pbr_override(&name).unwrap().unwrap();
+        p.update_pbr_companion(n,"s",&src,&latest,&old).unwrap();
+        let restored=p.read_pbr_override(&name).unwrap().unwrap();
+        assert_eq!(restored,bytes);
+        assert_eq!(p.update_pbr_companion(n,"s",&src,&restored,&new).unwrap(),backup);
+        assert_eq!(fs::read(&backup).unwrap(),bytes);
+    }
+    #[test]
+    fn pbr_update_rejects_missing_stale_animation_and_wrong_size(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        assert!(p.update_pbr_companion(n,"n",&src,b"",&im).is_err());
+        let name=p.create_pbr_companion(n,"n",&src,&im).unwrap();let bytes=p.read_pbr_override(&name).unwrap().unwrap();
+        assert!(p.update_pbr_companion(n,"n",b"stale",&bytes,&im).is_err());
+        assert!(p.update_pbr_companion(n,"n",&src,&bytes,&image::RgbaImage::new(1,1)).is_err());
+        p.save(&format!("{name}.mcmeta"),b"{}").unwrap();
+        assert!(p.update_pbr_companion(n,"n",&src,&bytes,&im).is_err());
+        assert_eq!(p.read_pbr_override(&name).unwrap().unwrap(),bytes);
+    }
+    #[test]
+    fn pbr_update_rejects_corrupt_existing_backup(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        let name=p.create_pbr_companion(n,"n",&src,&im).unwrap();let bytes=p.read_pbr_override(&name).unwrap().unwrap();
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));let version=format!("{:x}",Sha1::digest(&bytes));
+        let backup=p.dir.join(format!(".packsmith-pbr-backups/{key}/{version}.png"));atomic(&backup,b"bad").unwrap();
+        assert!(p.update_pbr_companion(n,"n",&src,&bytes,&im).is_err());assert_eq!(p.read_pbr_override(&name).unwrap().unwrap(),bytes);
+        assert_eq!(fs::read(backup).unwrap(),b"bad");
     }
     #[test]
     fn import_preserves_unrelated_overrides() {
