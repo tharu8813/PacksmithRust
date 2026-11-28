@@ -43,7 +43,7 @@ fn region(dims:(u32,u32),selection:Option<Region>)->Option<Region>{
     if q.w==0||q.h==0||q.x.checked_add(q.w).is_none_or(|n|n>dims.0)||q.y.checked_add(q.h).is_none_or(|n|n>dims.1){None}else{Some(q)}
 }
 const PREVIEW_SIDE:u32=256;
-fn sample(im:&RgbaImage,q:Region)->RgbaImage{
+pub(super) fn sample(im:&RgbaImage,q:Region)->RgbaImage{
     let scale=(PREVIEW_SIDE as f64/q.w.max(q.h)as f64).min(1.);
     let w=((q.w as f64*scale).round()as u32).max(1);
     let h=((q.h as f64*scale).round()as u32).max(1);
@@ -57,16 +57,16 @@ fn adjusted(im:&RgbaImage,p:Params)->RgbaImage{
     RgbaImage::from_fn(im.width(),im.height(),|x,y|Rgba(p.pixel(im.get_pixel(x,y).0)))
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
-struct Source{active:usize,revision:u64,region:Region}
+pub(super) struct Source{pub(super) active:usize,pub(super) revision:u64,pub(super) region:Region}
 #[derive(Default)]
 pub(super) struct Effects{
     params:Params,key:Option<(Source,Params)>,before:Option<TextureHandle>,after:Option<TextureHandle>,
 }
-fn upload(ui:&Ui,handle:&mut Option<TextureHandle>,label:&str,im:&RgbaImage){
+pub(super) fn upload(ui:&Ui,handle:&mut Option<TextureHandle>,label:&str,im:&RgbaImage){
     let ci=ColorImage::from_rgba_unmultiplied([im.width()as usize,im.height()as usize],im.as_raw());
     if let Some(t)=handle{t.set(ci,TextureOptions::NEAREST);}else{*handle=Some(ui.ctx().load_texture(label,ci,TextureOptions::NEAREST));}
 }
-fn show_texture(ui:&mut Ui,t:&TextureHandle,side:f32){
+pub(super) fn show_texture(ui:&mut Ui,t:&TextureHandle,side:f32){
     let scale=side/t.size_vec2().max_elem();let size=t.size_vec2()*scale;
     let(rect,_)=ui.allocate_exact_size(size,egui::Sense::hover());
     let painter=ui.painter_at(rect);
@@ -76,7 +76,7 @@ fn show_texture(ui:&mut Ui,t:&TextureHandle,side:f32){
     painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
 }
 impl Pixel{
-    fn effect_source(&self)->Option<Source>{
+    pub(super) fn effect_source(&self)->Option<Source>{
         Some(Source{active:self.stack.active,revision:self.stack.revision,region:region(self.stack.dims(),self.selection.region)?})
     }
     fn apply_effect(&mut self,source:Source,p:Params)->bool{
