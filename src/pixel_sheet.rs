@@ -149,7 +149,7 @@ impl Pixel{
 }
 const MAX_INPUT_BYTES:usize=32*1024*1024;
 const MAX_INPUT_PIXELS:u64=4*1024*1024;
-fn read_frame(path:&Path)->AnyResult<RgbaImage>{
+pub(super) fn read_frame(path:&Path)->AnyResult<RgbaImage>{
     let mut bytes=vec![];
     let f=std::fs::File::open(path)?;
     if !f.metadata()?.is_file()||f.metadata()?.len()>MAX_INPUT_BYTES as u64{bail!("PNG exceeds input size limit");}

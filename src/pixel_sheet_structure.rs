@@ -13,8 +13,8 @@ const MAX_META:usize=1024*1024;
 pub(crate) enum Operation{Blank,Duplicate,Delete}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(crate) struct Request{op:Operation,index:u32}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub(crate) enum Action{Edit(Request),Undo,Redo}
+#[derive(Clone)]
+pub(crate) enum Action{Edit(Request),Assemble(Assembly),Undo,Redo}
 #[derive(Clone,Debug)]
 struct Plan{slots:Vec<Option<u32>>,cols:u32,rows:u32,meta:Value}
 fn layout(count:u32,w:u32,h:u32,preferred:u32)->Result<(u32,u32)>{
@@ -76,6 +76,126 @@ fn rebuild(im:&RgbaImage,a:&Animation,plan:&Plan)->RgbaImage{
         for y in 0..a.height{for x in 0..a.width{out.put_pixel(dx+x,dy+y,*im.get_pixel(sx+x,sy+y));}}
     }
     out
+}
+const MAX_BATCH:usize=128;
+#[derive(Clone)]
+struct InputFrame{name:String,image:Arc<RgbaImage>}
+#[derive(Clone)]
+pub(crate) struct Assembly{frames:Vec<InputFrame>,w:u32,h:u32,columns:u32,ticks:u32,interpolate:bool,resize:bool}
+impl Default for Assembly{
+    fn default()->Self{Self{frames:vec![],w:16,h:16,columns:1,ticks:1,interpolate:false,resize:false}}
+}
+impl Assembly{
+    fn dimensions(&self)->Result<(u32,u32)>{
+        let n=self.frames.len()as u32;
+        if n==0||n as usize>MAX_BATCH||self.w==0||self.h==0||self.columns==0||self.columns>n||self.ticks==0||self.ticks>i32::MAX as u32{bail!("Invalid assembly settings");}
+        if self.frames.iter().any(|f|f.image.width()==0||f.image.height()==0){bail!("Empty input frame");}
+        let pixels=self.frames.iter().map(|f|f.image.width()as u64*f.image.height()as u64).sum::<u64>();
+        if pixels>MAX_LAYER_PIXELS{bail!("Input frame pixels exceed batch limit");}
+        if !self.resize&&self.frames.iter().any(|f|f.image.dimensions()!=(self.w,self.h)){bail!("Frame sizes differ; enable nearest-neighbor resizing");}
+        let width=self.w.checked_mul(self.columns).context("Sheet width overflow")?;
+        let height=self.h.checked_mul(n.div_ceil(self.columns)).context("Sheet height overflow")?;
+        if !Stack::allowed(width,height,1)||width as u64*height as u64>MAX_LAYER_PIXELS{bail!("Sheet exceeds dimension/pixel budget");}
+        Ok((width,height))
+    }
+    fn build(&self,root:&Value)->Result<(Stack,Value)>{
+        let(w,h)=self.dimensions()?;
+        if !root.is_object()||!root.get("animation").is_some_and(Value::is_object){bail!("Expected animation metadata object");}
+        let mut meta=root.clone();
+        meta["animation"]["width"]=json!(self.w);meta["animation"]["height"]=json!(self.h);
+        meta["animation"]["frametime"]=json!(self.ticks);meta["animation"]["interpolate"]=json!(self.interpolate);
+        // Explicit playback excludes unused padding cells.
+        meta["animation"]["frames"]=json!((0..self.frames.len()as u32).collect::<Vec<_>>());
+        if serde_json::to_vec(&meta)?.len()>MAX_META{bail!("Metadata exceeds 1 MiB");}
+        Animation::parse(&meta,w,h)?.context("Missing animation")?;
+        let mut image=RgbaImage::new(w,h);
+        for(i,f)in self.frames.iter().enumerate(){
+            let i=i as u32;let dx=i%self.columns*self.w;let dy=i/self.columns*self.h;
+            let im=&f.image;
+            for y in 0..self.h{for x in 0..self.w{
+                let sx=((2*x as u64+1)*im.width()as u64/(2*self.w as u64))as u32;
+                let sy=((2*y as u64+1)*im.height()as u64/(2*self.h as u64))as u32;
+                image.put_pixel(dx+x,dy+y,*im.get_pixel(sx.min(im.width()-1),sy.min(im.height()-1)));
+            }}
+        }
+        Ok((Stack::new(image),meta))
+    }
+}
+fn load_batch(mut paths:Vec<std::path::PathBuf>)->Result<Assembly>{
+    if paths.is_empty()||paths.len()>MAX_BATCH{bail!("Select 1–128 PNG files");}
+    paths.sort();
+    let mut a=Assembly::default();let mut pixels=0u64;let mut encoded=0u64;
+    for path in paths{
+        encoded=encoded.checked_add(std::fs::metadata(&path)?.len()).context("Input size overflow")?;
+        if encoded>64*1024*1024{bail!("Batch PNG files exceed 64 MiB");}
+        let im=super::pixel_sheet::read_frame(&path)?;
+        pixels+=im.width()as u64*im.height()as u64;
+        if pixels>MAX_LAYER_PIXELS{bail!("Batch input exceeds 4194304 pixels");}
+        a.frames.push(InputFrame{name:path.file_name().unwrap_or_default().to_string_lossy().into_owned(),image:Arc::new(im)});
+    }
+    (a.w,a.h)=a.frames[0].image.dimensions();
+    Ok(a)
+}
+#[derive(Clone,Default)]
+pub(super) struct BatchControl{assembly:Assembly,selected:usize,confirm:bool,notice:Option<String>}
+impl Pixel{
+    fn batch_ui(&mut self,ui:&mut Ui,clean:bool)->Option<Action>{
+        let mut action=None;
+        egui::CollapsingHeader::new("여러 PNG로 시트 구성").default_open(false).show(ui,|ui|{
+            let mut b=std::mem::take(&mut self.batch);
+            if ui.button("PNG 여러 개 선택").clicked(){
+                if let Some(paths)=rfd::FileDialog::new().add_filter("PNG",&["png"]).pick_files(){
+                    match load_batch(paths){
+                        Ok(a)=>{b=BatchControl{assembly:a,..Default::default()};},
+                        Err(e)=>{b.notice=Some(format!("{e:#}"));b.confirm=false;}
+                    }
+                }
+            }
+            if let Some(n)=&b.notice{ui.colored_label(Color32::YELLOW,n);}
+            if !b.assembly.frames.is_empty(){
+                let n=b.assembly.frames.len();b.selected=b.selected.min(n-1);
+                ui.weak("처음에는 파일 경로 이름순으로 정렬 · 위/아래 버튼으로 재생 순서 변경");
+                egui::ScrollArea::vertical().id_salt("assembly-list").max_height(148.).show(ui,|ui|{
+                    for(i,f)in b.assembly.frames.iter().enumerate(){
+                        ui.selectable_value(&mut b.selected,i,format!("{} · {} · {}×{}",i+1,f.name,f.image.width(),f.image.height()));
+                    }
+                });
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(b.selected>0,egui::Button::new("위로")).clicked(){b.assembly.frames.swap(b.selected,b.selected-1);b.selected-=1;b.confirm=false;}
+                    if ui.add_enabled(b.selected+1<n,egui::Button::new("아래로")).clicked(){b.assembly.frames.swap(b.selected,b.selected+1);b.selected+=1;b.confirm=false;}
+                    if ui.button("목록 초기화").clicked(){b=BatchControl::default();}
+                });
+            }
+            if !b.assembly.frames.is_empty(){
+                let a=&mut b.assembly;
+                let mut modified=false;
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("프레임 크기");modified|=ui.add(egui::DragValue::new(&mut a.w).range(1..=4096)).changed();
+                    ui.label("×");modified|=ui.add(egui::DragValue::new(&mut a.h).range(1..=4096)).changed();
+                    ui.label("열 수");modified|=ui.add(egui::DragValue::new(&mut a.columns).range(1..=a.frames.len()as u32)).changed();
+                });
+                modified|=ui.checkbox(&mut a.resize,"다른 크기의 PNG를 최근접 보간으로 맞추기").changed();
+                modified|=ui.add(egui::DragValue::new(&mut a.ticks).range(1..=i32::MAX as u32).prefix("프레임 tick ")).changed();
+                modified|=ui.checkbox(&mut a.interpolate,"프레임 보간").changed();
+                if modified||!clean{b.confirm=false;}
+                let valid=match a.dimensions(){
+                    Ok((w,h))=>{ui.label(format!("결과: {w} × {h} px · {}개 재생 프레임 · {:.2}초",a.frames.len(),a.frames.len()as f64*a.ticks as f64/20.));true},
+                    Err(e)=>{ui.colored_label(Color32::YELLOW,e.to_string());false}
+                };
+                let can=clean&&valid&&!self.stack.layers.iter().any(|l|l.locked)&&self.stack.bytes()as u64<=MAX_LAYER_PIXELS*4;
+                if !can{ui.weak("두 탭 저장 상태, 레이어 잠금, 기존/새 시트 크기 제한을 확인하세요.");}
+                ui.colored_label(Color32::YELLOW,"현재 시트와 모든 레이어를 새 단일 레이어로 교체 · 재생 목록/시간 재생성 · 즉시 통합 저장");
+                ui.add_enabled_ui(can,|ui|{
+                    ui.checkbox(&mut b.confirm,"기존 시트 교체 확인");
+                    if ui.add_enabled(b.confirm,egui::Button::new("시트 구성 및 저장")).clicked(){
+                        action=Some(Action::Assemble(a.clone()));b.confirm=false;
+                    }
+                });
+            }
+            // Keep at most one bounded batch in this document's session.
+            self.batch=b;
+        });action
+    }
 }
 const HISTORY_STEPS:usize=8;
 const HISTORY_BYTES:usize=64*1024*1024;
@@ -146,9 +266,16 @@ impl Pixel{
                 history.record(current,State::capture(&draft.stack,&meta)?);
                 (draft,meta)
             },
+            Action::Assemble(a)=>{
+                if self.stack.layers.iter().any(|l|l.locked)||self.stack.bytes()as u64>MAX_LAYER_PIXELS*4{bail!("Locked layer or existing sheet exceeds assembly history budget");}
+                let(stack,meta)=a.build(root)?;
+                let draft=self.from_structural_stack(stack);
+                history.record(current,State::capture(&draft.stack,&meta)?);
+                (draft,meta)
+            },
             Action::Undo|Action::Redo=>{
                 if !valid||self.stack.layers.iter().any(|l|l.locked){bail!("Structural history no longer matches the current pair");}
-                let target=history.step(current,action==Action::Redo)?;
+                let target=history.step(current,matches!(action,Action::Redo))?;
                 let(w,h)=target.stack.dims();
                 Animation::parse(target.meta.as_ref(),w,h)?.context("Missing animation")?;
                 (self.from_structural_stack(target.stack),target.meta.as_ref().clone())
@@ -156,7 +283,7 @@ impl Pixel{
         };
         draft.structural_history=history;Ok((draft,meta))
     }
-    pub(crate) fn structural_ui(&self,ui:&mut Ui,project:&Path,name:&str,root:Option<&Value>,clean:bool)->Option<Action>{
+    pub(crate) fn structural_ui(&mut self,ui:&mut Ui,project:&Path,name:&str,root:Option<&Value>,clean:bool)->Option<Action>{
         let mut result=None;
         egui::CollapsingHeader::new("프레임 슬롯 추가 / 삭제").default_open(false).show(ui,|ui|{
             let Some(root)=root else{ui.weak(".mcmeta 탭을 먼저 여세요.");return;};
@@ -202,6 +329,7 @@ impl Pixel{
                 if ui.add_enabled(can&&!history.future.is_empty(),egui::Button::new("구조 다시 실행 및 저장")).on_hover_text("두 파일을 다음 구조로 복원하고 즉시 저장").clicked(){result=Some(Action::Redo);state.confirm=false;}
             });
             ui.data_mut(|d|d.insert_temp(id,state));
+            if let Some(batch)=self.batch_ui(ui,clean){result=Some(batch);}
         });
         result
     }
@@ -298,5 +426,41 @@ mod tests{
         let p=fixture();let(q,m)=p.structural_history_draft(&meta(),Action::Edit(request(Operation::Blank,0))).unwrap();
         assert!(q.structural_history_draft(&m,Action::Edit(request(Operation::Delete,999))).is_err());
         assert_eq!(q.structural_history.past.len(),1);assert!(q.structural_history.matches(&q.stack,&m));
+    }
+
+    fn batch_fixture()->Assembly{
+        Assembly{frames:(0..3).map(|i|InputFrame{name:format!("{i}.png"),image:Arc::new(RgbaImage::from_pixel(2,1,Rgba([i,7,9,if i==0{0}else{255}])))}).collect(),
+            w:2,h:1,columns:2,ticks:3,interpolate:true,resize:false}
+    }
+    #[test]fn assembly_order_padding_and_metadata(){
+        let mut a=batch_fixture();a.frames.swap(0,2);
+        let(s,m)=a.build(&meta()).unwrap();assert_eq!(s.dims(),(4,2));
+        let im=s.composite();assert_eq!(im.get_pixel(0,0).0,[2,7,9,255]);assert_eq!(im.get_pixel(0,1).0,[0,7,9,0]);assert_eq!(im.get_pixel(2,1).0,[0;4]);
+        assert_eq!(m["animation"]["frames"],json!([0,1,2]));assert_eq!(m["animation"]["frametime"],3);assert_eq!(m["custom"],meta()["custom"]);
+    }
+    #[test]fn assembly_resize_requires_opt_in(){
+        let mut a=batch_fixture();a.w=4;a.h=2;assert!(a.build(&meta()).is_err());a.resize=true;
+        let(s,_)=a.build(&meta()).unwrap();assert_eq!(s.dims(),(8,4));assert_eq!(s.composite().get_pixel(3,1).0,[0,7,9,0]);
+    }
+    #[test]fn assembly_bounds(){
+        let mut a=batch_fixture();a.columns=0;assert!(a.dimensions().is_err());a.columns=2;a.resize=true;a.w=4096;assert!(a.dimensions().is_err());
+        a.w=2;a.ticks=0;assert!(a.dimensions().is_err());
+    }
+    #[test]fn assembly_history_restores_original_layers(){
+        let mut p=fixture();let mut l=Layer::new("hidden".into(),RgbaImage::from_pixel(4,2,Rgba([77,8,9,0])));l.visible=false;p.stack.layers.push(l);
+        let root=meta();let(q,m)=p.structural_history_draft(&root,Action::Assemble(batch_fixture())).unwrap();
+        assert_eq!(q.stack.layers.len(),1);
+        let(b,bm)=q.structural_history_draft(&m,Action::Undo).unwrap();
+        assert_eq!(bm,root);assert_eq!(b.stack.layers.len(),2);assert_eq!(b.stack.layers[1].pixels,p.stack.layers[1].pixels);
+        assert!(b.structural_history_draft(&bm,Action::Redo).is_ok());
+    }
+    #[test]fn locked_assembly_rejected(){
+        let mut p=fixture();p.stack.layers[0].locked=true;assert!(p.structural_history_draft(&meta(),Action::Assemble(batch_fixture())).is_err());
+    }
+    #[test]fn batch_load_sorted_and_validated(){
+        let d=tempfile::tempdir().unwrap();let a=d.path().join("a.png");let z=d.path().join("z.png");
+        RgbaImage::from_pixel(2,1,Rgba([1;4])).save(&a).unwrap();RgbaImage::from_pixel(2,1,Rgba([2;4])).save(&z).unwrap();
+        let b=load_batch(vec![z.clone(),a]).unwrap();assert_eq!(b.frames[0].name,"a.png");assert_eq!(b.frames[1].name,"z.png");assert_eq!(b.frames[0].image.get_pixel(0,0).0,[1;4]);
+        std::fs::write(z.clone(),b"bad").unwrap();assert!(load_batch(vec![z]).is_err());
     }
 }
