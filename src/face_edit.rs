@@ -52,9 +52,10 @@ pub struct Panel{
     rotation:u64,
     confirm:Option<(Value,u8)>,
     error:Option<String>,
+    browser:crate::texture_browser::Browser,
 }
 impl Panel{
-    pub fn show(&mut self,ui:&mut egui::Ui,index:usize,element:&Value,enabled:bool,command:&mut Option<Command>){
+    pub fn show(&mut self,ui:&mut egui::Ui,index:usize,element:&Value,enabled:bool,command:&mut Option<Command>,source:&mut crate::texture_browser::Source<'_>){
         let present=present_mask(element);
         if self.index!=Some(index){
             *self=Self{index:Some(index),mask:present,texture:"#all".into(),..Default::default()};
@@ -89,6 +90,7 @@ impl Panel{
                 ui.horizontal_wrapped(|ui|{
                     ui.label("텍스처");
                     ui.add(egui::TextEdit::singleline(&mut self.texture).desired_width(140.).char_limit(512));
+                    self.browser.show(ui,&mut self.texture,source);
                     let valid=valid_texture(self.texture.trim());
                     if ui.add_enabled(missing&&valid,egui::Button::new("없는 면 추가")).clicked(){op=Some(Op::AddMissing(self.texture.trim().into()));}
                     if ui.add_enabled(existing&&valid,egui::Button::new("기존 면 텍스처 변경")).clicked(){op=Some(Op::Texture(self.texture.trim().into()));}

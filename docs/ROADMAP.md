@@ -5,7 +5,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R0 - Native foundation
 - Source implemented: VS Code Windows MSVC debug launch/attach, Cargo tasks and recommended extensions; local F5 and breakpoints unverified.
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #16. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #17. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -32,7 +32,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #14, Windows CI passed): move/resize/rotate tool modes, positive-bound resize handles and projected single-axis rotation ring with snapping. See docs/RESIZE_ROTATE_GIZMOS.md.
 - Merged (PR #15, Windows CI passed): local element list, add/duplicate/reorder/delete, stale-safe selection after rebake. See docs/ELEMENT_MANAGEMENT.md.
 - Merged (PR #16, Windows CI passed): per-face UV/texture draft inspector, texture canvas, region drag/resize, mirror and rotation. See docs/UV_EDITOR.md.
-- Source implemented (CI pending): face management and batch texture, UV reset/full and rotation operations; preserve selection across verified element edits. See docs/FACE_MANAGEMENT.md.
+- Merged (PR #17, Windows CI passed): face management and batch texture, UV reset/full and rotation operations; preserve selection across verified element edits. See docs/FACE_MANAGEMENT.md.
+- Source implemented (CI pending): shared visual texture browser with search, category/namespace/modified filters, alias preference and asynchronous cached thumbnails. See docs/TEXTURE_BROWSER.md.
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
@@ -40,7 +41,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #16)
+## Initial regression tests (Windows CI passed through PR #17)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
