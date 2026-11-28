@@ -52,14 +52,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #34, Windows CI passed): visual animation timeline, metadata draft editing and unsaved sidecar creation. See docs/ANIMATION_EDITOR.md.
 - Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
-- Source implemented (CI pending): in-memory pixel layer stack, alpha composition, layer properties and stack-wide undo. See docs/PIXEL_LAYERS.md.
+- Merged (PR #35, Windows CI passed): in-memory pixel layer stack, alpha composition, layer properties and stack-wide undo. See docs/PIXEL_LAYERS.md.
 - Source implemented (CI pending): project-local versioned layer storage, integrity checks and restoration. See docs/LAYER_STORAGE.md.
-- Planned: selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): active-layer rectangle selection, project-session clipboard, bounded move and transform, brush/fill clipping. See docs/PIXEL_SELECTION.md.
+- Planned: palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #33)
+## Initial regression tests (Windows CI passed through PR #35)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
