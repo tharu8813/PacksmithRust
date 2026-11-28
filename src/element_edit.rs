@@ -33,7 +33,7 @@ pub fn element_label(index:usize,value:&Value)->String{
     let name=value.get("name").and_then(Value::as_str).filter(|s|!s.trim().is_empty());
     match name{Some(n)=>format!("{} · {}",index+1,n.chars().take(80).collect::<String>()),None=>format!("요소 {}",index+1)}
 }
-fn valid_texture(id:&str)->bool{
+pub(crate) fn valid_texture(id:&str)->bool{
     if let Some(alias)=id.strip_prefix('#'){
         !alias.is_empty()&&alias.len()<=256&&!alias.chars().any(|c|c.is_whitespace()||c.is_control()||c=='#')
     }else{id.len()<=512&&crate::references::target(id,"textures","png").is_some()}

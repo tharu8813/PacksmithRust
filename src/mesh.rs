@@ -15,7 +15,7 @@ pub struct Vertex{pub position:V3,pub normal:V3,pub uv:V2}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum Direction{Down,Up,North,South,West,East}
 impl Direction{
-    fn parse(s:&str)->Option<Self>{match s{
+    pub(crate) fn parse(s:&str)->Option<Self>{match s{
         "down"=>Some(Self::Down),"up"=>Some(Self::Up),"north"=>Some(Self::North),
         "south"=>Some(Self::South),"west"=>Some(Self::West),"east"=>Some(Self::East),_=>None}}
     fn normal(self)->V3{match self{
@@ -33,7 +33,7 @@ impl Direction{
             Self::East=>[[X,Y,Z],[X,y,Z],[X,y,z],[X,Y,z]],
         }
     }
-    fn default_uv(self,a:V3,b:V3)->[f32;4]{
+    pub(crate) fn default_uv(self,a:V3,b:V3)->[f32;4]{
         let [x,y,z]=a;let [X,Y,Z]=b;
         match self{
             Self::Down=>[x,16.-Z,X,16.-z],Self::Up=>[x,z,X,Z],
@@ -62,7 +62,7 @@ impl Mesh{
         self.vertices.push(v);
     }
 }
-fn vector<const N:usize>(value:&Value)->Option<[f32;N]>{
+pub(crate) fn vector<const N:usize>(value:&Value)->Option<[f32;N]>{
     let a=value.as_array()?;if a.len()!=N{return None;}
     let mut result=[0.;N];
     for (i,v) in a.iter().enumerate(){

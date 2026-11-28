@@ -102,12 +102,13 @@ pub struct Preview{
     add_texture:String,
     delete_confirm:Option<(usize,serde_json::Value)>,
     pending_selection:Option<(Vec<serde_json::Value>,Option<usize>)>,
+    uv:Option<crate::uv_edit::Draft>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
-    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;}
+    pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;}
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
     pub fn finish_selection(&mut self,elements:&[serde_json::Value]){if let Some((expected,selection))=self.pending_selection.take(){if expected.as_slice()==elements{self.selected=selection.filter(|i|*i<elements.len());}}}
     pub fn replace(&mut self,prepared:Prepared){
@@ -129,7 +130,7 @@ impl Preview{
                 TextureOptions::NEAREST));
         }
     }
-    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&[serde_json::Value],has_parent:bool)->Option<crate::element_edit::Action>{
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool,status:Option<&str>,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,has_parent:bool)->Option<crate::element_edit::Action>{
         if !self.open{return None;}
         let mut command=None;
         let mut list_command=None;
@@ -148,15 +149,17 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 ui.weak("클릭: 요소 선택 / 핸들 드래그: 변환 / 빈 곳 드래그: 카메라 / 휠: 확대");
                 let can_select=status.is_none()&&self.prepared.images.is_empty();
-                self.elements_ui(ui,resolved,editable,has_parent,can_select&&enabled,&mut list_command);
+                self.elements_ui(ui,&resolved.elements,editable,has_parent,can_select&&enabled,&mut list_command);
                 if !can_select{ui.weak("최신 미리보기가 준비되면 선택할 수 있습니다.");}
-                self.transform_ui(ui,editable,can_select&&enabled,&mut command);
+                let uv_dirty=self.uv.as_ref().is_some_and(|d|d.dirty());
+                self.transform_ui(ui,editable,can_select&&enabled&&!uv_dirty,&mut command);
+                self.uv_ui(ui,editable,resolved,can_select&&enabled,&mut command);
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
                 if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
                 let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
                 let (rect,response)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());
                 if !can_select||!enabled||self.draft.is_none(){self.captured_axis=None;self.ring_drag=None;}
-                if can_select&&enabled&&response.is_pointer_button_down_on()&&ui.input(|i|i.pointer.button_pressed(egui::PointerButton::Primary)){
+                if can_select&&enabled&&!uv_dirty&&response.is_pointer_button_down_on()&&ui.input(|i|i.pointer.button_pressed(egui::PointerButton::Primary)){
                     self.captured_axis=None;self.ring_drag=None;
                     if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){
                         if self.tool==Tool::Rotate{
@@ -173,9 +176,9 @@ impl Preview{
                 if response.dragged_by(egui::PointerButton::Primary){
                     let delta=ui.input(|i|i.pointer.delta());
                     if self.ring_drag.is_some(){
-                        if can_select&&enabled{if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.drag_ring(rect,bounds,pos);}}
+                        if can_select&&enabled&&!uv_dirty{if let (Some(pos),Some(bounds))=(response.interact_pointer_pos(),mesh.bounds){self.drag_ring(rect,bounds,pos);}}
                     }else if let Some(axis)=self.captured_axis.or(if self.tool==Tool::Move{self.move_axis}else{None}){
-                        if can_select&&enabled{if let Some(bounds)=mesh.bounds{self.drag_axis(rect,bounds,axis,delta);}}
+                        if can_select&&enabled&&!uv_dirty{if let Some(bounds)=mesh.bounds{self.drag_axis(rect,bounds,axis,delta);}}
                     }else{self.camera.orbit(delta);}
                     ctx.request_repaint();
                 }
@@ -225,8 +228,8 @@ impl Preview{
                     if ui.button("선택 해제").clicked(){self.clear_selection();}
                 });
                 let Some(local)=editable else{self.delete_confirm=None;return;};
-                let clean_draft=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement));
-                if !clean_draft{ui.weak("변환 초안을 적용하거나 초기화한 뒤 목록을 편집하세요.");self.delete_confirm=None;}
+                let clean_draft=self.draft.as_ref().is_none_or(|d|d.command().is_ok_and(|c|c.expected==c.replacement))&&!self.uv.as_ref().is_some_and(|d|d.dirty());
+                if !clean_draft{ui.weak("변환/UV 초안을 적용하거나 초기화한 뒤 목록을 편집하세요.");self.delete_confirm=None;}
                 ui.add_enabled_ui(clean_draft,|ui|{
                     let selected=self.selected.filter(|i|*i<local.len());
                     let make=|op|ListCommand{expected:local.to_vec(),op};
@@ -343,6 +346,75 @@ impl Preview{
             });
         });
     }
+
+    fn uv_ui(&mut self,ui:&mut egui::Ui,editable:Option<&[serde_json::Value]>,resolved:&crate::model_resolver::Resolved,enabled:bool,command:&mut Option<crate::element_edit::Command>){
+        use crate::uv_edit::{Draft,DIRECTIONS};
+        let Some((index,element))=self.selected.and_then(|i|editable.and_then(|a|a.get(i)).map(|e|(i,e)))else{self.uv=None;return;};
+        let Some(faces)=element.get("faces").and_then(serde_json::Value::as_object)else{self.uv=None;return;};
+        let existing:Vec<_>=DIRECTIONS.into_iter().filter(|key|faces.get(*key).is_some_and(|v|v.is_object())).collect();
+        if existing.is_empty(){self.uv=None;return;}
+        let preferred=self.selected_face.and_then(|dir|existing.iter().copied().find(|key|crate::mesh::Direction::parse(key)==Some(dir))).unwrap_or(existing[0]);
+        if !self.uv.as_ref().is_some_and(|d|d.index==index&&d.expected==*element&&existing.contains(&d.face.as_str())){
+            self.uv=Draft::new(index,element,preferred).ok();
+        }
+        let transform_dirty=self.draft.as_ref().is_some_and(|d|!d.command().is_ok_and(|c|c.expected==c.replacement));
+        ui.collapsing("면 / UV 편집기",|ui|{
+            if transform_dirty{ui.weak("변환 초안을 먼저 적용하거나 초기화하세요.");}
+            ui.add_enabled_ui(enabled&&!transform_dirty,|ui|{
+                let mut face=self.uv.as_ref().map(|d|d.face.clone()).unwrap_or_else(||preferred.into());
+                let old_face=face.clone();
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("면");
+                    ui.add_enabled_ui(!self.uv.as_ref().is_some_and(|d|d.dirty()),|ui|{
+                        egui::ComboBox::from_id_salt("uv_face").selected_text(&face).show_ui(ui,|ui|{
+                            for key in &existing{ui.selectable_value(&mut face,(*key).to_owned(),*key);}
+                        });
+                    });
+                });
+                if old_face!=face||self.uv.is_none(){self.uv=Draft::new(index,element,&face).ok();}
+                self.selected_face=crate::mesh::Direction::parse(&face);
+                let Some(d)=&mut self.uv else{ui.weak("유효한 면/UV 속성이 필요합니다.");return;};
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("텍스처");
+                    ui.add(egui::TextEdit::singleline(&mut d.texture).desired_width(160.).char_limit(512));
+                    egui::ComboBox::from_id_salt("uv_alias").selected_text("별칭").show_ui(ui,|ui|{
+                        for key in resolved.textures.keys().take(256){let alias=format!("#{key}");if ui.selectable_label(d.texture==alias,&alias).clicked(){d.texture=alias;}}
+                    });
+                });
+                let path=if let Some(alias)=d.texture.strip_prefix('#'){
+                    resolved.textures.get(alias).and_then(|t|t.as_ref().ok()).cloned()
+                }else{crate::references::target(&d.texture,"textures","png")};
+                let texture=path.as_ref().and_then(|p|self.textures.get(p));
+                if let Some(path)=&path{ui.weak(path);}else{ui.colored_label(Color32::YELLOW,"텍스처 참조를 해석할 수 없습니다.");}
+                if texture.is_none(){ui.weak("현재 로딩된 텍스처 없음 · 적용 후 다시 로딩");}
+                if ui.checkbox(&mut d.explicit,"UV 직접 지정").changed(){d.reset_drag();}
+                ui.horizontal_wrapped(|ui|{
+                    ui.label("회전");
+                    for angle in [0,90,180,270]{ui.selectable_value(&mut d.rotation,angle,format!("{angle}°"));}
+                });
+                ui.add_enabled_ui(d.explicit,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        for (i,label) in ["U1","V1","U2","V2"].into_iter().enumerate(){ui.label(label);ui.add(egui::DragValue::new(&mut d.uv[i]).speed(0.1).max_decimals(4).range(0.0..=16.0));}
+                    });
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.button("가로 반전").clicked(){d.uv.swap(0,2);}
+                        if ui.button("세로 반전").clicked(){d.uv.swap(1,3);}
+                        if ui.button("전체 영역").clicked(){d.uv=[0.,0.,16.,16.];}
+                        if ui.button("자동 UV 값").clicked(){d.uv=d.default_uv;}
+                    });
+                });
+                d.canvas(ui,texture);
+                ui.weak("UV 0~16 · 사각형 내부 이동 / 오른쪽 아래 핸들 크기 조절. 회전/반전은 적용 후 3D 반영.");
+                let result=d.command();
+                if let Err(error)=&result{ui.colored_label(Color32::YELLOW,error.to_string());}
+                ui.horizontal(|ui|{
+                    if ui.add_enabled(result.as_ref().is_ok_and(|c|c.expected!=c.replacement),egui::Button::new("UV 적용")).clicked(){if let Ok(c)=result{*command=Some(c);}}
+                    if ui.button("UV 초안 초기화").clicked(){if let Ok(original)=Draft::new(index,element,&face){*d=original;}}
+                });
+            });
+        });
+    }
+
     fn drag_axis(&mut self,rect:Rect,bounds:([f32;3],[f32;3]),axis:usize,delta:Vec2){
         let (_,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
@@ -445,7 +517,9 @@ impl Preview{
             let alpha=path.and_then(|n|self.alpha_masks.get(n)).map_or(255,|m|m.sample(uv));
             if gpu&&!self.blend_alpha{alpha>=128}else{alpha>0}
         });
-        self.selected=hit.map(|h|h.element);self.selected_face=hit.map(|h|h.direction);
+        let selection=hit.map(|h|h.element);let face=hit.map(|h|h.direction);
+        if self.selected!=selection||self.selected_face!=face{self.uv=None;}
+        self.selected=selection;self.selected_face=face;
     }
     fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let(center,diameter)=framing(bounds);
