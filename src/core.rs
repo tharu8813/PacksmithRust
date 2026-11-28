@@ -116,21 +116,163 @@ fn resource_format(v:&Value,version:&str)->Option<(u32,u32)> {
     let major=match a {6..=8=>1,9..=10=>2,11..=12=>3,13..=14=>4,15=>5,16=>if b<=1{5}else{6},17=>7,18=>8,19=>match b{0..=2=>9,3=>12,4=>13,_=>return None},20=>match b{0..=1=>15,2=>18,3..=4=>22,5..=6=>32,_=>return None},21=>match b{0..=1=>34,2..=3=>42,4=>46,5=>55,6=>63,7..=8=>64,_=>return None},_=>return None}; Some((major,0))
 }
 pub fn metadata(format:(u32,u32),name:&str)->Value {if format.0>=65 {json!({"pack":{"description":name,"min_format":[format.0,format.1],"max_format":[format.0,format.1]}})}else{json!({"pack":{"description":name,"pack_format":format.0}})}}
+// Keep the backup outside the temporary staging directory so a process crash
+// or a failed rollback cannot cause its automatic deletion.
+fn import_backup(dir: &Path) -> PathBuf {
+    dir.join(".packsmith-import-backup")
+}
+fn check_import_backup(dir: &Path) -> Result<()> {
+    let backup = import_backup(dir);
+    match fs::symlink_metadata(&backup) {
+        Ok(_) => bail!("Unresolved ZIP import backup at {}. Close Packsmith and inspect the pack and backup before reopening.", backup.display()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+fn copy_pack_tree(source: &Path, target: &Path) -> Result<()> {
+    for entry in WalkDir::new(source).follow_links(false) {
+        let entry = entry?;
+        let meta = fs::symlink_metadata(entry.path())?;
+        if link_like(&meta) {
+            bail!("Linked pack entry is not supported: {}", entry.path().display());
+        }
+        let relative = entry.path().strip_prefix(source)?;
+        if relative.as_os_str().is_empty() {
+            if !meta.is_dir() { bail!("Pack root must be a directory"); }
+            fs::create_dir_all(target)?;
+            continue;
+        }
+        let name = relative.to_str().context("Non-UTF-8 pack path")?.replace('\\', "/");
+        let dest = joined(target, &name)?;
+        if meta.is_dir() {
+            fs::create_dir_all(&dest)?;
+        } else if meta.is_file() {
+            fs::copy(entry.path(), &dest)?;
+        } else {
+            bail!("Unsupported pack entry: {name}");
+        }
+    }
+    Ok(())
+}
 #[derive(Clone, Debug, Serialize, Deserialize)] pub struct ProjectMeta {pub name:String,pub version:String}
 #[derive(Clone, Debug)] pub struct Project {pub dir:PathBuf,pub meta:ProjectMeta,pub vanilla:Vanilla}
 impl Project {
-    pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; Ok(Self{dir,meta,vanilla})}
+    pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{check_import_backup(&dir)?;let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; Ok(Self{dir,meta,vanilla})}
     pub fn create(dir:PathBuf,name:String,vanilla:Vanilla,format:(u32,u32))->Result<Self>{if dir.exists()&&fs::read_dir(&dir)?.next().is_some(){bail!("Select an empty project folder");} if name.trim().is_empty(){bail!("Project name is required");} let meta=ProjectMeta{name,version:vanilla.version.clone()}; write_json(&dir.join("pack/pack.mcmeta"),&metadata(format,&meta.name))?; write_json(&dir.join(".packsmith.json"),&meta)?; Ok(Self{dir,meta,vanilla})}
     pub fn pack(&self)->PathBuf{self.dir.join("pack")}
     pub fn overrides(&self)->Result<BTreeSet<String>> {let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
-    pub fn save(&self,n:&str,b:&[u8])->Result<()>{atomic(&joined(&self.pack(),n)?,b)}
-    pub fn revert(&self,n:&str)->Result<()>{if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
-    pub fn export(&self,out:&Path)->Result<()> {let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
+    pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
+    pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
+    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
         let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")); if out.starts_with(self.pack())||parent.canonicalize().is_ok_and(|p|self.pack().canonicalize().is_ok_and(|pack|p.starts_with(pack))){bail!("Export outside the pack folder");}fs::create_dir_all(parent)?;let mut tmp=tempfile::NamedTempFile::new_in(parent)?;{let mut z=ZipWriter::new(tmp.as_file_mut());for n in names{z.start_file(&n,SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;io::copy(&mut fs::File::open(joined(&self.pack(),&n)?)?,&mut z)?;}z.finish()?;}tmp.as_file().sync_all()?;tmp.persist(out)?;Ok(())}
-    pub fn import_zip(&self,path:&Path)->Result<()> {let mut z=ZipArchive::new(fs::File::open(path)?)?; let stage=tempfile::tempdir_in(&self.dir)?;let mut names=BTreeSet::new();let mut total=0u64;
-        for i in 0..z.len(){let mut f=z.by_index(i)?;if f.is_dir(){continue;}let n=f.name().to_owned();safe_path(&n)?;if f.unix_mode().is_some_and(|m|m&0o170000==0o120000){bail!("ZIP symbolic links not allowed");}if !names.insert(n.to_ascii_lowercase()){bail!("Duplicate ZIP path: {n}");}total=total.checked_add(f.size()).context("ZIP size overflow")?;if total>MAX_IMPORT{bail!("ZIP exceeds 2 GiB");}let p=joined(stage.path(),&n)?;fs::create_dir_all(p.parent().context("No parent")?)?;let mut out=fs::File::create(p)?;let size=f.size();let copied=io::copy(&mut f.by_ref().take(size+1),&mut out)?;if copied!=size{bail!("ZIP size mismatch");}}
-        let meta:Value=read_json(&stage.path().join("pack.mcmeta")).context("ZIP must have pack.mcmeta at root")?;if !meta["pack"].is_object(){bail!("Invalid pack.mcmeta");} for e in WalkDir::new(stage.path()){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(stage.path())?.to_string_lossy().replace('\\',"/");self.save(&n,&fs::read(e.path())?)?;}}Ok(())}
+    pub fn import_zip(&self, path: &Path) -> Result<()> {
+        check_import_backup(&self.dir)?;
+        let mut z = ZipArchive::new(fs::File::open(path)?)?;
+        let stage = tempfile::tempdir_in(&self.dir)?;
+        let incoming = stage.path().join("incoming");
+        let candidate = stage.path().join("candidate");
+        fs::create_dir(&incoming)?;
+        let mut names = BTreeSet::new();
+        let mut total = 0u64;
+        for i in 0..z.len() {
+            let mut f = z.by_index(i)?;
+            if f.is_dir() { continue; }
+            let n = f.name().to_owned();
+            safe_path(&n)?;
+            if f.unix_mode().is_some_and(|m| m & 0o170000 == 0o120000) {
+                bail!("ZIP symbolic links not allowed");
+            }
+            if !names.insert(n.to_ascii_lowercase()) { bail!("Duplicate ZIP path: {n}"); }
+            total = total.checked_add(f.size()).context("ZIP size overflow")?;
+            if total > MAX_IMPORT { bail!("ZIP exceeds 2 GiB"); }
+            let p = joined(&incoming, &n)?;
+            fs::create_dir_all(p.parent().context("No parent")?)?;
+            let mut out = fs::File::create(p)?;
+            let size = f.size();
+            let copied = io::copy(&mut f.by_ref().take(size + 1), &mut out)?;
+            if copied != size { bail!("ZIP size mismatch"); }
+        }
+        let meta: Value = read_json(&incoming.join("pack.mcmeta"))
+            .context("ZIP must have pack.mcmeta at root")?;
+        if !meta["pack"].is_object() { bail!("Invalid pack.mcmeta"); }
+
+        // Build the complete merged pack before touching the live directory.
+        // A conflicting directory, unreadable source, or full disk leaves it intact.
+        let pack = self.pack();
+        copy_pack_tree(&pack, &candidate)?;
+        copy_pack_tree(&incoming, &candidate)?;
+        let backup = import_backup(&self.dir);
+        fs::rename(&pack, &backup).context("Could not move current pack to import backup")?;
+        if let Err(swap_error) = fs::rename(&candidate, &pack) {
+            if let Err(rollback_error) = fs::rename(&backup, &pack) {
+                bail!("ZIP import failed: {swap_error}; rollback failed: {rollback_error}. Original pack retained at {}", backup.display());
+            }
+            return Err(swap_error).context("ZIP import failed; original pack restored");
+        }
+        fs::remove_dir_all(&backup).with_context(|| format!(
+            "ZIP import committed, but backup cleanup failed at {}. Close Packsmith and inspect the backup before the next import.", backup.display()
+        ))?;
+        Ok(())
+    }
 }
 #[cfg(test)] mod tests {use super::*;#[test]fn paths(){for p in ["../x","a/../x","/a","a\\b","C:/x","a//b","a/CON.png","a/x.","a/LPT1"]{assert!(safe_path(p).is_err(),"{p}");}assert!(safe_path("assets/minecraft/textures/block/stone.png").is_ok());}#[test]fn formats(){assert_eq!(resource_format(&json!({"pack_version":{"resource_major":69,"resource_minor":2}}),"x"),Some((69,2)));assert_eq!(resource_format(&Value::Null,"1.20.1"),Some((15,0)));assert_eq!(resource_format(&Value::Null,"26.9"),None);assert_eq!(metadata((69,2),"x")["pack"]["min_format"],json!([69,2]));}#[test]fn overlay_zip(){let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");let mut v=Vanilla::open(&cache,"1.20.1").unwrap();let n="assets/minecraft/lang/en_us.json";let p=v.folder().join("jar_assets").join(n);atomic(&p,b"{}").unwrap();Arc::make_mut(&mut v.ready).files.insert(n.into());let a=Project::create(t.path().join("project"),"Test".into(),v,(15,0)).unwrap();a.save(n,b"{\"test\":\"yes\"}").unwrap();assert_eq!(fs::read(&p).unwrap(),b"{}");let out=t.path().join("out.zip");a.export(&out).unwrap();a.revert(n).unwrap();assert_eq!(a.read(n,&AtomicBool::new(false)).unwrap(),b"{}");a.import_zip(&out).unwrap();assert_eq!(a.read(n,&AtomicBool::new(false)).unwrap(),b"{\"test\":\"yes\"}");}}
+
+#[cfg(test)]
+mod import_transaction_tests {
+    use super::*;
+    fn fixture(t: &tempfile::TempDir) -> Project {
+        let v = Vanilla::open(&t.path().join("cache"), "1.20.1").unwrap();
+        Project::create(t.path().join("project"), "Test".into(), v, (15, 0)).unwrap()
+    }
+    fn archive(path: &Path, files: &[(&str, &[u8])]) {
+        let mut zip = ZipWriter::new(fs::File::create(path).unwrap());
+        for (name, bytes) in files {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    #[test]
+    fn import_preserves_unrelated_overrides() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(&t);
+        p.save("assets/minecraft/lang/en_us.json", b"{}").unwrap();
+        let z = t.path().join("in.zip");
+        archive(&z, &[("pack.mcmeta", br#"{"pack":{"description":"New","pack_format":15}}"#),
+            ("assets/minecraft/lang/ko_kr.json", b"{}")]);
+        p.import_zip(&z).unwrap();
+        assert!(p.pack().join("assets/minecraft/lang/en_us.json").is_file());
+        assert!(p.pack().join("assets/minecraft/lang/ko_kr.json").is_file());
+        assert!(!import_backup(&p.dir).exists());
+    }
+    #[test]
+    fn import_conflict_leaves_live_pack_unchanged() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(&t);
+        p.save("assets/a/conflict/file.json", b"{}").unwrap();
+        let before = fs::read(p.pack().join("pack.mcmeta")).unwrap();
+        let z = t.path().join("in.zip");
+        archive(&z, &[("pack.mcmeta", br#"{"pack":{"description":"New","pack_format":15}}"#),
+            ("assets/a/conflict", b"not a directory")]);
+        assert!(p.import_zip(&z).is_err());
+        assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(), before);
+        assert!(p.pack().join("assets/a/conflict/file.json").is_file());
+        assert!(!import_backup(&p.dir).exists());
+    }
+    #[test]
+    fn unresolved_backup_blocks_open_and_import() {
+        let t = tempfile::tempdir().unwrap();
+        let p = fixture(&t);
+        let backup = import_backup(&p.dir);
+        fs::rename(p.pack(), &backup).unwrap();
+        assert!(Project::open(p.dir.clone(), &t.path().join("cache")).is_err());
+        assert!(p.import_zip(&t.path().join("missing.zip")).is_err());
+        assert!(backup.join("pack.mcmeta").is_file());
+        assert!(p.save("assets/a/test.json", b"{}").is_err());
+        assert!(p.revert("assets/a/test.json").is_err());
+        assert!(p.export(&t.path().join("out.zip")).is_err());
+        assert!(!p.pack().exists());
+    }
+}
