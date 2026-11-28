@@ -4,7 +4,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 
 ## R0 - Native foundation
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #8. Unverified: Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #9. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
@@ -23,15 +23,16 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #6, Windows CI passed): CPU cuboid mesh generation, default and explicit UVs, UV rotation, element rotation/rescale, material metadata, partial diagnostics. See docs/MESH_BAKING.md.
 - Merged (PR #7, Windows CI passed): interactive orthographic textured preview using existing egui/Glow GPU rasterization, CPU projection and painter ordering. See docs/MODEL_VIEWPORT.md.
 - Merged (PR #8, Windows CI passed): debounced live model/texture preview with open-document snapshots, single background worker and generation gating. See docs/LIVE_PREVIEW.md.
-- Source implemented (CI pending): native Glow depth-tested preview with alpha cutout and legacy fallback. See docs/DEPTH_VIEWPORT.md.
-- Planned: full translucent blending and game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
+- Merged (PR #9, Windows CI passed): native Glow depth-tested preview with alpha cutout and legacy fallback. See docs/DEPTH_VIEWPORT.md.
+- Source implemented (CI pending): automatic alpha classification, separate opaque and translucent passes, triangle depth ordering, cutout toggle. See docs/TRANSLUCENT_PREVIEW.md.
+- Planned: order-independent transparency, game lighting, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #8)
+## Initial regression tests (Windows CI passed through PR #9)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

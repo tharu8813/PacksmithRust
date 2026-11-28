@@ -84,18 +84,21 @@ pub struct Preview{
     fallback:Option<TextureHandle>,
     depth:crate::depth_preview::Depth,
     use_depth:bool,
+    blend_alpha:bool,
+    alpha_modes:BTreeMap<String,crate::depth_preview::AlphaMode>,
 }
-impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true}}}
+impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new()}}}
 impl Preview{
     pub fn clear(&mut self){let depth=self.depth.clone();*self=Self::default();self.depth=depth;}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn replace(&mut self,prepared:Prepared){
-        self.prepared=prepared;self.textures.clear();
+        self.prepared=prepared;self.textures.clear();self.alpha_modes.clear();
     }
     fn upload(&mut self,ctx:&egui::Context){
         // Bound uploads per frame; request another frame for outstanding textures.
         let keys:Vec<_>=self.prepared.images.keys().take(8).cloned().collect();
         for key in keys{if let Some(image)=self.prepared.images.remove(&key){
+            self.alpha_modes.insert(key.clone(),crate::depth_preview::AlphaMode::classify(&image));
             let handle=ctx.load_texture(format!("preview/{key}"),image,TextureOptions::NEAREST);
             self.textures.insert(key,handle);
         }}
@@ -118,7 +121,7 @@ impl Preview{
                     if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                     ui.checkbox(&mut self.wireframe,"와이어프레임");
                     ui.checkbox(&mut self.two_sided,"양면");
-                    ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
+                    ui.checkbox(&mut self.unlit,"조명 끄기");ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
                 });
                 ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
                 ui.weak("드래그: 회전 / 휠: 확대 · 축소");
@@ -142,7 +145,7 @@ impl Preview{
                 }
                 else{painter.text(rect.center(),egui::Align2::CENTER_CENTER,"표시할 모델 기하가 없습니다.",egui::FontId::proportional(14.),Color32::LIGHT_GRAY);}
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,format!("GPU 초기화 실패 · 기존 렌더러 사용: {error}"));}
-                if self.use_depth&&self.depth.error().is_none(){ui.weak("GPU 깊이 테스트 · 알파 컷아웃 (반투명 혼합 미지원)");}else{ui.weak("기존 면 정렬 방식 · 겹침 및 반투명 정확도 제한");}
+                if self.use_depth&&self.depth.error().is_none(){ui.weak(if self.blend_alpha{"GPU 깊이 테스트 · 반투명 삼각형 정렬"}else{"GPU 깊이 테스트 · 알파 컷아웃"});}else{ui.weak("기존 면 정렬 방식 · 겹침 및 반투명 정확도 제한");}
                 if !self.prepared.issues.is_empty(){ui.collapsing(format!("텍스처 안내 {}건",self.prepared.issues.len()),|ui|{
                     egui::ScrollArea::vertical().id_salt("preview_issues").max_height(100.).show(ui,|ui|{
                         for issue in &self.prepared.issues{ui.colored_label(Color32::YELLOW,issue);}
@@ -154,7 +157,14 @@ impl Preview{
     fn paint_depth(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
-        let packet=crate::depth_preview::packet(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|path.and_then(|n|self.textures.get(n)).or(self.fallback.as_ref()).map(|t|t.id()));
+        let packet=crate::depth_preview::packet(mesh,center,diameter,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
+            use crate::depth_preview::AlphaMode;
+            if let Some((name,t))=path.and_then(|n|self.textures.get(n).map(|t|(n,t))){
+                let mode=self.alpha_modes.get(name).copied().unwrap_or(AlphaMode::Opaque);
+                return Some((t.id(),if self.blend_alpha{mode}else{AlphaMode::Cutout}));
+            }
+            self.fallback.as_ref().map(|t|(t.id(),AlphaMode::Opaque))
+        });
         self.depth.paint(painter,rect,packet,self.wireframe);
     }
     fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
