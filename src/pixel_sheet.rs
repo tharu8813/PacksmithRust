@@ -262,7 +262,7 @@ fn encode_frame(im:&RgbaImage)->AnyResult<Vec<u8>>{
     image::DynamicImage::ImageRgba8(im.clone()).write_to(&mut out,image::ImageFormat::Png)?;
     Ok(out.into_inner())
 }
-fn export_frame(project:&Path,path:&Path,im:&RgbaImage)->AnyResult<()>{
+pub(super) fn export_frame(project:&Path,path:&Path,im:&RgbaImage)->AnyResult<()>{
     // Export is never allowed to replace an existing file or write into the project.
     // Canonicalize parent before creating the temporary file, including junctions.
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;

@@ -19,6 +19,8 @@ mod pixel_effects;
 mod pixel_filters;
 #[path="pixel_quantize.rs"]
 mod pixel_quantize;
+#[path="pixel_pbr.rs"]
+mod pixel_pbr;
 #[path="pixel_sheet.rs"]
 mod pixel_sheet;
 #[path="pixel_sheet_structure.rs"]
@@ -92,14 +94,14 @@ fn trim(history:&mut Vec<Stack>){
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,filters:pixel_filters::Filters,quantize:pixel_quantize::Quantize,sheet:pixel_sheet::Sheet,structural_history:pixel_sheet_structure::History,batch:pixel_sheet_structure::BatchControl,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,filters:pixel_filters::Filters,quantize:pixel_quantize::Quantize,sheet:pixel_sheet::Sheet,structural_history:pixel_sheet_structure::History,batch:pixel_sheet_structure::BatchControl,pbr:pixel_pbr::Pbr,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default(),pbr:Default::default()}
     }
-    pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
+    pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;self.pbr.invalidate();}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
     pub fn layer_dirty(&self)->bool{self.stack.revision!=self.saved_revision}
     pub fn has_editable_layers(&self)->bool{
@@ -109,7 +111,7 @@ impl Pixel{
         self.shape=None;self.selection.cancel_gesture();self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
         self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
     }
-    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;self.sheet.invalidate();}
+    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;self.sheet.invalidate();self.pbr.invalidate();}
     fn restore(&mut self,redo:bool)->bool{
         let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
         let Some(stack)=from.pop()else{return false;};

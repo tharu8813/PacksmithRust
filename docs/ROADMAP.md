@@ -69,13 +69,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #49, Windows CI passed): individual frame PNG import/export with explicit resize, preview and undo. See docs/ANIMATION_FRAME_IO.md.
 - Merged (PR #50, Windows CI passed): multi-PNG sheet assembly with explicit order, frame dimensions/timing and paired structural history. See docs/ANIMATION_BATCH.md.
 - Merged (PR #51, Windows CI passed): bounded frame ZIP batch export in physical or playback order with timing manifest. See docs/ANIMATION_BATCH_EXPORT.md.
-- Source implemented (CI pending): paginated physical-slot thumbnail navigation, source/target selection and live cache invalidation. See docs/ANIMATION_THUMBNAILS.md.
-- Planned: PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #52, Windows CI passed): paginated physical-slot thumbnail navigation, source/target selection and live cache invalidation. See docs/ANIMATION_THUMBNAILS.md.
+- Source implemented (CI pending): bounded generic PBR height/normal map generator, preview and safe external PNG export. See docs/PBR_MAPS.md.
+- Planned: shader-pack-specific channel packing, companion file management and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #51)
+## Initial regression tests (Windows CI passed through PR #52)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
