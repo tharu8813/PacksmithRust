@@ -10,11 +10,11 @@ const MAX_TEXTURES:usize=64;
 const MAX_TEXTURE_BYTES:usize=64*1024*1024;
 #[derive(Default)]
 pub struct Inputs{
-    models:BTreeMap<String,Value>,
-    textures:BTreeMap<String,image::RgbaImage>,
+    pub(crate) models:BTreeMap<String,Value>,
+    pub(crate) textures:BTreeMap<String,image::RgbaImage>,
     model_bytes:usize,
     texture_bytes:usize,
-    omitted:usize,
+    pub(crate) omitted:usize,
 }
 impl Inputs{
     pub fn add_model(&mut self,name:&str,value:&Value){

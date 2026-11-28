@@ -1,4 +1,4 @@
-//! Read-only blockstate rule inspector. No game registry or composite rendering.
+//! Blockstate rule inspector and bounded composite preview planning.
 use crate::catalog::Entry;
 use eframe::egui::{self,Color32};
 use serde_json::Value;
@@ -144,7 +144,41 @@ fn describe(c:&Condition)->String{
         }
     }
 }
-pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>){
+#[derive(Clone,Debug)]
+pub struct Part{pub path:String,pub x:u64,pub y:u64,pub uvlock:bool}
+#[derive(Clone,Debug)]
+pub struct Plan{pub source:String,pub state:State,pub seed:u64,pub parts:Vec<Part>}
+const MAX_PARTS:usize=32;
+fn sample(seed:u64,rule:usize)->u64{
+    // Stable preview-specific SplitMix64, not Minecraft position-seeded random.
+    let mut x=seed.wrapping_add((rule as u64).wrapping_mul(0x9e3779b97f4a7c15)).wrapping_add(0x9e3779b97f4a7c15);
+    x=(x^(x>>30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x=(x^(x>>27)).wrapping_mul(0x94d049bb133111eb);
+    x^(x>>31)
+}
+fn plan(name:&str,a:&Analysis,state:&State,seed:u64)->anyhow::Result<Plan>{
+    use anyhow::bail;
+    if a.truncated||!a.issues.is_empty(){bail!("Resolve invalid/truncated blockstate rules first");}
+    let mut parts=Vec::new();let mut variants=0;
+    for (i,r) in a.rules.iter().enumerate(){
+        match r.condition.matches(state){
+            None=>bail!("Set all required state properties before preview"),
+            Some(false)=>continue,
+            Some(true)=>{}
+        }
+        if r.kind==Kind::Variant{variants+=1;if variants>1{bail!("Multiple variants match");}}
+        if parts.len()>=MAX_PARTS{bail!("Preview supports at most 32 matched parts");}
+        let total=r.choices.iter().map(|c|c.weight).sum::<u64>();
+        if total==0{bail!("No weighted model choice");}
+        let mut ticket=sample(seed,i)%total;
+        let c=r.choices.iter().find(|c|{if ticket<c.weight{true}else{ticket-=c.weight;false}}).ok_or_else(||anyhow::anyhow!("Invalid weight"))?;
+        parts.push(Part{path:c.target.clone().ok_or_else(||anyhow::anyhow!("Invalid model target"))?,x:c.x,y:c.y,uvlock:c.uvlock});
+    }
+    if a.rules.iter().any(|r|r.kind==Kind::Variant)&&variants!=1{bail!("No variant matches");}
+    if parts.is_empty(){bail!("No matching model parts");}
+    Ok(Plan{source:name.into(),state:state.clone(),seed,parts})
+}
+pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>,composite:&mut Option<Plan>){
     egui::CollapsingHeader::new("블록 상태 분석").default_open(true).show(ui,|ui|{
         let a=analyze(root);
         ui.weak("현재 JSON 기준 · 게임 레지스트리가 아닌 파일에서 추론한 상태입니다.");
@@ -181,6 +215,20 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         ui.label(format!("조건 일치 {matched}개 · 미확정 {uncertain}개"));
         if variants>1{ui.colored_label(Color32::YELLOW,"여러 variant 일치 · 상태 정의를 확인하세요.");}
         if a.truncated{ui.colored_label(Color32::YELLOW,"분석 한도 도달 · 결과는 일부만 표시됩니다.");}
+        let seed_id=ui.id().with((name,"preview_seed"));
+        let mut seed=ui.ctx().data_mut(|d|d.get_temp::<u64>(seed_id)).unwrap_or(0);
+        ui.horizontal_wrapped(|ui|{
+            ui.label("미리보기 시드");ui.add(egui::DragValue::new(&mut seed).speed(1.));
+            if ui.button("다른 후보").clicked(){seed=seed.wrapping_add(1);}
+        });
+        ui.ctx().data_mut(|d|d.insert_temp(seed_id,seed));
+        let planned=plan(name,&a,&state,seed);
+        if let Err(e)=&planned{ui.weak(e.to_string());}
+        if let Ok(p)=planned{
+            ui.label(format!("합성 대상 {}개",p.parts.len()));
+            if p.parts.iter().any(|p|p.uvlock){ui.colored_label(Color32::YELLOW,"UV Lock 보정은 아직 지원하지 않습니다.");}
+            if ui.button("현재 블록 상태 3D 미리보기").clicked(){*composite=Some(p);}
+        }
         let filter_id=ui.id().with((name,"matched_only"));
         let mut only=ui.ctx().data_mut(|d|d.get_temp::<bool>(filter_id)).unwrap_or(false);
         ui.checkbox(&mut only,"불일치 규칙 숨기기");
@@ -221,7 +269,7 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         if !a.issues.is_empty(){ui.collapsing(format!("진단 {}건",a.issues.len()),|ui|{
             egui::ScrollArea::vertical().id_salt((name,"state_issues")).max_height(90.).show(ui,|ui|{for issue in &a.issues{ui.colored_label(Color32::YELLOW,issue);}});
         });}
-        ui.weak("3D 작업 공간은 원본 모델을 엽니다. 상태 회전/UV lock, 가중치 랜덤 선택, multipart 합성은 아직 적용되지 않습니다.");
+        ui.weak("3D 작업 공간은 원본 모델을 엽니다. 블록 상태 미리보기는 선택된 상태의 읽기 전용 스냅샷입니다.");
     });
 }
 #[cfg(test)]
@@ -261,5 +309,23 @@ mod tests{
         assert!(a.truncated);assert_eq!(a.rules[0].choices.len(),MAX_CHOICES);
         let mut deep=json!({"a":"b"});for _ in 0..MAX_DEPTH{deep=json!({"AND":[deep]});}
         let mut budget=MAX_CONDITION_NODES;assert!(!valid_condition(&multipart(&deep,0,&mut budget)));
+    }
+
+    #[test]fn composite_plan_is_seeded_and_combines_matching_parts(){
+        let a=analyze(&json!({"multipart":[{"apply":[{"model":"block/a","weight":3},{"model":"block/b"}]},{"when":{"north":"true"},"apply":{"model":"block/side","y":90,"uvlock":true}}]}));
+        let s=state(&[("north","true")]);
+        let p=plan("test",&a,&s,7).unwrap();let q=plan("test",&a,&s,7).unwrap();
+        assert_eq!(p.parts.len(),2);assert_eq!(p.parts[0].path,q.parts[0].path);
+        assert_eq!(p.parts[1].y,90);assert!(p.parts[1].uvlock);
+        assert!(plan("test",&a,&State::new(),0).is_err());
+        let mut counts=[0;2];for seed in 0..1000{
+            let p=plan("test",&a,&s,seed).unwrap();counts[if p.parts[0].path.ends_with("/a.json"){0}else{1}]+=1;
+        }
+        assert!(counts[0]>650&&counts[0]<850);
+    }
+    #[test]fn rejects_ambiguous_and_incomplete_variants(){
+        let a=analyze(&json!({"variants":{"":{"model":"block/a"},"facing=north":{"model":"block/b"}}}));
+        assert!(plan("test",&a,&state(&[("facing","north")]),0).is_err());
+        assert!(plan("test",&a,&State::new(),0).is_err());
     }
 }
