@@ -95,14 +95,16 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #75, Windows and Mesa GL CI passed): bounded waveform zoom/pan, frame-aligned drag selection and selection-to-loop controls. See docs/SOUND_WAVEFORM_SELECTION.md.
 - Merged (PR #76, Windows and Mesa GL CI passed): separate bounded PCM draft, asynchronous trim/delete/silence/gain/normalize/fade, undo/redo, edited playback and dirty guards. See docs/SOUND_PCM_EDIT.md.
 - Merged (PR #77, Windows and Mesa GL PR CI passed): native bounded Vorbis encoding, independent decode verification and guarded normal project save. See docs/SOUND_OGG_SAVE.md.
-- Source implemented (CI pending): sounds.json event and sound-entry editor with resource picker, typed properties, direct OGG navigation and catalog diagnostics. See docs/SOUND_EVENT_EDITOR.md.
-- Source implemented (CI pending): bounded recursive sound event resolution and weighted audition with volume/pitch multipliers, cycle/missing resource guards and tab lifecycle. See docs/SOUND_EVENT_PREVIEW.md.
-- Planned: Windows hardware GUI integration, measured performance; cross-session draft recovery, layered-pack event semantics and integration validation; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #78, Windows and Mesa GL CI passed): sounds.json event and sound-entry editor with resource picker, typed properties, direct OGG navigation and catalog diagnostics. See docs/SOUND_EVENT_EDITOR.md.
+- Merged (PR #79, Windows and Mesa GL CI passed): bounded recursive sound event resolution and weighted audition with volume/pitch multipliers, cycle/missing resource guards and tab lifecycle. See docs/SOUND_EVENT_PREVIEW.md.
+- Source implemented (CI pending): explicit project-local lossless PCM checkpoints with source binding, checksum, bounded restore and atomic publication. See docs/SOUND_DRAFT_RECOVERY.md.
+- Source implemented (CI pending, PR #80 follow-up): opt-in debounced automatic checkpoint, separate manual/auto recovery and confirmed current-source deletion.
+- Planned: Windows hardware GUI integration, measured performance; layered-pack event semantics and integration validation, historical checkpoint management; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #77)
+## Initial regression tests (Windows CI passed through PR #79)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

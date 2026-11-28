@@ -1,9 +1,9 @@
 //! Bounded Ogg Vorbis inspection and explicit audio playback.
 use anyhow::{bail,Context,Result};
-use eframe::egui::{self,Color32,Pos2,Stroke,Vec2};
+use eframe::egui::{self,Color32,Pos2,Stroke,Vec2,Ui};
 use rodio::{OutputStream,OutputStreamHandle,Sink,Source};
 use lewton::inside_ogg::OggStreamReader;
-use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::Duration};
+use std::{io::Cursor,sync::{Arc,mpsc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 const MAX_INPUT:usize=32*1024*1024;
 const MAX_SAMPLES:u64=24_000_000;
 const MAX_PACKETS:usize=1_000_000;
@@ -372,6 +372,89 @@ fn encode_snapshot(s:&Snapshot,quality:u32,cancel:&AtomicBool)->Result<Encoded>{
     Ok(Encoded{bytes,analysis,revision:s.revision,quality})
 }
 struct EncodePending{rx:mpsc::Receiver<Result<Encoded>>,cancel:Arc<AtomicBool>}
+// Recovery snapshots are project-private, source-bound, checksummed PCM.
+// Stream in small blocks rather than allocating a second entire PCM buffer.
+const RECOVERY_MAGIC:&[u8;8]=b"PSPCM001";
+const RECOVERY_HEADER:usize=8+20+4+2+8;
+fn source_hash(bytes:&[u8])->[u8;20]{
+    use sha1::{Sha1,Digest};
+    Sha1::digest(bytes).into()
+}
+fn write_recovery(path:&std::path::Path,source:[u8;20],s:&Snapshot,overwrite:bool,cancel:&AtomicBool)->Result<()>{
+    use std::io::Write;use sha1::{Sha1,Digest};
+    let ch=s.analysis.wave.channels;let frames=s.analysis.wave.frames;let rate=s.analysis.rate;
+    if !(1..=2).contains(&ch)||!(1..=192_000).contains(&rate)||frames==0||frames.checked_mul(ch as u64)!=Some(s.pcm.len()as u64)||s.pcm.len()as u64>MAX_SAMPLES{bail!("Invalid recovery PCM");}
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    let parent=path.parent().context("Missing recovery parent")?;
+    std::fs::create_dir_all(parent)?;
+    let mut file=tempfile::NamedTempFile::new_in(parent)?;
+    let mut header=Vec::with_capacity(RECOVERY_HEADER);
+    header.extend_from_slice(RECOVERY_MAGIC);header.extend_from_slice(&source);header.extend_from_slice(&rate.to_le_bytes());header.extend_from_slice(&(ch as u16).to_le_bytes());header.extend_from_slice(&frames.to_le_bytes());
+    let mut hash=Sha1::new();hash.update(&header);file.write_all(&header)?;
+    let mut block=Vec::with_capacity(8192);
+    for samples in s.pcm.chunks(4096){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        block.clear();for v in samples{block.extend_from_slice(&v.to_le_bytes());}
+        hash.update(&block);file.write_all(&block)?;
+    }
+    file.write_all(&hash.finalize())?;file.as_file().sync_all()?;
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    if overwrite{file.persist(path)?;}else{file.persist_noclobber(path)?;}
+    Ok(())
+}
+fn read_recovery(path:&std::path::Path,source:[u8;20],cancel:&AtomicBool)->Result<Snapshot>{
+    use std::io::Read;use sha1::{Sha1,Digest};
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    let mut file=std::fs::File::open(path)?;
+    let meta=file.metadata()?;
+    if !meta.is_file()||meta.len()>RECOVERY_HEADER as u64+MAX_SAMPLES*2+20{bail!("Recovery file exceeds limit");}
+    let mut header=[0u8;RECOVERY_HEADER];file.read_exact(&mut header)?;
+    if &header[..8]!=RECOVERY_MAGIC||header[8..28]!=source{bail!("Recovery source mismatch or unsupported version");}
+    let rate=u32::from_le_bytes(header[28..32].try_into().unwrap());
+    let ch=u16::from_le_bytes(header[32..34].try_into().unwrap())as usize;
+    let frames=u64::from_le_bytes(header[34..42].try_into().unwrap());
+    if !(1..=2).contains(&ch)||!(1..=192_000).contains(&rate)||frames==0{bail!("Invalid recovery format");}
+    let count=frames.checked_mul(ch as u64).filter(|n|*n<=MAX_SAMPLES).context("Recovery sample limit exceeded")?;
+    if meta.len()!=RECOVERY_HEADER as u64+count*2+20{bail!("Recovery length mismatch");}
+    let mut pcm=Vec::new();pcm.try_reserve_exact(count as usize).context("Recovery PCM allocation failed")?;
+    let mut hash=Sha1::new();hash.update(header);let mut wave=Wave::new(ch)?;
+    let mut block=[0u8;8192];let mut remain=count as usize;
+    while remain>0{
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        let n=remain.min(4096);file.read_exact(&mut block[..n*2])?;hash.update(&block[..n*2]);
+        let start=pcm.len();for b in block[..n*2].chunks_exact(2){pcm.push(i16::from_le_bytes([b[0],b[1]]));}
+        wave.push(&pcm[start..],cancel)?;remain-=n;
+    }
+    let mut expected=[0u8;20];file.read_exact(&mut expected)?;
+    let actual:[u8;20]=hash.finalize().into();
+    let mut trailing=[0u8;1];if actual!=expected||file.read(&mut trailing)?!=0{bail!("Recovery checksum or length mismatch");}
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    Ok(Snapshot{pcm:Arc::new(pcm),analysis:Analysis{rate,wave:wave.finish()},revision:1})
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RecoveryAction{SaveManual,SaveAuto,RestoreManual,RestoreAuto,DeleteManual,DeleteAuto}
+impl RecoveryAction{
+    fn automatic(self)->bool{matches!(self,Self::SaveAuto|Self::RestoreAuto|Self::DeleteAuto)}
+    fn restore(self)->bool{matches!(self,Self::RestoreManual|Self::RestoreAuto)}
+    fn save(self)->bool{matches!(self,Self::SaveManual|Self::SaveAuto)}
+}
+const AUTO_DELAY:Duration=Duration::from_secs(5);
+#[derive(Default)]
+struct AutoCheckpoint{enabled:bool,observed:Option<(u64,Instant)>,attempted:bool}
+impl AutoCheckpoint{
+    fn observe(&mut self,revision:Option<u64>,now:Instant)->bool{
+        let revision=revision.filter(|r|*r!=0);
+        if !self.enabled||revision.is_none(){self.observed=None;self.attempted=false;return false;}
+        let revision=revision.unwrap();
+        if self.observed.is_none_or(|(r,_)|r!=revision){
+            self.observed=Some((revision,now));self.attempted=false;
+        }
+        !self.attempted&&self.observed.is_some_and(|(_,t)|now.saturating_duration_since(t)>=AUTO_DELAY)
+    }
+    fn reset(&mut self){self.observed=None;self.attempted=false;}
+}
+enum RecoveryResult{Saved(bool),Restored(Snapshot),Deleted(bool)}
+struct RecoveryPending{rx:mpsc::Receiver<Result<RecoveryResult>>,cancel:Arc<AtomicBool>,lease:Option<DraftLease>}
 struct EditPending{rx:mpsc::Receiver<Result<Option<Snapshot>>>,cancel:Arc<AtomicBool>}
 type DecodeResult=Result<(Analysis,Vec<i16>)>;
 struct Pending{rx:mpsc::Receiver<DecodeResult>,cancel:Arc<AtomicBool>,playback:bool,editing:Option<DraftLease>}
@@ -381,18 +464,20 @@ pub struct Preview{
     view:WaveView,selected:Option<Range>,drag_anchor:Option<(usize,u64)>,
     draft:Option<Draft>,edit_pending:Option<EditPending>,gain:u32,confirm_discard:bool,
     encode_pending:Option<EncodePending>,encoded:Option<Encoded>,quality:u32,confirm_encode:bool,
+    recovery:Option<RecoveryPending>,recovery_notice:Option<String>,confirm_checkpoint:bool,source_fingerprint:Option<[u8;20]>,
+    auto_checkpoint:AutoCheckpoint,confirm_delete_checkpoint:bool,
 }
 impl Default for Preview{
-    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false,encode_pending:None,encoded:None,quality:5,confirm_encode:false}}
+    fn default()->Self{Self{result:None,error:None,pending:None,playback:None,volume:50,position:0.,loop_mode:LoopMode::Off,region:None,view:Default::default(),selected:None,drag_anchor:None,draft:None,edit_pending:None,gain:100,confirm_discard:false,encode_pending:None,encoded:None,quality:5,confirm_encode:false,recovery:None,recovery_notice:None,confirm_checkpoint:false,source_fingerprint:None,auto_checkpoint:Default::default(),confirm_delete_checkpoint:false}}
 }
-impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.encode_pending{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
+impl Drop for Preview{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.edit_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.encode_pending{p.cancel.store(true,Ordering::Relaxed);}if let Some(p)=&self.recovery{p.cancel.store(true,Ordering::Relaxed);}self.stop_playback();}}
 impl Preview{
     pub fn stop_playback(&mut self){
         self.playback=None;self.position=0.;self.drag_anchor=None;
-        if let Some(p)=&self.pending{if p.playback{p.cancel.store(true,Ordering::Relaxed);}}
+        if self.pending.as_ref().is_some_and(|p|p.playback){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}}
     }
-    pub fn draft_dirty(&self)->bool{self.edit_pending.is_some()||self.encode_pending.is_some()||self.draft.as_ref().is_some_and(|d|d.current.revision!=0)}
-    fn busy(&self)->bool{self.pending.is_some()||self.edit_pending.is_some()||self.encode_pending.is_some()}
+    pub fn draft_dirty(&self)->bool{self.edit_pending.is_some()||self.encode_pending.is_some()||self.recovery.is_some()||self.draft.as_ref().is_some_and(|d|d.current.revision!=0)}
+    fn busy(&self)->bool{self.pending.is_some()||self.edit_pending.is_some()||self.encode_pending.is_some()||self.recovery.is_some()}
     fn start(&mut self,bytes:&[u8],ctx:&egui::Context,playback:bool,editing:bool){
         if self.busy()||self.draft.is_some(){return;}
         if bytes.len()>MAX_INPUT{self.error=Some("OGG 분석 한도: 32 MiB".into());return;}
@@ -509,7 +594,57 @@ impl Preview{
         if self.encoded_for_save().is_ok_and(|encoded|encoded==bytes){
             let e=self.encoded.take().unwrap();
             self.reset_edit_view();self.draft=None;self.result=Some(e.analysis);
-            self.confirm_encode=false;self.confirm_discard=false;self.error=None;
+            self.confirm_encode=false;self.confirm_discard=false;self.error=None;self.source_fingerprint=None;self.recovery_notice=None;self.confirm_checkpoint=false;self.auto_checkpoint.reset();self.confirm_delete_checkpoint=false;
+        }
+    }
+    fn start_recovery(&mut self,ui:&Ui,project:&crate::core::Project,name:&str,bytes:&[u8],action:RecoveryAction)->Result<()>{
+        if self.busy(){bail!("Audio worker is busy");}
+        if bytes.len()>MAX_INPUT{bail!("Source OGG exceeds size limit");}
+        let path=project.sound_draft_path(name,bytes,action.automatic())?;
+        let fingerprint=source_hash(bytes);
+        let snapshot=if action.restore(){
+            if self.draft.is_some(){bail!("Discard current draft before restoring");}None
+        }else if action.save(){Some(self.draft.as_ref().filter(|d|d.current.revision!=0).context("No changed PCM draft")?.current.clone())}else{None};
+        let lease=Lease::acquire().context("Other audio work is active")?;
+        let draft_lease=if action.restore(){Some(DraftLease::acquire().context("Another audio draft is active")?)}else{None};
+        let overwrite=action==RecoveryAction::SaveAuto||self.confirm_checkpoint;
+        if action.restore(){self.stop_playback();}
+        self.recovery_notice=None;self.error=None;
+        if action==RecoveryAction::SaveManual{self.confirm_checkpoint=false;}
+        if !action.save()&&!action.restore(){self.confirm_delete_checkpoint=false;}
+        let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();let ctx=ui.ctx().clone();
+        std::thread::Builder::new().name("sound-draft-recovery".into()).spawn(move||{
+            let result=if let Some(s)=snapshot{
+                write_recovery(&path,fingerprint,&s,overwrite,&cancel).map(|_|RecoveryResult::Saved(action.automatic()))
+            }else if action.restore(){
+                read_recovery(&path,fingerprint,&cancel).map(RecoveryResult::Restored)
+            }else{
+                (||->Result<RecoveryResult>{
+                    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                    match std::fs::remove_file(&path){
+                        Ok(())=>{},Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into()),
+                    }
+                    Ok(RecoveryResult::Deleted(action.automatic()))
+                })()
+            };let _=tx.send(result);drop(lease);ctx.request_repaint();
+        })?;
+        self.recovery=Some(RecoveryPending{rx,cancel:flag,lease:draft_lease});Ok(())
+    }
+    fn poll_recovery(&mut self){
+        let Some(p)=&self.recovery else{return;};
+        let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Recovery worker stopped"))};
+        let p=self.recovery.take().unwrap();
+        if p.cancel.load(Ordering::Relaxed){return;}
+        match result{
+            Ok(RecoveryResult::Saved(auto))=>{self.recovery_notice=Some(if auto{"자동 PCM 체크포인트 저장 완료"}else{"수동 PCM 체크포인트 저장 완료"}.into());},
+            Ok(RecoveryResult::Deleted(auto))=>{self.recovery_notice=Some(if auto{"자동 체크포인트 삭제 완료"}else{"수동 체크포인트 삭제 완료"}.into());},
+            Ok(RecoveryResult::Restored(s))=>{
+                if let Some(lease)=p.lease{
+                    self.draft=Some(Draft{current:s,undo:vec![],redo:vec![],next_revision:2,_lease:lease});
+                    self.sync_draft();self.recovery_notice=Some("PCM 체크포인트 복원 완료 · 이전 실행 취소 기록은 복원되지 않습니다.".into());
+                }
+            },
+            Err(e)=>self.error=Some(format!("{e:#}")),
         }
     }
     fn range_for(&self,a:&Analysis)->(Range,bool){
@@ -533,8 +668,8 @@ impl Preview{
         }
         self.position=frame as f64/a.rate as f64;
     }
-    pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8]){
-        self.poll();self.poll_edit();self.poll_encode();
+    pub fn show(&mut self,ui:&mut egui::Ui,bytes:&[u8],project:&crate::core::Project,name:&str){
+        self.poll();self.poll_edit();self.poll_encode();self.poll_recovery();
         if let Some(p)=&self.playback{
             self.position=p.position();
             if p.sink.empty(){
@@ -717,7 +852,7 @@ impl Preview{
                     });
                 });
             });
-            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.encoded=None;self.confirm_discard=false;self.confirm_encode=false;}
+            if history==2{self.reset_edit_view();self.draft=None;self.result=None;self.encoded=None;self.confirm_discard=false;self.confirm_encode=false;self.auto_checkpoint.reset();}
             else if history!=0{
                 if let Some(d)=&mut self.draft{if history<0{d.undo();}else{d.redo();}}
                 self.sync_draft();
@@ -737,6 +872,40 @@ impl Preview{
                     ui.strong("Ctrl+S 또는 상단 저장 버튼으로 프로젝트에 반영하세요.");
                 }
             }
+        }
+        ui.separator();ui.strong("PCM 복구 체크포인트");
+        ui.weak("수동/자동 복구본은 별도 저장됩니다. 리소스팩에는 포함되지 않습니다.");
+        if bytes.len()<=MAX_INPUT{
+            let fingerprint=*self.source_fingerprint.get_or_insert_with(||source_hash(bytes));
+            let mut action=None;
+            let busy=self.busy();let has_draft=self.draft.is_some();let revision=self.draft.as_ref().map(|d|d.current.revision);
+            let dirty=revision.is_some_and(|r|r!=0);
+            ui.add_enabled_ui(!busy,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    if ui.add_enabled(dirty,egui::Button::new("수동 저장")).clicked(){action=Some(RecoveryAction::SaveManual);}
+                    if ui.add_enabled(!has_draft,egui::Button::new("수동 복원")).clicked(){action=Some(RecoveryAction::RestoreManual);}
+                    if ui.add_enabled(!has_draft,egui::Button::new("자동 복원")).clicked(){action=Some(RecoveryAction::RestoreAuto);}
+                    ui.checkbox(&mut self.confirm_checkpoint,"수동 복구본 덮어쓰기 허용");
+                });
+                if ui.checkbox(&mut self.auto_checkpoint.enabled,"이 탭 자동 체크포인트 (5초 후, 기존 자동 복구본 교체)").changed(){self.auto_checkpoint.reset();}
+                ui.collapsing("복구본 정리",|ui|{
+                    ui.checkbox(&mut self.confirm_delete_checkpoint,"현재 원본에 연결된 복구본 삭제 확인");
+                    ui.horizontal_wrapped(|ui|{
+                        if ui.add_enabled(self.confirm_delete_checkpoint,egui::Button::new("수동 복구본 삭제")).clicked(){action=Some(RecoveryAction::DeleteManual);}
+                        if ui.add_enabled(self.confirm_delete_checkpoint,egui::Button::new("자동 복구본 삭제")).clicked(){action=Some(RecoveryAction::DeleteAuto);self.auto_checkpoint.enabled=false;self.auto_checkpoint.reset();}
+                    });
+                });
+            });
+            let due=self.auto_checkpoint.observe(revision,Instant::now());
+            if action.is_none()&&!busy&&due&&!WORKER.load(Ordering::Acquire){action=Some(RecoveryAction::SaveAuto);}
+            if let Some(action)=action{
+                if action==RecoveryAction::SaveAuto{self.auto_checkpoint.attempted=true;}
+                if let Err(e)=self.start_recovery(ui,project,name,bytes,action){self.error=Some(format!("{e:#}"));}
+            }
+            if self.auto_checkpoint.enabled&&dirty&&!self.auto_checkpoint.attempted{ui.ctx().request_repaint_after(Duration::from_millis(250));}
+            if let Some(n)=&self.recovery_notice{ui.label(n);}
+            if self.recovery.is_some(){ui.spinner();ui.label("체크포인트 처리 중");}
+            ui.weak(format!("원본 식별자 {:02x}{:02x}{:02x}{:02x} · 자동 저장은 활성 탭에서만 동작",fingerprint[0],fingerprint[1],fingerprint[2],fingerprint[3]));
         }
         ui.weak("클릭: 탐색 · 드래그: 구간 선택 · 편집 후 파형 재분석 · 저장 전 원본 OGG 유지");
     }
@@ -874,6 +1043,33 @@ mod tests{
         let s=fixture();assert!(encode_snapshot(&s,11,&AtomicBool::new(false)).is_err());
         assert!(encode_snapshot(&s,5,&AtomicBool::new(true)).is_err());
         let mut sink=BoundedOgg(vec![0;MAX_INPUT]);assert!(std::io::Write::write(&mut sink,&[1]).is_err());assert_eq!(sink.0.len(),MAX_INPUT);
+    }
+    #[test]fn auto_checkpoint_debounces_and_never_repeats_same_revision(){
+        let t=Instant::now();let mut a=AutoCheckpoint::default();
+        assert!(!a.observe(Some(1),t));a.enabled=true;
+        assert!(!a.observe(Some(1),t));assert!(!a.observe(Some(1),t+Duration::from_secs(4)));
+        assert!(a.observe(Some(1),t+AUTO_DELAY));a.attempted=true;
+        assert!(!a.observe(Some(1),t+Duration::from_secs(20)));
+        assert!(!a.observe(Some(2),t+Duration::from_secs(20)));
+        assert!(a.observe(Some(2),t+Duration::from_secs(25)));
+        assert!(!a.observe(Some(0),t+Duration::from_secs(26)));
+        assert!(!a.observe(Some(1),t+Duration::from_secs(27)));
+        assert!(RecoveryAction::SaveAuto.automatic());assert!(!RecoveryAction::SaveManual.automatic());
+    }
+    #[test]fn recovery_round_trip_source_and_checksum_guards(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("draft.pcm");let source=source_hash(b"source");let c=AtomicBool::new(false);let s=fixture();
+        write_recovery(&path,source,&s,false,&c).unwrap();
+        let restored=read_recovery(&path,source,&c).unwrap();assert_eq!(*restored.pcm,*s.pcm);assert_eq!(restored.analysis.rate,s.analysis.rate);assert_eq!(restored.analysis.wave.frames,s.analysis.wave.frames);assert_eq!(restored.revision,1);
+        assert!(read_recovery(&path,source_hash(b"other"),&c).is_err());assert!(write_recovery(&path,source,&s,false,&c).is_err());
+        let mut b=std::fs::read(&path).unwrap();b[RECOVERY_HEADER]^=1;std::fs::write(&path,b).unwrap();
+        assert!(read_recovery(&path,source,&c).is_err());write_recovery(&path,source,&s,true,&c).unwrap();assert!(read_recovery(&path,source,&c).is_ok());
+        assert!(read_recovery(&path,source,&AtomicBool::new(true)).is_err());
+    }
+    #[test]fn recovery_rejects_truncation_and_empty_or_oversized_headers(){
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("draft.pcm");let source=source_hash(b"source");let c=AtomicBool::new(false);
+        write_recovery(&path,source,&fixture(),false,&c).unwrap();
+        let b=std::fs::read(&path).unwrap();std::fs::write(&path,&b[..b.len()-1]).unwrap();assert!(read_recovery(&path,source,&c).is_err());
+        let mut b=b;b[34..42].copy_from_slice(&u64::MAX.to_le_bytes());std::fs::write(&path,b).unwrap();assert!(read_recovery(&path,source,&c).is_err());
     }
     #[test]fn sample_budget_checks_before_mutation(){
         let mut w=Wave::new(2).unwrap();w.frames=MAX_SAMPLES/2;

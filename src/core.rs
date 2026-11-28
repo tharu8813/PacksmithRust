@@ -186,6 +186,15 @@ impl Project {
         animation_pair::check_clear(&self.dir)?;
         Ok(joined(&self.pack(),name)?.is_file())
     }
+    pub fn sound_draft_path(&self,name:&str,source:&[u8],automatic:bool)->Result<PathBuf>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        safe_path(name)?;
+        if !name.starts_with("assets/")||name.split('/').nth(2)!=Some("sounds")||!name.ends_with(".ogg"){bail!("Sound recovery requires an OGG resource");}
+        let key=format!("{:x}",Sha1::digest(name.as_bytes()));
+        let fingerprint=format!("{:x}",Sha1::digest(source));
+        let suffix=if automatic{"auto.pcm"}else{"pcm"};
+        joined(&self.dir,&format!(".packsmith-sound-drafts/{key}/{fingerprint}.{suffix}"))
+    }
     pub fn palette_path(&self)->Result<PathBuf>{
         check_import_backup(&self.dir)?;
         joined(&self.dir,".packsmith-palette.json")

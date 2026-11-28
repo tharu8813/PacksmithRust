@@ -414,7 +414,7 @@ Content::Pixel(pixel)=>{
     pbr_created=pixel.pbr_ui(ui,p,&n,saved,&open_names,meta,has_meta);
 },
 Content::Sound{bytes,preview}=>{
-    preview.show(ui,bytes);
+    preview.show(ui,bytes,p,&n);
     if ui.button("현재 저장된/교체된 OGG 내보내기 (PCM 초안 제외)").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name(n.rsplit('/').next().unwrap_or("sound.ogg")).save_file(){if let Err(e)=core::atomic(&path,bytes){self.error=Some(e.to_string());}}}
 },
 Content::Binary(b)=>{ui.label(format!("{} bytes",b.len()));ui.weak("이 리소스는 파일 교체 및 내보내기를 지원합니다.");if ui.button("원본/현재 파일 내보내기").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name(n.rsplit('/').next().unwrap_or("resource")).save_file(){if let Err(e)=core::atomic(&path,b){self.error=Some(e.to_string());}}}},
