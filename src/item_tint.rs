@@ -20,7 +20,7 @@ fn rgb(v:&Value)->Option<[u8;3]>{
 fn kind(v:&Value)->&str{let s=v["type"].as_str().unwrap_or("");s.strip_prefix("minecraft:").unwrap_or(s)}
 fn dynamic(t:&str)->bool{matches!(t,"dye"|"firework"|"grass"|"map_color"|"potion"|"team"|"custom_model_data")}
 fn key(path:&str,i:usize)->String{format!("{path}/tint/{i}")}
-fn hex(value:&str)->Option<[u8;3]>{
+pub(crate) fn hex(value:&str)->Option<[u8;3]>{
     if value.len()!=6||!value.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
     let n=u32::from_str_radix(value,16).ok()?;Some([(n>>16)as u8,(n>>8)as u8,n as u8])
 }

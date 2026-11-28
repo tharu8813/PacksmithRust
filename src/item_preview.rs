@@ -37,7 +37,7 @@ pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->R
         offset+=count;
     }
     if plan.context.is_some()&&!mesh.vertices.is_empty(){mesh.bounds=Some(([0.;3],[1.;3]));}
-    let mut prepared=viewport::prepare_with_overlays(project,&mesh,&inputs.textures,cancel)?;
+    let mut prepared=viewport::prepare_animated(project,&mesh,&inputs.textures,&inputs.models,cancel)?;
     if inputs.omitted>0{mesh.complete=false;prepared.add_issue(format!("{} unsaved inputs exceeded snapshot limits; saved files may be shown",inputs.omitted));}
     Ok(Output{plan,mesh,prepared})
 }
