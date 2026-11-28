@@ -1,0 +1,213 @@
+//! Interactive orthographic preview: CPU camera/projection and painter ordering,
+//! with textured triangles rasterized by the existing egui/Glow renderer.
+use crate::{core::Project,mesh::Mesh};
+use anyhow::{bail,Result};
+use eframe::egui::{self,Color32,ColorImage,Pos2,Rect,TextureHandle,TextureOptions,Vec2};
+use std::{collections::{BTreeMap,BTreeSet},path::Path,sync::atomic::{AtomicBool,Ordering}};
+
+const MAX_TEXTURES:usize=64;
+const MAX_SOURCE_SIDE:u32=4096;
+const MAX_SOURCE_BYTES:u64=32*1024*1024;
+const PREVIEW_SIDE:u32=512;
+const MAX_ISSUES:usize=64;
+
+#[derive(Default)]
+pub struct Prepared{
+    images:BTreeMap<String,ColorImage>,
+    issues:Vec<String>,
+}
+fn decode(path:&Path)->Result<ColorImage>{
+    if std::fs::metadata(path)?.len()>MAX_SOURCE_BYTES{bail!("PNG exceeds preview byte limit");}
+    let (w,h)=image::ImageReader::open(path)?.into_dimensions()?;
+    if w==0||h==0||w>MAX_SOURCE_SIDE||h>MAX_SOURCE_SIDE{bail!("PNG exceeds preview dimensions");}
+    let image=image::ImageReader::open(path)?.decode()?;
+    // Preserve pixel art and the source aspect ratio. Animation strips remain intact.
+    let rgba=if w.max(h)>PREVIEW_SIDE{
+        let scale=PREVIEW_SIDE as f32/w.max(h) as f32;
+        image.resize_exact(((w as f32*scale).round()as u32).max(1),((h as f32*scale).round()as u32).max(1),
+            image::imageops::FilterType::Nearest).to_rgba8()
+    }else{image.to_rgba8()};
+    Ok(ColorImage::from_rgba_unmultiplied([rgba.width()as usize,rgba.height()as usize],rgba.as_raw()))
+}
+pub fn prepare(project:&Project,mesh:&Mesh,cancel:&AtomicBool)->Result<Prepared>{
+    let names:BTreeSet<_>=mesh.surfaces.iter().filter_map(|s|s.texture.as_ref()).collect();
+    let mut out=Prepared::default();
+    for (i,name) in names.into_iter().enumerate(){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled")}
+        if i>=MAX_TEXTURES{out.issues.push("Preview texture limit reached (64)".into());break;}
+        let decoded=project.local(name).ok_or_else(||anyhow::anyhow!("Texture not available locally")).and_then(|p|decode(&p));
+        match decoded{
+            Ok(image)=>{out.images.insert(name.clone(),image);}
+            Err(e)=>{if out.issues.len()<MAX_ISSUES{out.issues.push(format!("{name}: {e}"));}}
+        }
+    }
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled")}
+    Ok(out)
+}
+
+#[derive(Clone,Copy,Debug)]
+struct Camera{yaw:f32,pitch:f32,zoom:f32}
+impl Default for Camera{fn default()->Self{Self{yaw:35f32.to_radians(),pitch:25f32.to_radians(),zoom:1.}}}
+impl Camera{
+    // The camera is located in positive view Z; larger Z is nearer.
+    fn rotate(self,p:[f32;3])->[f32;3]{
+        let (sy,cy)=self.yaw.sin_cos();let(sp,cp)=self.pitch.sin_cos();
+        let x=p[0]*cy-p[2]*sy;let z=p[0]*sy+p[2]*cy;
+        [x,p[1]*cp-z*sp,p[1]*sp+z*cp]
+    }
+    fn orbit(&mut self,delta:Vec2){
+        self.yaw=(self.yaw-delta.x*0.012).rem_euclid(std::f32::consts::TAU);
+        self.pitch=(self.pitch+delta.y*0.012).clamp(-1.5,1.5);
+    }
+}
+fn framing(bounds:([f32;3],[f32;3]))->([f32;3],f32){
+    let (a,b)=bounds;
+    let center=std::array::from_fn(|i|(a[i]+b[i])*0.5);
+    let diameter=(0..3).map(|i|(b[i]-a[i]).powi(2)).sum::<f32>().sqrt().max(0.001);
+    (center,diameter)
+}
+#[derive(Default)]
+pub struct Preview{
+    pub open:bool,
+    camera:Camera,
+    wireframe:bool,
+    two_sided:bool,
+    unlit:bool,
+    prepared:Prepared,
+    textures:BTreeMap<String,TextureHandle>,
+    fallback:Option<TextureHandle>,
+}
+impl Preview{
+    pub fn clear(&mut self){*self=Self::default();}
+    pub fn set(&mut self,prepared:Prepared){
+        self.clear();self.prepared=prepared;self.open=true;
+    }
+    fn upload(&mut self,ctx:&egui::Context){
+        // Bound uploads per frame; request another frame for outstanding textures.
+        let keys:Vec<_>=self.prepared.images.keys().take(8).cloned().collect();
+        for key in keys{if let Some(image)=self.prepared.images.remove(&key){
+            let handle=ctx.load_texture(format!("preview/{key}"),image,TextureOptions::NEAREST);
+            self.textures.insert(key,handle);
+        }}
+        if !self.prepared.images.is_empty(){ctx.request_repaint();}
+        if self.fallback.is_none(){
+            self.fallback=Some(ctx.load_texture("preview/missing",
+                ColorImage::from_rgba_unmultiplied([2,2],&[255,0,255,255,0,0,0,255,0,0,0,255,255,0,255,255]),
+                TextureOptions::NEAREST));
+        }
+    }
+    pub fn show(&mut self,ctx:&egui::Context,name:&str,mesh:&Mesh,enabled:bool){
+        if !self.open{return;}
+        self.upload(ctx);
+        let mut open=self.open;
+        egui::Window::new("3D 모델 미리보기").id(egui::Id::new("model_viewport"))
+            .open(&mut open).default_size([620.,510.]).min_width(340.).resizable(true)
+            .show(ctx,|ui|{ui.add_enabled_ui(enabled,|ui|{
+                ui.weak(name);
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
+                    ui.checkbox(&mut self.wireframe,"와이어프레임");
+                    ui.checkbox(&mut self.two_sided,"양면");
+                    ui.checkbox(&mut self.unlit,"조명 끄기");
+                });
+                ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
+                ui.weak("드래그: 회전 / 휠: 확대 · 축소");
+                if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 모델: 기하 또는 텍스처 미해결");}
+                if !self.prepared.images.is_empty(){ui.label("텍스처 업로드 중…");}
+                let size=Vec2::new(ui.available_width().max(180.),(ui.available_height()-45.).clamp(240.,720.));
+                let (rect,response)=ui.allocate_exact_size(size,egui::Sense::drag());
+                if response.dragged_by(egui::PointerButton::Primary){
+                    self.camera.orbit(ui.input(|i|i.pointer.delta()));
+                    ctx.request_repaint();
+                }
+                if response.hovered(){
+                    let wheel=ui.input(|i|i.smooth_scroll_delta.y);
+                    self.camera.zoom=(self.camera.zoom*(wheel*0.002).exp()).clamp(0.3,4.);
+                }
+                let painter=ui.painter_at(rect);
+                painter.rect_filled(rect,4.,Color32::from_rgb(15,20,28));
+                if let Some(bounds)=mesh.bounds{self.paint(&painter,rect,mesh,bounds);}
+                else{painter.text(rect.center(),egui::Align2::CENTER_CENTER,"표시할 모델 기하가 없습니다.",egui::FontId::proportional(14.),Color32::LIGHT_GRAY);}
+                ui.weak("초기 미리보기 · 면 정렬 방식 / 게임 조명·반투명 정확도 미지원");
+                if !self.prepared.issues.is_empty(){ui.collapsing(format!("텍스처 안내 {}건",self.prepared.issues.len()),|ui|{
+                    egui::ScrollArea::vertical().id_salt("preview_issues").max_height(100.).show(ui,|ui|{
+                        for issue in &self.prepared.issues{ui.colored_label(Color32::YELLOW,issue);}
+                    });
+                });}
+            });});
+        self.open=open;
+    }
+    fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
+        let (center,diameter)=framing(bounds);
+        let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let mut projected=Vec::with_capacity(mesh.vertices.len());
+        for v in &mesh.vertices{
+            let p=self.camera.rotate(std::array::from_fn(|i|v.position[i]-center[i]));
+            projected.push((rect.center()+Vec2::new(p[0]*scale,-p[1]*scale),p[2]));
+        }
+        let mut surfaces=Vec::new();
+        for (i,s) in mesh.surfaces.iter().enumerate(){
+            let Some(indices)=mesh.indices.get(s.first_index..s.first_index+6)else{continue;};
+            if indices.iter().any(|&j|j as usize>=projected.len()){continue;}
+            let normal=self.camera.rotate(mesh.vertices[indices[0]as usize].normal);
+            if !self.two_sided&&normal[2]<=0.00001{continue;}
+            let depth=indices.iter().map(|&j|projected[j as usize].1).sum::<f32>()/6.;
+            surfaces.push((depth,i,normal));
+        }
+        // Far to near, stable tiebreaker for deterministic rendering.
+        surfaces.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_,i,normal) in surfaces{
+            let s=&mesh.surfaces[i];
+            let indices=&mesh.indices[s.first_index..s.first_index+6];
+            let tex=s.texture.as_ref().and_then(|n|self.textures.get(n)).or(self.fallback.as_ref());
+            let Some(tex)=tex else{continue;};
+            let intensity=if self.unlit||!s.shade{1.}else{(0.55+0.45*(normal[0]*0.3+normal[1]*0.7+normal[2]*0.6).abs()).clamp(0.,1.)};
+            let tint=Color32::from_gray((intensity*255.)as u8);
+            let mut draw=egui::Mesh::with_texture(tex.id());
+            for &index in indices{
+                let j=index as usize;
+                let uv=mesh.vertices[j].uv;
+                draw.vertices.push(egui::epaint::Vertex{pos:projected[j].0,uv:Pos2::new(uv[0].clamp(0.,1.),uv[1].clamp(0.,1.)),color:tint});
+            }
+            draw.indices.extend(0u32..6);
+            painter.add(egui::Shape::mesh(draw));
+            if self.wireframe{
+                for triangle in indices.chunks_exact(3){
+                    for k in 0..3{painter.line_segment([projected[triangle[k]as usize].0,projected[triangle[(k+1)%3]as usize].0],egui::Stroke::new(1.,Color32::from_white_alpha(145)));}
+                }
+            }
+        }
+        let origin=rect.left_bottom()+Vec2::new(26.,-26.);
+        for (axis,color,label) in [([1.,0.,0.],Color32::LIGHT_RED,"X"),([0.,1.,0.],Color32::LIGHT_GREEN,"Y"),([0.,0.,1.],Color32::LIGHT_BLUE,"Z")]{
+            let p=self.camera.rotate(axis);
+            let tip=origin+Vec2::new(p[0],-p[1])*19.;
+            painter.line_segment([origin,tip],egui::Stroke::new(2.,color));
+            painter.text(tip,egui::Align2::CENTER_CENTER,label,egui::FontId::monospace(10.),color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]fn framing_handles_offset_and_flat_models(){
+        let (c,d)=framing(([10.,2.,-3.],[12.,2.,1.]));
+        assert_eq!(c,[11.,2.,-1.]);assert!((d-20f32.sqrt()).abs()<1e-5);
+        assert!(framing(([0.;3],[0.;3])).1>0.);
+    }
+    #[test]fn orbit_is_bounded_and_rotation_preserves_length(){
+        let mut c=Camera::default();c.orbit(Vec2::new(10000.,10000.));
+        assert!(c.pitch<=1.5);assert!((0.0..std::f32::consts::TAU).contains(&c.yaw));
+        let r=c.rotate([1.,2.,3.]);assert!((r.iter().map(|x|x*x).sum::<f32>()-14.).abs()<1e-4);
+    }
+    #[test]fn preview_decode_preserves_aspect_and_alpha(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("test.png");
+        image::RgbaImage::from_pixel(1024,256,image::Rgba([20,40,60,128])).save(&path).unwrap();
+        let im=decode(&path).unwrap();assert_eq!(im.size,[512,128]);assert_eq!(im.pixels[0].a(),128);
+    }
+    #[test]fn invalid_and_large_texture_rejected(){
+        let t=tempfile::tempdir().unwrap();let p=t.path().join("test.png");
+        std::fs::write(&p,b"not png").unwrap();assert!(decode(&p).is_err());
+        image::RgbaImage::new(MAX_SOURCE_SIDE+1,1).save(&p).unwrap();assert!(decode(&p).is_err());
+    }
+}
