@@ -17,13 +17,13 @@ pub fn supported(model:&Resolved)->bool{
 fn check(cancel:&AtomicBool)->Result<()>{
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}Ok(())
 }
-fn read_png(path:&Path)->Result<RgbaImage>{
+pub(crate) fn read_png(path:&Path)->Result<RgbaImage>{
     if std::fs::metadata(path)?.len()>MAX_SOURCE_BYTES{bail!("Generated texture exceeds byte limit");}
     let(w,h)=image::ImageReader::open(path)?.into_dimensions()?;
     if w==0||h==0||w>MAX_SOURCE_SIDE||h>MAX_SOURCE_SIDE{bail!("Generated texture exceeds dimension limit");}
     Ok(image::ImageReader::open(path)?.decode()?.to_rgba8())
 }
-fn bounded(image:&RgbaImage)->Result<(RgbaImage,bool)>{
+pub(crate) fn bounded(image:&RgbaImage)->Result<(RgbaImage,bool)>{
     let(w,h)=image.dimensions();
     if w==0||h==0||w>MAX_SOURCE_SIDE||h>MAX_SOURCE_SIDE{bail!("Invalid source image dimensions");}
     if w.max(h)<=MAX_SIDE{return Ok((image.clone(),false));}
@@ -107,6 +107,9 @@ fn extrude(image:&RgbaImage,key:&str,cancel:&AtomicBool)->Result<Mesh>{
     Ok(mesh)
 }
 pub fn bake_preview(project:&Project,name:&str,model:&Resolved,overlays:&mut BTreeMap<String,RgbaImage>,cancel:&AtomicBool)->Result<Mesh>{
+    bake_tinted(project,name,model,overlays,&[],cancel)
+}
+pub fn bake_tinted(project:&Project,name:&str,model:&Resolved,overlays:&mut BTreeMap<String,RgbaImage>,colors:&[Option<[u8;3]>],cancel:&AtomicBool)->Result<Mesh>{
     if !supported(model){return mesh::bake(model,cancel);}
     let mut issues=Vec::new();let mut layers=Vec::new();
     for i in 0..MAX_LAYERS{
@@ -121,7 +124,8 @@ pub fn bake_preview(project:&Project,name:&str,model:&Resolved,overlays:&mut BTr
             project.local(path).context("Generated texture not available locally").and_then(|p|read_png(&p)).and_then(|image|bounded(&image))
         };
         match result{
-            Ok((image,scaled))=>{
+            Ok((mut image,scaled))=>{
+                if let Some(Some(rgb))=colors.get(i){crate::item_tint::multiply(&mut image,*rgb,cancel)?;}
                 if scaled{issues.push(format!("{key}: downsampled to 512px preview limit"));}
                 if project.local(&format!("{path}.mcmeta")).is_some(){issues.push(format!("{key}: animation metadata not interpreted; full image used"));}
                 layers.push(image);

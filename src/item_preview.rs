@@ -7,7 +7,7 @@ pub struct Output{pub plan:Plan,pub mesh:Mesh,pub prepared:viewport::Prepared}
 pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->Result<Output>{
     let mut mesh=Mesh{complete:true,..Default::default()};let mut offset=0;
     for issue in &plan.issues{mesh.issue(issue.clone());}
-    for path in &plan.paths{
+    for (index,path) in plan.paths.iter().enumerate(){
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         let value=match state_preview::load_model(project,path,&inputs){
             Ok(v)=>v,Err(e)=>{mesh.issue(format!("{path}: {e:#}"));continue;}
@@ -18,7 +18,15 @@ pub fn build(project:&Project,plan:Plan,mut inputs:Inputs,cancel:&AtomicBool)->R
         let count=if crate::generated_item::supported(&resolved){1}else{resolved.elements.len()};
         if offset+count>MAX_ELEMENTS{bail!("Composite element limit exceeded");}
         for issue in &resolved.issues{mesh.issue(format!("{path}: {issue}"));}
-        let mut part=crate::generated_item::bake_preview(project,path,&resolved,&mut inputs.textures,cancel)?;
+        let colors=plan.tints.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        let mut part=if crate::generated_item::supported(&resolved){
+            // Repeated leaves may use different colors even for the same model.
+            crate::generated_item::bake_tinted(project,&format!("{index}:{path}"),&resolved,&mut inputs.textures,colors,cancel)?
+        }else{
+            let mut mesh=crate::mesh::bake(&resolved,cancel)?;
+            crate::item_tint::apply_faces(project,&mut mesh,&mut inputs.textures,colors,cancel)?;
+            mesh
+        };
         if let Some(c)=plan.context{
             match display_edit::effective(&resolved,c){
                 Ok(t)=>part=display_edit::transform_mesh(&part,t,c),
