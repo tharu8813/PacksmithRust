@@ -6,6 +6,7 @@ use serde_json::{Value,json};
 const MAX_LOGICAL:u32=4096;
 const MAX_TARGET:u32=512;
 const MAX_SOURCE:u64=4*1024*1024;
+const MAX_METADATA:u64=64*1024;
 pub fn supported(name:&str)->bool{
     name.strip_prefix("assets/").and_then(|s|s.split_once('/')).is_some_and(|(ns,p)|!ns.is_empty()&&p.starts_with("textures/gui/sprites/")&&p.ends_with(".png.mcmeta"))
 }
@@ -69,7 +70,7 @@ fn apply(root:&mut Value,s:Scaling)->Result<()>{
 fn stretched(i:u32,dst:u32,src:u32)->u32{((i as u64*src as u64)/dst.max(1)as u64)as u32}
 fn axis(i:u32,dst:u32,src:u32,leading:u32,trailing:u32,stretch:bool)->u32{
     // For undersized targets retain outermost edge pixels and crop inner portions.
-    let a=leading.min(dst/2);let b=trailing.min(dst/2);
+    let (a,b)=if leading+trailing<=dst{(leading,trailing)}else{(leading.min(dst/2),trailing.min(dst/2))};
     if i<a{return i;}
     if i>=dst-b{return src-(dst-i);}
     let inner=src-leading-trailing;let offset=i-a;let span=dst-a-b;
@@ -88,6 +89,30 @@ pub(crate) fn render(source:&RgbaImage,s:Scaling,w:u32,h:u32)->Result<RgbaImage>
         };
         *p=*source.get_pixel(stretched(u,lw,sw).min(sw-1),stretched(v,lh,sh).min(sh-1));
     }Ok(out)
+}
+/// Shared static sprite sidecar policy.
+pub(crate) fn read_scaling<F:FnMut(&str,u64)->Result<Vec<u8>>>(name:&str,available:&std::collections::BTreeSet<String>,mut read:F)->Result<Scaling>{
+    let meta=format!("{name}.mcmeta");
+    if !supported(&meta){bail!("Not a GUI sprite");}
+    if !available.contains(&meta){return Ok(Scaling::default());}
+    let b=read(&meta,MAX_METADATA)?;
+    if b.len()as u64>MAX_METADATA{bail!("GUI metadata exceeds size limit");}
+    let v:Value=serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&b))?;
+    if v.get("animation").is_some(){bail!("Animated GUI sprite unsupported");}
+    parse(&v)
+}
+/// Scale full sprite before progress clipping; preserve native stretch pixels.
+pub(crate) fn scene_sprite(source:RgbaImage,s:Scaling,w:u32,h:u32)->Result<RgbaImage>{
+    validate(s)?;
+    let (sw,sh)=source.dimensions();
+    if sw==0||sh==0||sw as u64*sh as u64>MAX_SOURCE||w==0||h==0||w>MAX_TARGET||h>MAX_TARGET{bail!("Scene sprite size limit exceeded");}
+    if s.mode==Mode::Stretch{return Ok(source);}
+    let density=if sw%s.w==0&&sh%s.h==0&&sw/s.w==sh/s.h{(sw/s.w).max(1)}else{1};
+    let density=density.min(MAX_TARGET/w).min(MAX_TARGET/h).max(1);
+    if density==1{return render(&source,s,w,h);}
+    let mut scaled=s;scaled.w*=density;scaled.h*=density;for b in &mut scaled.b{*b*=density;}
+    if validate(scaled).is_err(){return render(&source,s,w,h);}
+    render(&source,scaled,w*density,h*density)
 }
 struct Draft{original:Value,settings:Scaling}
 #[derive(Default)]
@@ -184,6 +209,23 @@ mod tests{
         assert_eq!(n.get_pixel(0,0),im.get_pixel(0,0));assert_eq!(n.get_pixel(8,8),im.get_pixel(3,3));assert_eq!(n.get_pixel(3,3),im.get_pixel(1,1));
         let tiny=render(&im,s,2,2).unwrap();assert_eq!(tiny.get_pixel(1,1),im.get_pixel(3,3));
         s.stretch_inner=true;let n=render(&im,s,8,8).unwrap();assert_eq!(n.get_pixel(4,4),im.get_pixel(2,2));
+    }
+    #[test]fn scene_density_and_asymmetric_border(){
+        let im=RgbaImage::from_fn(8,8,|x,y|image::Rgba([x as u8,y as u8,0,255]));
+        assert_eq!(scene_sprite(im.clone(),Scaling::default(),4,4).unwrap(),im);
+        let s=Scaling{mode:Mode::Tile,w:4,h:4,b:[1;4],stretch_inner:false};
+        let out=scene_sprite(im.clone(),s,12,4).unwrap();
+        assert_eq!(out.dimensions(),(24,8));assert_eq!(out.get_pixel(8,3),im.get_pixel(0,3));
+        let s=Scaling{mode:Mode::Nine,w:4,h:4,b:[3,1,0,1],stretch_inner:true};
+        assert_eq!(render(&im,s,4,4).unwrap().get_pixel(2,0),im.get_pixel(4,0));
+    }
+    #[test]fn static_sidecar_policy(){
+        let name="assets/mod/textures/gui/sprites/button.png";let meta=format!("{name}.mcmeta");
+        assert_eq!(read_scaling(name,&Default::default(),|_,_|bail!("unexpected")).unwrap(),Scaling::default());
+        let names=std::collections::BTreeSet::from([meta.clone()]);
+        assert!(read_scaling(name,&names,|_,_|Ok(br#"{"animation":{}}"#.to_vec())).is_err());
+        assert!(read_scaling(name,&names,|_,_|Ok(vec![0;MAX_METADATA as usize+1])).is_err());
+        let s=read_scaling(name,&names,|p,n|{assert_eq!(p,meta);assert_eq!(n,MAX_METADATA);Ok(br#"{"gui":{"scaling":{"type":"tile","width":4,"height":4}}}"#.to_vec())}).unwrap();assert_eq!(s.mode,Mode::Tile);
     }
     #[test]fn malformed_metadata_and_bounds(){
         for v in [json!({"gui":false}),json!({"gui":{"scaling":{"type":"tile","width":0,"height":4}}}),json!({"gui":{"scaling":{"type":"nine_slice","width":4,"height":4,"border":2}}})]{assert!(parse(&v).is_err());}

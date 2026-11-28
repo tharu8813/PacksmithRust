@@ -1,5 +1,5 @@
 //! Explicit saved-resource HUD scene. No in-game rendering or pack-stack simulation.
-use crate::{catalog::Entry,core::Project};
+use crate::{catalog::Entry,core::Project,gui_scaling::{self,Scaling}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Pos2,Rect,Vec2,TextureHandle,TextureOptions};
 use image::RgbaImage;
@@ -47,7 +47,7 @@ pub(crate) fn decode(b:&[u8])->Result<RgbaImage>{
     Ok(image::load_from_memory_with_format(b,image::ImageFormat::Png)?.to_rgba8())
 }
 struct Prepared{layout:Layout,images:BTreeMap<Part,(String,RgbaImage)>,issues:Vec<String>}
-fn prepare<F:FnMut(&str)->Result<RgbaImage>>(names:&BTreeSet<String>,mut load:F,cancel:&AtomicBool)->Result<Prepared>{
+fn prepare<F:FnMut(&str)->Result<RgbaImage>,M:FnMut(&str)->Result<Scaling>>(names:&BTreeSet<String>,mut load:F,mut metadata:M,cancel:&AtomicBool)->Result<Prepared>{
     let layout=layout(names);let mut images=BTreeMap::new();let mut issues=vec![];
     let mut atlas_cache:BTreeMap<String,Result<RgbaImage,String>>=BTreeMap::new();
     let mut retained=0u64;
@@ -56,7 +56,7 @@ fn prepare<F:FnMut(&str)->Result<RgbaImage>>(names:&BTreeSet<String>,mut load:F,
         let path=match layout{Layout::Modern=>modern_path(s),Layout::Legacy=>legacy_path(s)};
         if !names.contains(&path){issues.push(format!("누락: {path}"));continue;}
         let result=match layout{
-            Layout::Modern=>load(&path),
+            Layout::Modern=>metadata(&path).and_then(|scl|load(&path).and_then(|im|gui_scaling::scene_sprite(im,scl,s.region.2,s.region.3))),
             Layout::Legacy=>match atlas_cache.entry(path.clone()).or_insert_with(||load(&path).map_err(|e|format!("{e:#}"))){
                 Ok(im)=>crop_legacy(im,s),Err(e)=>Err(anyhow::anyhow!("{}",e)),
             }
@@ -108,10 +108,10 @@ impl Preview{
     fn start(&mut self,ui:&Ui,project:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("HUD load already active");}
         let lease=Lease::acquire().context("Previous HUD worker is still stopping")?;
-        let names:BTreeSet<_>=entries.iter().filter(|e|e.name.starts_with("assets/minecraft/textures/gui/")&&e.kind=="PNG").map(|e|e.name.clone()).collect();
+        let names:BTreeSet<_>=entries.iter().filter(|e|e.name.starts_with("assets/minecraft/textures/gui/")&&(e.kind=="PNG"||gui_scaling::supported(&e.name))).map(|e|e.name.clone()).collect();
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("hud-preview".into()).spawn(move||{
-            let result=prepare(&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;decode(&b)},&cancel);
+            let result=prepare(&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;decode(&b)},|name|gui_scaling::read_scaling(name,&names,|n,limit|project.read_bounded(n,limit,&cancel)),&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
         self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;Ok(())
@@ -177,7 +177,15 @@ mod tests{
         let im=RgbaImage::new(512,512);assert_eq!(crop_legacy(&im,SPECS[0]).unwrap().dimensions(),(364,44));
         assert!(crop_legacy(&RgbaImage::new(512,256),SPECS[0]).is_err());
         n.insert(modern_path(SPECS[0]));assert_eq!(layout(&n),Layout::Modern);
-        let p=prepare(&n,|_|Ok(RgbaImage::new(182,22)),&AtomicBool::new(false)).unwrap();assert_eq!(p.images.len(),1);assert_eq!(p.issues.len(),13);
+        let p=prepare(&n,|_|Ok(RgbaImage::new(182,22)),|_|Ok(Scaling::default()),&AtomicBool::new(false)).unwrap();assert_eq!(p.images.len(),1);assert_eq!(p.issues.len(),13);
+    }
+    #[test]fn modern_scaling_and_invalid_metadata(){
+        let path=modern_path(SPECS[0]);let names=BTreeSet::from([path]);
+        let v=serde_json::json!({"gui":{"scaling":{"type":"tile","width":2,"height":2}}});
+        let p=prepare(&names,|_|Ok(RgbaImage::new(2,2)),|_|gui_scaling::parse(&v),&AtomicBool::new(false)).unwrap();
+        assert_eq!(p.images.get(&Part::Hotbar).unwrap().1.dimensions(),(182,22));
+        let p=prepare(&names,|_|bail!("unexpected PNG read"),|_|bail!("invalid scaling"),&AtomicBool::new(false)).unwrap();
+        assert!(p.images.is_empty());assert!(p.issues.iter().any(|e|e.contains("invalid scaling")));
     }
     #[test]fn health_hunger_armor_and_xp_geometry(){
         let s=State{health:3,food:1,armor:5,xp:25,slot:8,crosshair:false,..Default::default()};
@@ -191,8 +199,8 @@ mod tests{
     }
     #[test]fn legacy_atlas_loaded_once_and_cancelled(){
         let names=BTreeSet::from([legacy_path(SPECS[0]),legacy_path(SPECS[2])]);let mut reads=0;
-        let p=prepare(&names,|_|{reads+=1;Ok(RgbaImage::new(256,256))},&AtomicBool::new(false)).unwrap();
+        let p=prepare(&names,|_|{reads+=1;Ok(RgbaImage::new(256,256))},|_|bail!("unexpected legacy metadata"),&AtomicBool::new(false)).unwrap();
         assert_eq!(reads,2);assert_eq!(p.images.len(),14);
-        assert!(prepare(&names,|_|bail!("unexpected load"),&AtomicBool::new(true)).is_err());
+        assert!(prepare(&names,|_|bail!("unexpected load"),|_|bail!("unexpected metadata"),&AtomicBool::new(true)).is_err());
     }
 }

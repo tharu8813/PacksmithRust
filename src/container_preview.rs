@@ -1,6 +1,6 @@
 //! Conventional Java container mockups from effective saved PNG resources.
 //! Geometry and sample stacks are preview-only, not persisted as game data.
-use crate::{catalog::Entry,core::Project,hud_preview};
+use crate::{catalog::Entry,core::Project,hud_preview,gui_scaling::{self,Scaling}};
 use anyhow::{bail,Context,Result};
 use eframe::egui::{self,Ui,Color32,Rect,Vec2,TextureHandle,TextureOptions,Stroke,StrokeKind};
 use image::RgbaImage;
@@ -61,6 +61,7 @@ enum Overlay{Flame,Arrow}
 impl Overlay{
     const ALL:[Self;2]=[Self::Flame,Self::Arrow];
     fn file(self)->&'static str{match self{Self::Flame=>"lit_progress",Self::Arrow=>"burn_progress"}}
+    fn size(self)->(u32,u32){match self{Self::Flame=>(14,14),Self::Arrow=>(24,16)}}
     fn label(self)->&'static str{match self{Self::Flame=>"불꽃",Self::Arrow=>"진행 화살표"}}
     fn modern_path(self,kind:Kind)->String{format!("assets/minecraft/textures/gui/sprites/container/{}/{}.png",kind.file(),self.file())}
     fn legacy_crop(self,im:&RgbaImage)->Result<RgbaImage>{
@@ -94,7 +95,7 @@ fn modern_overlays(kind:Kind,names:&BTreeSet<String>)->bool{
         ||Overlay::ALL.iter().any(|o|names.contains(&o.modern_path(kind)))
 }
 struct Prepared{kind:Kind,path:String,bg:RgbaImage,items:Vec<(String,&'static str,u32,RgbaImage)>,overlays:Vec<(Overlay,String,RgbaImage)>,issues:Vec<String>}
-fn prepare<F:FnMut(&str)->Result<RgbaImage>>(kind:Kind,names:&BTreeSet<String>,mut load:F,cancel:&AtomicBool)->Result<Prepared>{
+fn prepare<F:FnMut(&str)->Result<RgbaImage>,M:FnMut(&str)->Result<Scaling>>(kind:Kind,names:&BTreeSet<String>,mut load:F,mut metadata:M,cancel:&AtomicBool)->Result<Prepared>{
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     let path=kind.path();if !names.contains(&path){bail!("Missing container texture: {path}");}
     let atlas=load(&path)?;let bg=panel(&atlas,kind)?;
@@ -106,7 +107,7 @@ fn prepare<F:FnMut(&str)->Result<RgbaImage>>(kind:Kind,names:&BTreeSet<String>,m
             let source=if modern{part.modern_path(kind)}else{path.clone()};
             let result=if modern{
                 if !names.contains(&source){Err(anyhow::anyhow!("Missing progress sprite"))}
-                else{load(&source)}
+                else{let (w,h)=part.size();metadata(&source).and_then(|s|load(&source).and_then(|im|gui_scaling::scene_sprite(im,s,w,h)))}
             }else{part.legacy_crop(&atlas)};
             match result{
                 Ok(im) if im.width()>0&&im.height()>0=>{
@@ -151,10 +152,10 @@ impl Preview{
         if self.pending.is_some(){bail!("Container preview busy");}
         let lease=Lease::acquire().context("Previous container worker is still stopping")?;
         let kind=self.kind;
-        let names=entries.iter().filter(|e|e.kind=="PNG"&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
+        let names=entries.iter().filter(|e|(e.kind=="PNG"||gui_scaling::supported(&e.name))&&(e.name.starts_with("assets/minecraft/textures/gui/container/")||e.name.starts_with("assets/minecraft/textures/gui/sprites/container/")||e.name=="assets/minecraft/textures/gui/sprites/hud/hotbar.png"||e.name.starts_with("assets/minecraft/textures/item/")||e.name.starts_with("assets/minecraft/textures/items/"))).map(|e|e.name.clone()).collect();
         let project=project.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();let flag=Arc::new(AtomicBool::new(false));let cancel=flag.clone();
         std::thread::Builder::new().name("container-preview".into()).spawn(move||{
-            let result=prepare(kind,&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;hud_preview::decode(&b)},&cancel);
+            let result=prepare(kind,&names,|name|{let b=project.read_bounded(name,LIMIT,&cancel)?;hud_preview::decode(&b)},|name|gui_scaling::read_scaling(name,&names,|n,limit|project.read_bounded(n,limit,&cancel)),&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
         self.pending=Some(Pending{rx,cancel:flag});self.scene=None;self.error=None;self.selected=None;Ok(())
@@ -272,16 +273,24 @@ mod tests{
     #[test]fn modern_missing_part_never_falls_back_and_legacy_hd_crop(){
         let kind=Kind::Smoker;let flame=Overlay::Flame.modern_path(kind);
         let names=BTreeSet::from([kind.path(),flame.clone()]);
-        let p=prepare(kind,&names,|n|Ok(if n==flame{RgbaImage::new(14,14)}else{RgbaImage::new(256,256)}),&AtomicBool::new(false)).unwrap();
+        let p=prepare(kind,&names,|n|Ok(if n==flame{RgbaImage::new(14,14)}else{RgbaImage::new(256,256)}),|_|Ok(Scaling::default()),&AtomicBool::new(false)).unwrap();
         assert_eq!(p.overlays.len(),1);assert_eq!(p.overlays[0].1,flame);assert!(p.issues.iter().any(|s|s.contains("burn_progress")));
         let mut im=RgbaImage::new(512,512);im.put_pixel(352,28,image::Rgba([1,2,3,4]));
         let crop=Overlay::Arrow.legacy_crop(&im).unwrap();assert_eq!(crop.dimensions(),(48,32));assert_eq!(crop.get_pixel(0,0).0,[1,2,3,4]);
         assert_eq!(Overlay::Flame.legacy_crop(&im).unwrap().dimensions(),(28,28));
     }
+    #[test]fn modern_progress_scaled_before_crop(){
+        let kind=Kind::Furnace;let arrow=Overlay::Arrow.modern_path(kind);
+        let names=BTreeSet::from([kind.path(),arrow.clone()]);
+        let v=serde_json::json!({"gui":{"scaling":{"type":"tile","width":2,"height":2}}});
+        let p=prepare(kind,&names,|n|Ok(if n==arrow{RgbaImage::new(2,2)}else{RgbaImage::new(256,256)}),|_|gui_scaling::parse(&v),&AtomicBool::new(false)).unwrap();
+        assert_eq!(p.overlays.len(),1);assert_eq!(p.overlays[0].2.dimensions(),(24,16));
+        let (r,uv)=Overlay::Arrow.crop(50).unwrap();assert_eq!(r.width(),12.);assert_eq!(uv.max.x,0.5);
+    }
     #[test]fn sample_item_fallback_and_missing_guard(){
         let names=BTreeSet::from([Kind::Furnace.path(),"assets/minecraft/textures/items/apple.png".to_owned()]);
-        let p=prepare(Kind::Furnace,&names,|n|Ok(if n.contains("container"){RgbaImage::new(256,256)}else{RgbaImage::new(128,128)}),&AtomicBool::new(false)).unwrap();
+        let p=prepare(Kind::Furnace,&names,|n|Ok(if n.contains("container"){RgbaImage::new(256,256)}else{RgbaImage::new(128,128)}),|_|bail!("unexpected legacy metadata"),&AtomicBool::new(false)).unwrap();
         assert_eq!(p.items.len(),1);assert_eq!(p.items[0].3.dimensions(),(64,64));assert_eq!(p.issues.len(),4);
-        assert!(prepare(Kind::Hopper,&names,|_|bail!("unexpected"),&AtomicBool::new(false)).is_err());
+        assert!(prepare(Kind::Hopper,&names,|_|bail!("unexpected"),|_|bail!("unexpected metadata"),&AtomicBool::new(false)).is_err());
     }
 }
