@@ -53,9 +53,9 @@ impl Pbr{
     fn clear_generic(&mut self){self.output=None;self.texture=None;self.notice=None;}
 }
 impl Pixel{
-    pub(crate) fn pbr_ui(&mut self,ui:&mut Ui,project:&Project,name:&str){
+    pub(crate) fn pbr_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,saved:Option<&[u8]>,open_names:&[&str])->bool{
         // Reuse the current composite; no layer, undo, selection or file mutation.
-        if !name.split('/').nth(2).is_some_and(|s|s=="textures")||!name.starts_with("assets/"){return;}
+        if !name.split('/').nth(2).is_some_and(|s|s=="textures")||!name.starts_with("assets/"){return false;}
         egui::CollapsingHeader::new("PBR 텍스처 생성 (기본 맵)").default_open(false).show(ui,|ui|{
             let s=&mut self.pbr;
             let before=s.params;
@@ -102,7 +102,7 @@ impl Pixel{
             }
             if let Some(n)=&s.notice{ui.label(n);}
         });
-        self.pbr.lab.show(ui,project,name,&self.image,self.selection.region);
+        self.pbr.lab.show(ui,project,name,&self.image,self.selection.region,saved,open_names)
     }
 }
 #[cfg(test)]

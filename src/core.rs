@@ -31,6 +31,15 @@ pub fn safe_path(s: &str) -> Result<PathBuf> {
     }
     Ok(PathBuf::from(s))
 }
+pub fn pbr_companion_name(source:&str,suffix:&str)->Result<String>{
+    safe_path(source)?;
+    let p:Vec<_>=source.split('/').collect();
+    if p.len()<4||p[0]!="assets"||p[2]!="textures"||!source.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("PBR companion requires a texture resource ID");}
+    let stem=source.strip_suffix(".png").context("Expected texture PNG")?;
+    let last=stem.rsplit('/').next().unwrap_or("");
+    if last.is_empty()||last.ends_with("_n")||last.ends_with("_s")||!matches!(suffix,"n"|"s"){bail!("Expected a base texture and n/s companion suffix");}
+    let name=format!("{stem}_{suffix}.png");safe_path(&name)?;Ok(name)
+}
 fn joined(base: &Path, name: &str) -> Result<PathBuf> {
     let relative = safe_path(name)?;
     let mut path = base.to_owned();
@@ -171,6 +180,36 @@ impl Project {
         check_import_backup(&self.dir)?;
         joined(&self.dir,".packsmith-palette.json")
     }
+    // Includes catalogued vanilla assets and disk-only overrides. Errors are not treated as absence.
+    pub fn pbr_resource_exists(&self,name:&str)->Result<bool>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        let path=joined(&self.pack(),name)?;
+        match fs::symlink_metadata(&path){
+            Ok(_)=>Ok(true),
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(self.vanilla.ready.files.contains(name)||self.vanilla.local(name).is_some()),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    pub fn create_pbr_companion(&self,source:&str,suffix:&str,saved:&[u8],im:&image::RgbaImage)->Result<String>{
+        let name=pbr_companion_name(source,suffix)?;
+        if self.pbr_resource_exists(&name)?||self.pbr_resource_exists(&format!("{name}.mcmeta"))?{bail!("Companion or its animation metadata already exists");}
+        if self.pbr_resource_exists(&format!("{source}.mcmeta"))?{bail!("Animated source requires frame-aware generation");}
+        let local=self.local(source).context("Saved source PNG is not locally available")?;
+        let f=fs::File::open(local)?;
+        if !f.metadata()?.is_file()||f.metadata()?.len()!=saved.len()as u64{bail!("Saved source changed; reopen texture");}
+        let mut current=Vec::new();f.take(saved.len()as u64+1).read_to_end(&mut current)?;
+        if current!=saved{bail!("Saved source changed; reopen texture");}
+        let dims=image::ImageReader::with_format(io::Cursor::new(saved),image::ImageFormat::Png).into_dimensions()?;
+        if dims!=im.dimensions()||im.width()==0||im.height()==0||im.width() as u64*im.height() as u64>1024*1024{bail!("Invalid companion dimensions");}
+        let path=joined(&self.pack(),&name)?;
+        let parent=path.parent().context("Missing companion directory")?;
+        fs::create_dir_all(parent)?;
+        let mut temp=tempfile::NamedTempFile::new_in(parent)?;
+        image::DynamicImage::ImageRgba8(im.clone()).write_to(temp.as_file_mut(),image::ImageFormat::Png)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&path)?;
+        Ok(name)
+    }
     pub fn pbr_path(&self,name:&str,version:&str)->Result<PathBuf>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         safe_path(name)?;
@@ -263,6 +302,41 @@ mod import_transaction_tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
+    }
+    fn png_bytes(im:&image::RgbaImage)->Vec<u8>{
+        let mut out=io::Cursor::new(vec![]);image::DynamicImage::ImageRgba8(im.clone()).write_to(&mut out,image::ImageFormat::Png).unwrap();out.into_inner()
+    }
+    #[test]
+    fn pbr_companion_names_and_rejections(){
+        assert_eq!(pbr_companion_name("assets/test/textures/block/a.png","n").unwrap(),"assets/test/textures/block/a_n.png");
+        assert_eq!(pbr_companion_name("assets/test/textures/item/a.png","s").unwrap(),"assets/test/textures/item/a_s.png");
+        for n in ["../a.png","assets/test/models/a.png","assets/test/textures/a_n.png","assets/test/textures/A.png","assets/test/textures/.png"]{assert!(pbr_companion_name(n,"n").is_err());}
+        assert!(pbr_companion_name("assets/test/textures/a.png","x").is_err());
+    }
+    #[test]
+    fn pbr_create_exact_bytes_no_clobber_and_zip(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let src=png_bytes(&image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,255])));
+        p.save(n,&src).unwrap();
+        let data=image::RgbaImage::from_pixel(2,2,image::Rgba([123,45,67,0]));
+        let name=p.create_pbr_companion(n,"s",&src,&data).unwrap();
+        let path=p.pack().join(&name);assert_eq!(image::open(&path).unwrap().to_rgba8(),data);
+        assert!(p.create_pbr_companion(n,"s",&src,&data).is_err());
+        let out=t.path().join("pbr.zip");p.export(&out).unwrap();
+        let mut z=ZipArchive::new(fs::File::open(out).unwrap()).unwrap();let mut b=vec![];z.by_name(&name).unwrap().read_to_end(&mut b).unwrap();
+        assert_eq!(image::load_from_memory(&b).unwrap().to_rgba8(),data);
+    }
+    #[test]
+    fn pbr_rejects_stale_source_animation_and_vanilla(){
+        let t=tempfile::tempdir().unwrap();let mut p=fixture(&t);
+        let n="assets/test/textures/block/a.png";let im=image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,255]));let src=png_bytes(&im);p.save(n,&src).unwrap();
+        assert!(p.create_pbr_companion(n,"n",b"stale",&im).is_err());
+        assert!(p.create_pbr_companion(n,"n",&src,&image::RgbaImage::new(1,1)).is_err());
+        p.save(&format!("{n}.mcmeta"),b"{}").unwrap();assert!(p.create_pbr_companion(n,"n",&src,&im).is_err());
+        p.revert(&format!("{n}.mcmeta")).unwrap();
+        let dest=pbr_companion_name(n,"n").unwrap();Arc::make_mut(&mut p.vanilla.ready).files.insert(dest.clone());
+        assert!(p.create_pbr_companion(n,"n",&src,&im).is_err());
+        assert!(!p.pack().join(dest).exists());
     }
     #[test]
     fn import_preserves_unrelated_overrides() {

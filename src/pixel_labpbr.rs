@@ -73,17 +73,19 @@ fn specular_controls(ui:&mut Ui,p:&mut Material){
 mod masks;
 #[path="pixel_labpbr_store.rs"]
 mod store;
+#[path="pixel_labpbr_companion.rs"]
+mod companion;
 #[derive(Default)]
 pub(super) struct Lab{
     params:Material,output:Option<RgbaImage>,texture:Option<TextureHandle>,channel:usize,
     preview_key:Option<usize>,notice:Option<String>,mask:masks::Mask,mask_enabled:bool,alternate:Material,
     normal_mask:masks::Mask,normal_mask_enabled:bool,normal_alternate:masks::NormalOverride,
-    store_overwrite:bool,store_replace:bool,store_notice:Option<String>,
+    store_overwrite:bool,store_replace:bool,store_notice:Option<String>,companions:companion::Companions,
 }
 impl Lab{
-    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;}
+    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;self.companions=Default::default();}
     fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
-    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>){
+    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str])->bool{
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
             let before=self.params;
             let p=&mut self.params;
@@ -178,6 +180,8 @@ impl Lab{
             }
             if let Some(n)=&self.notice{ui.label(n);}
         });
+        let suffix=if self.params.kind==Kind::Normal{"n"}else{"s"};
+        self.companions.show(ui,project,name,im,saved,open_names,suffix,self.output.as_ref())
     }
 }
 #[cfg(test)]
