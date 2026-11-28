@@ -214,8 +214,8 @@ mod tests{
     #[test]fn frame_object_metadata_preserved(){
         let mut v=json!({"index":1,"time":3,"custom":true});
         set_index(&mut v,2);set_time(&mut v,2,None);assert_eq!(v,json!({"index":2,"custom":true}));
-        set_time(&mut v,2,5);assert_eq!(v["custom"],true);assert_eq!(v["time"],5);
-        let mut v=json!(0);set_time(&mut v,0,2);assert_eq!(v,json!({"index":0,"time":2}));
+        set_time(&mut v,2,Some(5));assert_eq!(v["custom"],true);assert_eq!(v["time"],5);
+        let mut v=json!(0);set_time(&mut v,0,Some(2));assert_eq!(v,json!({"index":0,"time":2}));
     }
     #[test]fn apply_is_atomic_and_preserves_unrelated_sections(){
         let mut root=json!({"texture":{"blur":true},"animation":{"frametime":2,"extension":7}});
