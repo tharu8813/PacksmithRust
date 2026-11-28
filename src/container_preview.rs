@@ -35,18 +35,23 @@ fn slots(kind:Kind)->Vec<Slot>{
         Kind::Furnace|Kind::BlastFurnace|Kind::Smoker=>{grid(56,17,1,1,"입력");grid(56,53,1,1,"연료");grid(116,35,1,1,"결과");},
         Kind::Hopper=>grid(44,20,5,1,"호퍼"),
     }
-    let h=kind.height();grid(8,h-84,9,3,"보관함");grid(8,h-26,9,1,"핫바");
+    // Conventional Java menu slot coordinates (item origin, not outer border).
+    let (inventory,hotbar)=match kind{
+        Kind::Chest=>(85,143),Kind::DoubleChest=>(139,197),Kind::Hopper=>(51,109),_=>(84,142),
+    };
+    grid(8,inventory,9,3,"보관함");grid(8,hotbar,9,1,"핫바");
     out
 }
 fn panel(im:&RgbaImage,kind:Kind)->Result<RgbaImage>{
     let (w,h)=im.dimensions();if w==0||w%256!=0||w!=h{bail!("Container atlas must be square 256x256 or integer HD multiple");}
     let k=w/256;let height=kind.height();
-    if kind==Kind::Chest{
-        // generic_54 contains the maximum six-row top and the player area.
-        // For three rows the bottom is copied from the fixed source Y=126.
-        let top=17+3*18;let mut result=RgbaImage::new(176*k,height*k);
+    if matches!(kind,Kind::Chest|Kind::DoubleChest){
+        // Java chest screens draw a 17+18*rows top and fixed 96px player panel.
+        // The logical screen is one pixel taller than the drawn background.
+        let rows=if kind==Kind::Chest{3}else{6};
+        let top=17+rows*18;let mut result=RgbaImage::new(176*k,height*k);
         let upper=image::imageops::crop_imm(im,0,0,176*k,top*k).to_image();
-        let lower=image::imageops::crop_imm(im,0,126*k,176*k,(height-top)*k).to_image();
+        let lower=image::imageops::crop_imm(im,0,126*k,176*k,96*k).to_image();
         image::imageops::replace(&mut result,&upper,0,0);
         image::imageops::replace(&mut result,&lower,0,(top*k)as i64);
         Ok(result)
@@ -162,7 +167,7 @@ impl Preview{
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Container worker stopped"))};
-        let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{return;}
+        let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{self.error=Some("미리보기 로드 취소됨".into());return;}
         match result{
             Ok((p,cache,stats)) if p.kind==self.kind=>{
                 self.cache=cache;self.stats=stats;
@@ -192,13 +197,14 @@ impl Preview{
         let key=Key::new(gui_live::with_meta(needed),docs);
         if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
         self.poll(ui);
-        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
+        if self.live.ready(&key,self.pending.is_some(),WORKER.load(Ordering::Acquire)){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire),egui::Button::new("화면 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
             ui.checkbox(&mut self.sample,"예시 아이템");ui.checkbox(&mut self.show_slots,"슬롯 경계");
         });
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_some()||(self.live.stale(&key)&&WORKER.load(Ordering::Acquire)){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_none()&&WORKER.load(Ordering::Acquire){ui.weak("이전 작업 종료 중");ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
         ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));ui.weak(self.gpu.stats().summary());
@@ -268,12 +274,22 @@ mod tests{
             assert!(s.iter().all(|p|p.x+16<=176&&p.y+16<=kind.height()));
         }
     }
+    #[test]fn conventional_player_slot_origins(){
+        for (kind,main,hotbar) in [(Kind::Inventory,84,142),(Kind::Chest,85,143),(Kind::DoubleChest,139,197),(Kind::Crafting,84,142),(Kind::Furnace,84,142),(Kind::BlastFurnace,84,142),(Kind::Smoker,84,142),(Kind::Hopper,51,109)]{
+            let s=slots(kind);
+            let a=s.iter().find(|s|s.group=="보관함").unwrap();let b=s.iter().find(|s|s.group=="핫바").unwrap();
+            assert_eq!((a.x,a.y,b.x,b.y),(8,main,8,hotbar));
+        }
+    }
     #[test]fn chest_crops_split_background_and_scales(){
         let mut im=RgbaImage::new(256,256);
         for (x,y,p) in im.enumerate_pixels_mut(){*p=image::Rgba([x as u8,y as u8,0,255]);}
         let small=panel(&im,Kind::Chest).unwrap();assert_eq!(small.dimensions(),(176,168));
         assert_eq!(small.get_pixel(0,70).0[1],70);assert_eq!(small.get_pixel(0,71).0[1],126);
-        assert_eq!(panel(&im,Kind::DoubleChest).unwrap().dimensions(),(176,222));
+        assert_eq!(small.get_pixel(0,166).0[1],221);assert_eq!(small.get_pixel(0,167).0,[0;4]);
+        let large=panel(&im,Kind::DoubleChest).unwrap();assert_eq!(large.dimensions(),(176,222));
+        assert_eq!(large.get_pixel(0,124).0[1],124);assert_eq!(large.get_pixel(0,125).0[1],126);
+        assert_eq!(large.get_pixel(0,220).0[1],221);assert_eq!(large.get_pixel(0,221).0,[0;4]);
         assert_eq!(panel(&RgbaImage::new(512,512),Kind::Hopper).unwrap().dimensions(),(352,266));
         assert!(panel(&RgbaImage::new(256,128),Kind::Chest).is_err());
     }

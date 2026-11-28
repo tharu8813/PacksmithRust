@@ -161,7 +161,7 @@ impl Workspace{
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Workspace worker stopped"))};
         let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;
-        if cancelled{return;}
+        if cancelled{self.notice=Some("텍스처 로드 취소됨".into());return;}
         match result{Ok((a,cache,stats))=>{self.cache=cache;self.stats=stats;self.assets=Some(a);self.rendered.clear();self.gpu.reset_stats();},Err(e)=>self.notice=Some(format!("{e:#}"))}
     }
     fn texture(&mut self,ui:&Ui,i:usize)->Option<egui::TextureId>{
@@ -241,11 +241,13 @@ impl Workspace{
             });
             if let Some(name)=add{self.finish_gesture();let before=self.layout.clone();match self.layout.add(name){Ok(i)=>{self.invalidate_layout();self.history.record(before,&self.layout);self.selected=Some(i);},Err(e)=>self.notice=Some(format!("{e:#}"))}}
             let key=Key::new(gui_live::with_meta(self.layout.layers.iter().map(|l|l.name.clone())),docs);
-            let requested=ui.add_enabled(self.pending.is_none()&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked();
-            if self.pending.is_none()&&!self.layout.layers.is_empty()&&(requested||self.live.stale(&key)){if let Err(e)=self.start(ui,p,entries,key.clone(),docs,requested){self.live.mark(key);self.notice=Some(format!("{e:#}"));}}
+            let requested=ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire)&&!self.layout.layers.is_empty(),egui::Button::new("텍스처 로드 / 갱신")).clicked();
+            if !self.layout.layers.is_empty()&&(requested||self.live.ready(&key,self.pending.is_some(),WORKER.load(Ordering::Acquire))){if let Err(e)=self.start(ui,p,entries,key.clone(),docs,requested){self.live.mark(key);self.notice=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_some()||WORKER.load(Ordering::Acquire){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_none()&&WORKER.load(Ordering::Acquire){ui.weak("이전 작업 종료 중");}
+        if self.layout.layers.is_empty(){self.cache=Cache::default();self.assets=None;self.rendered.clear();self.gpu=Pool::default();self.stats=Stats::default();}
         let width=ui.available_width().clamp(1.,640.);let k=(width/self.layout.w as f32).min(420./self.layout.h as f32);
         let (canvas,response)=ui.allocate_exact_size(Vec2::new(self.layout.w as f32,self.layout.h as f32)*k,egui::Sense::click_and_drag());
         let painter=ui.painter_at(canvas);painter.rect_filled(canvas,0.,Color32::from_rgb(38,49,60));
@@ -312,7 +314,7 @@ impl Workspace{
                 1=>{self.layout.layers.swap(i,i+1);self.selected=Some(i+1);},
                 -1=>{self.layout.layers.swap(i,i-1);self.selected=Some(i-1);},
                 3=>{match self.layout.duplicate(i){Ok(j)=>self.selected=Some(j),Err(e)=>self.notice=Some(format!("{e:#}"))}},
-                _=>{self.layout.layers.remove(i);self.selected=None;},
+                _=>{self.layout.layers.remove(i);self.selected=None;if self.layout.layers.is_empty(){self.invalidate();}},
             }}
             if self.gesture_before.is_none(){self.history.record(before,&self.layout);}
         }
