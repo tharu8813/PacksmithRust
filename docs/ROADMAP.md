@@ -114,13 +114,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #93, Windows and Mesa GL CI passed): GUI stability pass, conventional container slot coordinates and chest atlas split, busy-worker refresh retry and empty-workspace cache release. See docs/GUI_STABILITY.md.
 - Merged (PR #94, Windows and Mesa GL CI passed): offline vanilla version comparison, bounded content fingerprinting, six change states, project override flags, filtering and source navigation. See docs/VERSION_COMPARE.md.
 - Merged (PR #95, Windows and Mesa GL CI passed): removed-to-added migration candidates, exact hash/size, directory rules, filename fallback, ambiguity and occupied-target diagnostics. See docs/VERSION_COMPARE.md.
-- Source implemented (CI pending): conservative legacy HUD atlas split into target-validated PNG fragments, preview, no-clobber ZIP export. See docs/ATLAS_MIGRATION.md.
+- Merged (PR #96, Windows and Mesa GL CI passed): conservative legacy HUD atlas split into target-validated PNG fragments, preview, no-clobber ZIP export. See docs/ATLAS_MIGRATION.md.
+- Source implemented (CI pending): six furnace-family atlas regions, selective fragment export, vanilla comparison preview, case-insensitive path conflicts and one-source atlas retention. See docs/ATLAS_MIGRATION.md.
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict preflight, safe publication and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #95)
+## Initial regression tests (Windows CI passed through PR #96)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
