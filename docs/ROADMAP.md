@@ -67,14 +67,15 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #47, Windows CI passed): bounded structural sheet insert/duplicate/delete with immediate paired save and history reset. See docs/ANIMATION_STRUCTURE.md.
 - Merged (PR #48, Windows CI passed): bounded session-local structural pair undo/redo, conservative stale-state and saved-baseline checks. See docs/ANIMATION_HISTORY.md.
 - Merged (PR #49, Windows CI passed): individual frame PNG import/export with explicit resize, preview and undo. See docs/ANIMATION_FRAME_IO.md.
-- Source implemented (CI pending): multi-PNG sheet assembly with explicit order, frame dimensions/timing and paired structural history. See docs/ANIMATION_BATCH.md.
-- Source implemented (CI pending): bounded frame ZIP batch export in physical or playback order with timing manifest. See docs/ANIMATION_BATCH_EXPORT.md.
-- Planned: frame thumbnail navigation, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #50, Windows CI passed): multi-PNG sheet assembly with explicit order, frame dimensions/timing and paired structural history. See docs/ANIMATION_BATCH.md.
+- Merged (PR #51, Windows CI passed): bounded frame ZIP batch export in physical or playback order with timing manifest. See docs/ANIMATION_BATCH_EXPORT.md.
+- Source implemented (CI pending): paginated physical-slot thumbnail navigation, source/target selection and live cache invalidation. See docs/ANIMATION_THUMBNAILS.md.
+- Planned: PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #49)
+## Initial regression tests (Windows CI passed through PR #51)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

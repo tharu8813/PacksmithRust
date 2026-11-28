@@ -109,7 +109,7 @@ impl Pixel{
         self.shape=None;self.selection.cancel_gesture();self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
         self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
     }
-    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;}
+    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;self.sheet.invalidate();}
     fn restore(&mut self,redo:bool)->bool{
         let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
         let Some(stack)=from.pop()else{return false;};
