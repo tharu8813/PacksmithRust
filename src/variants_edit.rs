@@ -101,24 +101,26 @@ fn model_id(name:&str)->Option<String>{
 fn set_number(choice:&mut Value,key:&str,value:u64,default:u64){
     if value==default{choice.as_object_mut().unwrap().remove(key);}else{choice[key]=json!(value);}
 }
-pub(crate) fn choice_ui(ui:&mut egui::Ui,c:&mut Value,search:&mut String,entries:&[Entry]){
-    let mut model=c["model"].as_str().unwrap_or("").to_owned();
+pub(crate) fn model_picker(ui:&mut egui::Ui,model:&mut String,search:&mut String,entries:&[Entry]){
     ui.horizontal_wrapped(|ui|{
         ui.label("모델 ID");
-        ui.add(egui::TextEdit::singleline(&mut model).desired_width(200.).char_limit(512));
+        ui.add(egui::TextEdit::singleline(model).desired_width(200.).char_limit(512));
         ui.menu_button("모델 선택",|ui|{
             ui.add(egui::TextEdit::singleline(search).hint_text("모델 경로 / 이름 검색").char_limit(128));
             let query=search.to_lowercase();
             let mut selected=None;
             egui::ScrollArea::vertical().max_height(230.).show(ui,|ui|{
                 for (e,id) in entries.iter().filter_map(|e|model_id(&e.name).map(|id|(e,id))).filter(|(e,id)|id.contains(&query)||e.title.to_lowercase().contains(&query)).take(100){
-                    if ui.selectable_label(model==id,&id).on_hover_text(&e.title).clicked(){selected=Some(id);}
+                    if ui.selectable_label(*model==id,&id).on_hover_text(&e.title).clicked(){selected=Some(id);}
                 }
             });
-            if let Some(id)=selected{model=id;ui.close_menu();}
+            if let Some(id)=selected{*model=id;ui.close_menu();}
             ui.weak("최대 100개 결과 · 검색으로 좁히세요.");
         });
     });
+}
+pub(crate) fn choice_ui(ui:&mut egui::Ui,c:&mut Value,search:&mut String,entries:&[Entry]){
+    let mut model=c["model"].as_str().unwrap_or("").to_owned();model_picker(ui,&mut model,search,entries);
     if c["model"].as_str()!=Some(model.as_str()){c["model"]=json!(model);}
     ui.horizontal_wrapped(|ui|{
         for key in ["x","y"]{

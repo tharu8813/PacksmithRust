@@ -82,6 +82,7 @@ fn definition(root:&Value)->Result<Node>{
     if serde_json::to_vec(root)?.len()>2*1024*1024{bail!("Item definition exceeds 2 MiB");}
     let mut budget=MAX_NODES;parse(&root["model"],"model".into(),0,&mut budget)
 }
+pub(crate) fn validate(root:&Value)->Result<()>{definition(root).map(|_|())}
 #[derive(Debug,PartialEq,Eq)]
 enum Leaf{Model(String),Empty,Unknown(String),Missing(String),Special(Option<String>),Unsupported(String)}
 fn evaluate(n:&Node,inputs:&Inputs,out:&mut Vec<Leaf>,active:&mut BTreeSet<String>){
