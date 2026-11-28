@@ -3,6 +3,9 @@ use image::{Rgba,RgbaImage};
 use std::{collections::VecDeque,sync::Arc};
 #[path="layer_store.rs"]
 mod layer_store;
+#[path="pixel_selection.rs"]
+mod pixel_selection;
+pub use pixel_selection::Clipboard;
 const MAX_LAYERS:usize=32;
 const LIVE_BYTES:usize=128*1024*1024;
 const HISTORY_BYTES:usize=128*1024*1024;
@@ -65,16 +68,16 @@ fn trim(history:&mut Vec<Stack>){
     // Conservative logical byte accounting even when Arc snapshots share memory.
     while history.len()>HISTORY_STEPS||history.iter().map(Stack::bytes).sum::<usize>()>HISTORY_BYTES{history.remove(0);}
 }
-#[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick}
+#[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick,Select,Move}
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
-    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,
+    undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default()}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -91,7 +94,7 @@ impl Pixel{
         let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
         let Some(stack)=from.pop()else{return false;};
         to.push(std::mem::replace(&mut self.stack,stack));trim(to);
-        (self.width,self.height)=self.stack.dims();self.last=None;self.changed();true
+        (self.width,self.height)=self.stack.dims();self.last=None;self.selection.clear();self.changed();true
     }
     fn layer_ui(&mut self,ui:&mut Ui)->bool{
         let mut changed=false;
@@ -102,7 +105,7 @@ impl Pixel{
                 for i in (0..self.stack.layers.len()).rev(){
                     let layer=&self.stack.layers[i];
                     ui.horizontal_wrapped(|ui|{
-                        if ui.selectable_label(active==i,&layer.name).clicked(){self.stack.active=i;self.last=None;}
+                        if ui.selectable_label(active==i,&layer.name).clicked(){self.stack.active=i;self.last=None;self.selection.cancel_gesture();}
                         ui.weak(format!("{} · {} · {}%",if layer.visible{"표시"}else{"숨김"},if layer.locked{"잠금"}else{"편집"},(layer.opacity as u32*100+127)/255));
                     });
                 }
@@ -131,7 +134,7 @@ impl Pixel{
                 if ui.add_enabled(merge,egui::Button::new("아래와 병합")).clicked(){op=6;}
             });
             if op!=0{
-                self.snapshot();self.last=None;changed=true;
+                self.snapshot();self.last=None;self.selection.cancel_gesture();changed=true;
                 match op{
                     1=>{let(w,h)=self.stack.dims();self.stack.layers.insert(i+1,Layer::new(format!("레이어 {}",len+1),RgbaImage::new(w,h)));self.stack.active=i+1;},
                     2=>{let mut copy=self.stack.layers[i].clone();copy.name=format!("{} 복제",copy.name);self.stack.layers.insert(i+1,copy);self.stack.active=i+1;},
@@ -148,18 +151,18 @@ impl Pixel{
     }
     fn mark(&mut self,x:u32,y:u32){
         let color=if self.tool==Tool::Eraser{[0;4]}else{self.color};
-        let r=(self.brush as i32-1)/2;let brush=self.brush;let image=self.stack.active_mut();
+        let r=(self.brush as i32-1)/2;let brush=self.brush;let region=self.selection.region;let image=self.stack.active_mut();
         for yy in 0..brush as i32{for xx in 0..brush as i32{
             let(a,b)=(x as i32+xx-r,y as i32+yy-r);
-            if a>=0&&b>=0&&(a as u32)<image.width()&&(b as u32)<image.height(){image.put_pixel(a as u32,b as u32,Rgba(color));}
+            if a>=0&&b>=0&&(a as u32)<image.width()&&(b as u32)<image.height()&&region.is_none_or(|q|q.contains(a as u32,b as u32)){image.put_pixel(a as u32,b as u32,Rgba(color));}
         }}
     }
     fn fill(&mut self,x:u32,y:u32){
-        let new=Rgba(self.color);let image=self.stack.active_mut();let old=*image.get_pixel(x,y);
+        let new=Rgba(self.color);let region=self.selection.region;if region.is_some_and(|q|!q.contains(x,y)){return;}let image=self.stack.active_mut();let old=*image.get_pixel(x,y);
         if old==new{return;}
         let mut q=VecDeque::from([(x,y)]);image.put_pixel(x,y,new);
         while let Some((x,y))=q.pop_front(){for(a,b)in[(x.wrapping_sub(1),y),(x+1,y),(x,y.wrapping_sub(1)),(x,y+1)]{
-            if a<image.width()&&b<image.height()&&*image.get_pixel(a,b)==old{image.put_pixel(a,b,new);q.push_back((a,b));}
+            if a<image.width()&&b<image.height()&&region.is_none_or(|q|q.contains(a,b))&&*image.get_pixel(a,b)==old{image.put_pixel(a,b,new);q.push_back((a,b));}
         }}
     }
     fn canvas_transform(&mut self,op:u8)->bool{
@@ -176,13 +179,13 @@ impl Pixel{
                 _=>image::imageops::resize(image,nw,nh,image::imageops::FilterType::Nearest),
             });
         }
-        self.width=nw;self.height=nh;self.last=None;true
+        self.width=nw;self.height=nh;self.last=None;self.selection.clear();true
     }
-    pub fn ui(&mut self,ui:&mut Ui)->bool{
+    pub fn ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard)->bool{
         let mut changed=false;
         ui.horizontal_wrapped(|ui|{
-            for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드")]{
-                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;}
+            for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드"),(Tool::Select,"영역 선택"),(Tool::Move,"영역 이동")]{
+                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;self.selection.cancel_gesture();}
             }
             ui.separator();ui.color_edit_button_srgba_unmultiplied(&mut self.color);
             ui.add(egui::Slider::new(&mut self.brush,1..=16).text("브러시"));
@@ -199,6 +202,7 @@ impl Pixel{
             if ui.add_enabled(unlocked&&Stack::allowed(self.width,self.height,self.stack.layers.len()),egui::Button::new("전체 리사이즈")).clicked(){changed|=self.canvas_transform(4);}
         });
         changed|=self.layer_ui(ui);
+        changed|=self.selection_ui(ui,clipboard);
         if changed{self.changed();}
         ui.label(format!("{} × {} px · RGBA · 레이어 {}개",self.image.width(),self.image.height(),self.stack.layers.len()));
         if self.refresh{
@@ -219,7 +223,10 @@ impl Pixel{
                 for x in 0..=self.image.width(){let x=rect.left()+x as f32*self.zoom;painter.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],(0.5f32,Color32::from_black_alpha(90)));}
                 for y in 0..=self.image.height(){let y=rect.top()+y as f32*self.zoom;painter.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],(0.5f32,Color32::from_black_alpha(90)));}
             }
-            if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p))&&(self.stack.editable()||self.tool==Tool::Pick){
+            if matches!(self.tool,Tool::Select|Tool::Move){
+                stroke_changed|=self.selection_canvas(ui,rect,&r);
+                self.last=None;
+            }else if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p))&&(self.stack.editable()||self.tool==Tool::Pick){
                 let p=r.interact_pointer_pos().unwrap();
                 let x=(((p.x-rect.left())/self.zoom)as u32).min(self.image.width()-1);
                 let y=(((p.y-rect.top())/self.zoom)as u32).min(self.image.height()-1);
@@ -232,6 +239,7 @@ impl Pixel{
                 }
                 self.last=Some((x,y));ui.ctx().request_repaint();
             }else{self.last=None;}
+            self.selection.paint(ui,rect,self.zoom);
         });
         if stroke_changed{self.changed();ui.ctx().request_repaint();}
         changed||stroke_changed
