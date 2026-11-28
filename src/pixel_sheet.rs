@@ -79,7 +79,7 @@ impl Sheet{
     fn invalidate(&mut self){self.preview=None;self.a=None;self.b=None;}
 }
 impl Pixel{
-    pub(super) fn sheet_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,open:Option<&Value>)->bool{
+    pub(crate) fn sheet_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,open:Option<&Value>)->bool{
         let mut s=std::mem::take(&mut self.sheet);let mut changed=false;
         egui::CollapsingHeader::new("애니메이션 원본 프레임 편집").default_open(false).show(ui,|ui|{
             let key=(project.dir.clone(),name.to_owned());
