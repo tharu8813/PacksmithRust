@@ -90,13 +90,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #70, Windows CI passed): per-channel GPU texture reuse/subimage updates, single-pass packed animation sampling and disabled-effect shader guards. See docs/PBR_GPU_OPTIMIZATION.md.
 - Merged (PR #71, Windows and Mesa GL CI passed): shared production GLSL files, desktop/ES shader validation and Mesa EGL framebuffer smoke checks. See docs/PBR_GL_SMOKE.md.
 - Merged (PR #72, Windows and Mesa GL CI passed): bounded asynchronous Ogg Vorbis analysis, per-channel waveform and audio metadata, read-only document preview. See docs/SOUND_WAVEFORM.md.
-- Source implemented (CI pending): explicit default-device mono/stereo OGG playback, pause/resume/stop, volume, playhead and tab lifecycle guards. See docs/SOUND_PLAYBACK.md.
-- Planned: Windows hardware GUI integration, measured performance; seeking, looping, waveform selections, audio transforms and sound event editor; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #73, Windows and Mesa GL CI passed): explicit default-device mono/stereo OGG playback, pause/resume/stop, volume, playhead and tab lifecycle guards. See docs/SOUND_PLAYBACK.md.
+- Source implemented (CI pending): shared PCM clip source, waveform/slider seek, full and A-B loop, loop-aware playhead and paused seek. See docs/SOUND_TRANSPORT.md.
+- Planned: Windows hardware GUI integration, measured performance; waveform zoom and selection, audio transforms and sound event editor; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #72)
+## Initial regression tests (Windows CI passed through PR #73)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
