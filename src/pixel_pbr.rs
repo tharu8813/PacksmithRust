@@ -102,7 +102,7 @@ impl Pixel{
             }
             if let Some(n)=&s.notice{ui.label(n);}
         });
-        self.pbr.lab.show(ui,project,name,&self.image);
+        self.pbr.lab.show(ui,project,name,&self.image,self.selection.region);
     }
 }
 #[cfg(test)]

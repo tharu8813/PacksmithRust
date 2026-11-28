@@ -52,14 +52,32 @@ fn preview(im:&RgbaImage,channel:usize)->RgbaImage{
     }
     sampled
 }
+fn specular_controls(ui:&mut Ui,p:&mut Material){
+    ui.add(egui::Slider::new(&mut p.roughness,0..=100).text("선형 거칠기 %"));
+    ui.checkbox(&mut p.metal,"금속 재질");
+    if p.metal{ui.add(egui::Slider::new(&mut p.metal_id,230..=255).text("금속 코드 (255 = 알베도 기반)"));}
+    else{ui.add(egui::Slider::new(&mut p.f0,0..=229).text("F0 (바이트)"));}
+    ui.horizontal_wrapped(|ui|{
+        ui.selectable_value(&mut p.blue,Blue::Porosity,"다공성");
+        ui.selectable_value(&mut p.blue,Blue::Scattering,"표면하 산란");
+    });
+    if p.blue==Blue::Porosity{ui.add(egui::Slider::new(&mut p.porosity,0..=64).text("다공성 (바이트)"));}
+    else{ui.add(egui::Slider::new(&mut p.scattering,0..=100).text("산란 %"));}
+    ui.checkbox(&mut p.emission_enabled,"발광 값 직접 지정");
+    if p.emission_enabled{ui.add(egui::Slider::new(&mut p.emission,0..=254).text("발광 (바이트)"));}
+    ui.weak("R=인지적 매끄러움 · G=F0/금속 · B=다공성/산란 · A=발광 (255=미사용)");
+}
+#[path="pixel_labpbr_mask.rs"]
+mod masks;
 #[derive(Default)]
 pub(super) struct Lab{
     params:Material,output:Option<RgbaImage>,texture:Option<TextureHandle>,channel:usize,
-    preview_key:Option<usize>,notice:Option<String>,
+    preview_key:Option<usize>,notice:Option<String>,mask:masks::Mask,mask_enabled:bool,alternate:Material,
 }
 impl Lab{
-    pub(super) fn invalidate(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
-    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage){
+    pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;}
+    fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
+    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>){
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
             let before=self.params;
             let p=&mut self.params;
@@ -75,29 +93,31 @@ impl Lab{
                 ui.checkbox(&mut p.wrap,"반복 타일 경계");
                 ui.weak("R=X · G=Y (아래 방향 양수) · B=AO · A=높이 (최소 1)");
             }else{
-                ui.add(egui::Slider::new(&mut p.roughness,0..=100).text("선형 거칠기 %"));
-                ui.checkbox(&mut p.metal,"금속 재질");
-                if p.metal{ui.add(egui::Slider::new(&mut p.metal_id,230..=255).text("금속 코드 (255 = 알베도 기반)"));}
-                else{ui.add(egui::Slider::new(&mut p.f0,0..=229).text("F0 (바이트)"));}
-                ui.horizontal_wrapped(|ui|{
-                    ui.selectable_value(&mut p.blue,Blue::Porosity,"다공성");
-                    ui.selectable_value(&mut p.blue,Blue::Scattering,"표면하 산란");
-                });
-                if p.blue==Blue::Porosity{ui.add(egui::Slider::new(&mut p.porosity,0..=64).text("다공성 (바이트)"));}
-                else{ui.add(egui::Slider::new(&mut p.scattering,0..=100).text("산란 %"));}
-                ui.checkbox(&mut p.emission_enabled,"발광 값 직접 지정");
-                if p.emission_enabled{ui.add(egui::Slider::new(&mut p.emission,0..=254).text("발광 (바이트)"));}
-                ui.weak("R=인지적 매끄러움 · G=F0/금속 · B=다공성/산란 · A=발광 (255=미사용)");
+                specular_controls(ui,p);
             }
-            if before!=self.params{self.invalidate();}
-            ui.weak("합성 이미지 기준 · 재질 값은 균일 적용 · 투명 픽셀은 중립 재질 · A는 투명도가 아닙니다.");
-            ui.weak("애니메이션 프레임 경계 분리 및 게임 내 렌더링은 미지원.");
+            if before!=self.params{self.clear_output();}
             let(w,h)=im.dimensions();
             let allowed=w>0&&h>0&&w as u64*h as u64<=MAX_PIXELS;
+            if self.params.kind==Kind::Specular&&allowed{
+                let mut dirty=ui.checkbox(&mut self.mask_enabled,"픽셀별 두 번째 재질 마스크").changed();
+                if self.mask_enabled{
+                    ui.group(|ui|{
+                        ui.strong("두 번째 재질 (마스크 영역)");
+                        let old=self.alternate;
+                        specular_controls(ui,&mut self.alternate);
+                        dirty|=old!=self.alternate;
+                        dirty|=self.mask.show(ui,im,selection);
+                    });
+                }
+                if dirty{self.clear_output();}
+            }
+            ui.weak("합성 이미지 기준 · 투명 픽셀은 중립 재질 · A는 투명도가 아닙니다.");
+            ui.weak("애니메이션 프레임 경계 분리 및 게임 내 렌더링은 미지원.");
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
             if ui.add_enabled(allowed,egui::Button::new("LabPBR 맵 생성")).clicked(){
-                self.invalidate();
-                match pack(im,self.params){Ok(v)=>self.output=Some(v),Err(e)=>self.notice=Some(format!("생성 실패: {e:#}"))}
+                self.clear_output();
+                let result=if self.params.kind==Kind::Specular&&self.mask_enabled{masks::pack_masked(im,self.params,self.alternate,&self.mask)}else{pack(im,self.params)};
+                match result{Ok(v)=>self.output=Some(v),Err(e)=>self.notice=Some(format!("생성 실패: {e:#}"))}
             }
             if let Some(out)=&self.output{
                 ui.horizontal_wrapped(|ui|{

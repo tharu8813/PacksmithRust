@@ -72,7 +72,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #52, Windows CI passed): paginated physical-slot thumbnail navigation, source/target selection and live cache invalidation. See docs/ANIMATION_THUMBNAILS.md.
 - Merged (PR #53, Windows CI passed): bounded generic PBR height/normal map generator, preview and safe external PNG export. See docs/PBR_MAPS.md.
 - Source implemented (CI pending): LabPBR 1.3 normal/specular packing with material controls, channel inspection and no-clobber external export. See docs/LABPBR.md.
-- Planned: per-pixel material masks, companion file management, frame-aware maps and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): binary per-pixel LabPBR specular material mask, rectangle/single pixel/color selection, independent alternate material, and mask preview. See docs/LABPBR_MASKS.md.
+- Planned: normal-map masks, companion file management, frame-aware maps and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
