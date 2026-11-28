@@ -407,6 +407,7 @@ Content::Pixel(pixel)=>{
         changed|=pixel.sheet_ui(ui,p,&n,meta);
         structural_request=pixel.structural_ui(ui,&p.dir,&n,meta,png_clean&&!changed&&companion.is_some_and(|d|!d.dirty()));
     }
+    pixel.gui_atlas_ui(ui,&n);
     changed|=pixel.ui(ui,&mut self.pixel_clipboard,&mut self.pixel_palette,p);
     let saved=if png_clean&&!changed&&structural_request.is_none()&&!replace{Some(doc.saved.as_slice())}else{None};
     let open_names:Vec<&str>=earlier.iter().chain(later.iter()).map(|d|d.name.as_str()).collect();
