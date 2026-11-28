@@ -125,7 +125,7 @@ impl Preview{
     fn poll(&mut self,ui:&Ui){
         let Some(p)=&self.pending else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("HUD worker stopped"))};
-        let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{return;}
+        let cancelled=p.cancel.load(Ordering::Relaxed);self.pending=None;if cancelled{self.error=Some("미리보기 로드 취소됨".into());return;}
         match result{
             Ok((p,cache,stats))=>{
                 self.cache=cache;self.stats=stats;
@@ -143,13 +143,14 @@ impl Preview{
         let key=Key::new(gui_live::with_meta(SPECS.iter().flat_map(|s|[modern_path(*s),legacy_path(*s)])),docs);
         if self.live.stale(&key){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}self.scene=None;}
         self.poll(ui);let mut open=None;
-        if self.live.stale(&key)&&self.pending.is_none(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
+        if self.live.ready(&key,self.pending.is_some(),WORKER.load(Ordering::Acquire)){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,false){self.live.mark(key.clone());self.error=Some(format!("{e:#}"));}}
         ui.weak("열린 편집 탭 우선 · 최초 로드 후 관련 변경 자동 반영 · 모의 HUD 화면");
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(self.pending.is_none(),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
+            if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire),egui::Button::new("HUD 로드 / 갱신")).clicked(){if let Err(e)=self.start(ui,project,entries,key.clone(),docs,true){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
         });
-        if self.pending.is_some(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_some()||(self.live.stale(&key)&&WORKER.load(Ordering::Acquire)){ui.ctx().request_repaint_after(Duration::from_millis(100));}
+        if self.pending.is_none()&&WORKER.load(Ordering::Acquire){ui.weak("이전 작업 종료 중");ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(scene)=&self.scene else{return None;};
         ui.weak(format!("리소스 캐시 재사용 {} · 신규 읽기/복사 {}",self.stats.hits,self.stats.reads));ui.weak(self.gpu.stats().summary());

@@ -21,6 +21,8 @@ impl Refresh{
     pub(crate) fn stale(&self,key:&Key)->bool{self.enabled&&self.last.as_ref()!=Some(key)}
     pub(crate) fn mark(&mut self,key:Key){self.enabled=true;self.last=Some(key);}
     pub(crate) fn invalidate(&mut self){self.last=None;}
+    // Busy is transient: never acknowledge an unstarted revision.
+    pub(crate) fn ready(&self,key:&Key,pending:bool,worker_busy:bool)->bool{self.stale(key)&&!pending&&!worker_busy}
 }
 pub(crate) fn with_meta(names:impl IntoIterator<Item=String>)->BTreeSet<String>{
     let mut out=BTreeSet::new();for n in names{let meta=format!("{n}.mcmeta");if crate::gui_scaling::supported(&meta){out.insert(meta);}out.insert(n);}out
@@ -146,6 +148,13 @@ mod tests{
         docs[1].revision=revision();assert!(!r.stale(&Key::new(needed.clone(),&docs)));
         docs[0].revision=revision();assert!(r.stale(&Key::new(needed.clone(),&docs)));
         assert!(r.stale(&Key::new(needed,&[])));
+    }
+    #[test]fn busy_worker_does_not_consume_refresh(){
+        let key=Key::new(BTreeSet::new(),&[]);let mut refresh=Refresh::default();
+        refresh.mark(key.clone());refresh.invalidate();
+        assert!(!refresh.ready(&key,false,true));assert!(!refresh.ready(&key,true,false));
+        assert!(refresh.stale(&key));assert!(refresh.ready(&key,false,false));
+        refresh.mark(key.clone());assert!(!refresh.ready(&key,false,false));
     }
     #[test]fn cache_keeps_only_matching_revisions_and_dependencies(){
         let a="a.png";let b="b.png";let c="c.png";
