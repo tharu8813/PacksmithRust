@@ -5,6 +5,8 @@ use std::{collections::VecDeque,sync::Arc};
 mod layer_store;
 #[path="pixel_selection.rs"]
 mod pixel_selection;
+#[path="pixel_move_preview.rs"]
+mod pixel_move_preview;
 #[path="pixel_shapes.rs"]
 mod pixel_shapes;
 #[path="pixel_palette.rs"]
@@ -95,7 +97,7 @@ impl Pixel{
         self.stack.layers.len()!=1||self.stack.layers[0].opacity!=255||!self.stack.layers[0].visible||self.stack.layers[0].locked||self.stack.layers[0].name!="원본"
     }
     fn snapshot(&mut self){
-        self.shape=None;self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
+        self.shape=None;self.selection.cancel_gesture();self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
         self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
     }
     fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;}
@@ -228,12 +230,15 @@ impl Pixel{
             let(rect,r)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
             if ui.is_enabled()&&(r.clicked_by(egui::PointerButton::Primary)||r.is_pointer_button_down_on()&&ui.input(|i|i.pointer.primary_pressed())){r.request_focus();}
             if self.canvas_shortcuts(ui,&r,clipboard){stroke_changed=true;ui.ctx().request_repaint();return;}
+            let selection_tool=matches!(self.tool,Tool::Select|Tool::Move);
+            if selection_tool{stroke_changed|=self.selection_canvas(ui,rect,&r);self.last=None;}
+            self.update_move_preview(ui);
             painter.rect_filled(rect,0.,Color32::from_gray(75));let step=(self.zoom*2.).max(8.);
             let cols=(rect.width()/step).ceil()as usize;let rows=(rect.height()/step).ceil()as usize;
             if cols.saturating_mul(rows)<30000{for y in 0..rows{for x in 0..cols{if (x+y)%2==0{
                 let p=rect.min+Vec2::new(x as f32*step,y as f32*step);painter.rect_filled(egui::Rect::from_min_size(p,Vec2::splat(step)).intersect(rect),0.,Color32::from_gray(125));
             }}}}
-            if let Some(t)=&self.tex{painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
+            if let Some(t)=self.selection.move_texture().or(self.tex.as_ref()){painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
             if self.grid&&self.zoom>=6.&&self.image.width()+self.image.height()<1500{
                 for x in 0..=self.image.width(){let x=rect.left()+x as f32*self.zoom;painter.line_segment([egui::pos2(x,rect.top()),egui::pos2(x,rect.bottom())],(0.5f32,Color32::from_black_alpha(90)));}
                 for y in 0..=self.image.height(){let y=rect.top()+y as f32*self.zoom;painter.line_segment([egui::pos2(rect.left(),y),egui::pos2(rect.right(),y)],(0.5f32,Color32::from_black_alpha(90)));}
@@ -241,8 +246,7 @@ impl Pixel{
             if pixel_shapes::is_shape(self.tool){
                 stroke_changed|=self.shape_canvas(ui,rect,&r);
                 self.last=None;
-            }else if matches!(self.tool,Tool::Select|Tool::Move){
-                stroke_changed|=self.selection_canvas(ui,rect,&r);
+            }else if selection_tool{
                 self.last=None;
             }else if (r.is_pointer_button_down_on()||r.clicked())&&r.interact_pointer_pos().is_some_and(|p|rect.contains(p))&&(self.stack.editable()||self.tool==Tool::Pick){
                 let p=r.interact_pointer_pos().unwrap();
@@ -258,6 +262,7 @@ impl Pixel{
                 self.last=Some((x,y));ui.ctx().request_repaint();
             }else{self.last=None;}
             self.selection.paint(ui,rect,self.zoom);
+            if self.selection.preview_limited(){painter.text(rect.intersect(ui.clip_rect()).left_top()+Vec2::new(8.,8.),egui::Align2::LEFT_TOP,"대형 이미지 · 윤곽 미리보기",egui::FontId::proportional(13.),Color32::YELLOW);}
         });
         if stroke_changed{if matches!(self.tool,Tool::Pen|Tool::Fill|Tool::Line|Tool::Rectangle|Tool::RectangleFilled|Tool::Ellipse|Tool::EllipseFilled){palette.record(self.color);}self.changed();ui.ctx().request_repaint();}
         changed||stroke_changed
