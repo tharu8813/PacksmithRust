@@ -81,7 +81,14 @@ fn decode(bytes:Vec<u8>,cancel:&AtomicBool,playback:bool)->Result<(Analysis,Vec<
             return Ok((Analysis{rate,wave:wave.finish()},pcm));
         };
         wave.push(&packet,cancel)?;
-        if playback{pcm.try_reserve(packet.len()).context("PCM allocation failed")?;pcm.extend_from_slice(&packet);}
+        if playback{
+            let needed=pcm.len()+packet.len();
+            if needed>pcm.capacity(){
+                let target=needed.max(pcm.capacity().saturating_mul(2)).min(MAX_SAMPLES as usize);
+                pcm.try_reserve_exact(target-pcm.len()).context("PCM allocation failed")?;
+            }
+            pcm.extend_from_slice(&packet);
+        }
     }
     bail!("OGG packet limit exceeded")
 }
@@ -423,6 +430,8 @@ impl Preview{
         let mut loop_changed=false;
         let mut apply_selection=false;
         let mut edit_request=None;
+        // Snapshot worker state before borrowing the analysis for UI rendering.
+        let busy=self.busy();
         if let Some(a)=&self.result{
             let duration=a.wave.frames as f64/a.rate as f64;
             ui.label(format!("Vorbis · {} Hz · {} 채널 · {:.3}초 · {} PCM 프레임",a.rate,a.wave.channels,duration,a.wave.frames));
@@ -431,7 +440,7 @@ impl Preview{
             let mut mode=self.loop_mode;
             let mut region=self.region.unwrap_or(Range{start:0,end:a.wave.frames});
             let old=region;
-            ui.add_enabled_ui(!self.busy(),|ui|{
+            ui.add_enabled_ui(!busy,|ui|{
                 ui.horizontal_wrapped(|ui|{
                     ui.selectable_value(&mut mode,LoopMode::Off,"반복 끔");
                     ui.selectable_value(&mut mode,LoopMode::Full,"전체 반복");
@@ -480,15 +489,15 @@ impl Preview{
                 if let Some(r)=self.selected{
                     ui.label(format!("선택 {:.3}–{:.3}초 ({:.3}초)",r.start as f64/a.rate as f64,r.end as f64/a.rate as f64,(r.end-r.start)as f64/a.rate as f64));
                 }else{ui.weak("드래그하여 편집 구간 선택");}
-                if ui.add_enabled(self.selected.is_some()&&!self.busy(),egui::Button::new("선택 구간 반복")).clicked(){apply_selection=true;}
-                if ui.add_enabled(self.selected.is_some(),egui::Button::new("선택 해제")).clicked(){self.selected=None;self.drag_anchor=None;}
-                if ui.button("전체 선택").clicked(){self.selected=Range::new(0,total,total);}
+                if ui.add_enabled(self.selected.is_some()&&!busy,egui::Button::new("선택 구간 반복")).clicked(){apply_selection=true;}
+                if ui.add_enabled(!busy&&self.selected.is_some(),egui::Button::new("선택 해제")).clicked(){self.selected=None;self.drag_anchor=None;}
+                if ui.add_enabled(!busy,egui::Button::new("전체 선택")).clicked(){self.selected=Range::new(0,total,total);}
             });
             for ch in 0..a.wave.channels{
                 ui.label(format!("채널 {}",ch+1));
                 let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width().max(1.),60.),egui::Sense::click_and_drag());
                 let to_frame=|pos:Pos2|fraction_frame(view,((pos.x-rect.left())/rect.width())as f64);
-                if !self.busy(){
+                if !busy{
                     if response.drag_started(){
                         let origin=ui.ctx().input(|i|i.pointer.press_origin()).or_else(||response.interact_pointer_pos());
                         if let Some(pos)=origin{self.drag_anchor=Some((ch,to_frame(pos)));self.selected=None;}
@@ -672,7 +681,7 @@ mod tests{
         assert!(transform(&s,Range{start:1,end:2},Edit::Gain(200),&AtomicBool::new(true)).is_err());
     }
     #[test]fn draft_history_restores_clean_revision(){
-        let s=fixture();let mut d=Draft{current:s.clone(),undo:vec![],redo:vec![],next_revision:1,_lease:DraftLease};
+        let s=fixture();let lease=DraftLease::acquire().expect("exclusive draft fixture");let mut d=Draft{current:s.clone(),undo:vec![],redo:vec![],next_revision:1,_lease:lease};
         let edited=transform(&s,Range{start:1,end:2},Edit::Silence,&AtomicBool::new(false)).unwrap().unwrap();
         d.apply(edited);assert_ne!(d.current.revision,0);assert!(d.undo());assert_eq!(d.current.revision,0);assert!(d.redo());assert_ne!(d.current.revision,0);
         for _ in 0..12{d.apply(s.clone());}assert!(d.undo.len()<=HISTORY_COUNT);assert!(d.redo.is_empty());
