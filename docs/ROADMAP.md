@@ -77,13 +77,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #57, Windows CI passed): separate normal-map AO/height override mask with independent history and PNG exchange; preserves base XY. See docs/LABPBR_NORMAL_MASK.md.
 - Merged (PR #58, Windows CI passed): versioned project-local LabPBR settings and binary masks, explicit atomic save/restore, source fingerprint validation and bounded JSON. See docs/LABPBR_STORAGE.md.
 - Merged (PR #59, Windows CI passed): direct new project PBR companion creation, exact RGBA read-only inspection, source revision and no-clobber guards. See docs/LABPBR_COMPANIONS.md.
-- Source implemented (CI pending): guarded existing PBR override replacement, exact inspected-byte comparison and editor-only version backups. See docs/LABPBR_COMPANION_UPDATE.md.
-- Planned: frame-aware maps and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Merged (PR #60, Windows CI passed): guarded existing PBR override replacement, exact inspected-byte comparison and editor-only version backups. See docs/LABPBR_COMPANION_UPDATE.md.
+- Source implemented (CI pending): metadata-aware frame-local generic and LabPBR normal sampling, preserved physical sheet layout and masks, external PNG export. See docs/PBR_ANIMATION.md.
+- Planned: animated companion publication and PBR rendering; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #59)
+## Initial regression tests (Windows CI passed through PR #60)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

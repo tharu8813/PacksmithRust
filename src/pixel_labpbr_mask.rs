@@ -221,10 +221,12 @@ fn validate_mask(im:&RgbaImage,mask:&Mask)->Result<()>{
     if mask.dims.is_some_and(|d|d!=(w,h))||mask.dims.is_some()&&mask.bits.len()!=(w*h)as usize||mask.dims.is_none()&&!mask.bits.is_empty(){bail!("Mask dimensions changed");}
     Ok(())
 }
-pub(super) fn pack_normal_masked(im:&RgbaImage,base:Material,alt:NormalOverride,mask:&Mask)->Result<RgbaImage>{
+#[cfg(test)]
+pub(super) fn pack_normal_masked(im:&RgbaImage,base:Material,alt:NormalOverride,mask:&Mask)->Result<RgbaImage>{pack_normal_masked_grid(im,base,alt,mask,None)}
+pub(super) fn pack_normal_masked_grid(im:&RgbaImage,base:Material,alt:NormalOverride,mask:&Mask,grid:super::FrameSize)->Result<RgbaImage>{
     validate_mask(im,mask)?;
     if base.kind!=Kind::Normal||alt.height_enabled&&!alt.luma&&alt.fixed_height==0{bail!("Invalid normal override");}
-    let mut out=super::pack(im,base)?;
+    let mut out=super::pack_grid(im,base,grid)?;
     let w=im.width();
     for (x,y,p) in out.enumerate_pixels_mut(){
         let src=*im.get_pixel(x,y);
@@ -341,6 +343,14 @@ mod tests{
         assert_eq!(out.get_pixel(0,0)[3],super::super::height(*im.get_pixel(0,0),true).max(1));
         let ao=NormalOverride{ao:0,..Default::default()};
         assert_eq!(pack_normal_masked(&im,base,ao,&m).unwrap().get_pixel(0,0)[3],255);
+    }
+    #[test]fn masked_normal_uses_frame_local_gradients(){
+        let im=RgbaImage::from_fn(2,4,|_,y|{let v=if y<2{10}else{220};Rgba([v,v,v,255])});
+        let mut m=Mask::default();m.region(&im,Region{x:0,y:2,w:2,h:2},false);
+        let base=Material{ao:255,wrap:true,..Default::default()};
+        let alt=NormalOverride{ao:20,..Default::default()};
+        let out=pack_normal_masked_grid(&im,base,alt,&m,Some((2,2))).unwrap();
+        for (_,y,p) in out.enumerate_pixels(){assert_eq!(p.0,[128,128,if y<2{255}else{20},if y<2{10}else{220}]);}
     }
     #[test]fn normal_mask_empty_disabled_invalid(){
         let im=source();let mut m=Mask::default();

@@ -1,5 +1,5 @@
 //! LabPBR 1.3 channel packing. Alpha is material data, never opacity.
-use super::{generate,height,Map,Params,MAX_PIXELS};
+use super::{generate_grid,height,Map,Params,MAX_PIXELS,FrameSize};
 use crate::{core::Project,pixel::{pixel_effects,pixel_selection::Region,pixel_sheet}};
 use anyhow::{bail,Result};
 use serde::{Serialize,Deserialize};
@@ -29,7 +29,8 @@ fn specular(p:Material)->Result<Rgba<u8>>{
     let a=if p.emission_enabled{p.emission}else{255};
     Ok(Rgba([r,g,b,a]))
 }
-fn pack(im:&RgbaImage,p:Material)->Result<RgbaImage>{
+fn pack(im:&RgbaImage,p:Material)->Result<RgbaImage>{pack_grid(im,p,None)}
+fn pack_grid(im:&RgbaImage,p:Material,grid:FrameSize)->Result<RgbaImage>{
     let(w,h)=im.dimensions();
     if w==0||h==0||w as u64*h as u64>MAX_PIXELS{bail!("LabPBR generation exceeds 1048576 pixels");}
     if p.kind==Kind::Specular{
@@ -37,7 +38,7 @@ fn pack(im:&RgbaImage,p:Material)->Result<RgbaImage>{
         // Neutral, non-emissive defaults for pixels absent from the albedo.
         return Ok(RgbaImage::from_fn(w,h,|x,y|if im.get_pixel(x,y)[3]==0{Rgba([0,10,0,255])}else{v}));
     }
-    let mut normal=generate(im,Params{map:Map::Normal,strength:p.strength,invert_height:p.invert,flip_y:true,wrap:p.wrap})?;
+    let mut normal=generate_grid(im,Params{map:Map::Normal,strength:p.strength,invert_height:p.invert,flip_y:true,wrap:p.wrap},grid)?;
     for (x,y,v) in normal.enumerate_pixels_mut(){
         let src=*im.get_pixel(x,y);
         if src[3]==0{*v=Rgba([128,128,255,255]);continue;}
@@ -84,8 +85,8 @@ pub(super) struct Lab{
 }
 impl Lab{
     pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;self.companions=Default::default();}
-    fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
-    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str])->bool{
+    pub(super) fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;}
+    pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str],grid:FrameSize,valid:bool)->bool{
         egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
             let before=self.params;
             let p=&mut self.params;
@@ -144,15 +145,15 @@ impl Lab{
                 if dirty{self.clear_output();}
             }
             ui.weak("합성 이미지 기준 · 투명 픽셀은 중립 재질 · A는 투명도가 아닙니다.");
-            ui.weak("애니메이션 프레임 경계 분리 및 게임 내 렌더링은 미지원.");
+            ui.weak("애니메이션은 물리 프레임별 생성 후 외부 PNG로 저장할 수 있습니다. 프로젝트 애니메이션 동반 파일 생성 및 게임 내 렌더링은 미지원.");
             if allowed{self.store_ui(ui,project,name,im);}
             if !allowed{ui.colored_label(Color32::YELLOW,"생성 한도: 1,048,576 픽셀");}
-            if ui.add_enabled(allowed,egui::Button::new("LabPBR 맵 생성")).clicked(){
+            if ui.add_enabled(allowed&&valid,egui::Button::new("LabPBR 맵 생성")).clicked(){
                 self.clear_output();
                 let result=match self.params.kind{
                     Kind::Specular if self.mask_enabled=>masks::pack_masked(im,self.params,self.alternate,&self.mask),
-                    Kind::Normal if self.normal_mask_enabled=>masks::pack_normal_masked(im,self.params,self.normal_alternate,&self.normal_mask),
-                    _=>pack(im,self.params),
+                    Kind::Normal if self.normal_mask_enabled=>masks::pack_normal_masked_grid(im,self.params,self.normal_alternate,&self.normal_mask,grid),
+                    _=>pack_grid(im,self.params,grid),
                 };
                 match result{Ok(v)=>self.output=Some(v),Err(e)=>self.notice=Some(format!("생성 실패: {e:#}"))}
             }
@@ -221,6 +222,13 @@ mod tests{
         assert_eq!(out.get_pixel(0,0).0,[128,128,42,1]);
         assert_eq!(out.get_pixel(1,0).0,[128,128,255,255]);
         assert_eq!(pack(&im,Material{height_from_luma:false,..p}).unwrap().get_pixel(0,0)[3],255);
+    }
+    #[test]fn labpbr_frame_normals_keep_ao_and_height(){
+        let im=RgbaImage::from_fn(2,4,|_,y|{let v=if y<2{30}else{200};Rgba([v,v,v,255])});
+        let p=Material{ao:42,wrap:true,..Default::default()};
+        let out=pack_grid(&im,p,Some((2,2))).unwrap();
+        for (_,y,p) in out.enumerate_pixels(){assert_eq!(p.0,[128,128,42,if y<2{30}else{200}]);}
+        assert_ne!(pack(&im,p).unwrap(),out);
     }
     #[test]fn normal_y_direction_and_budget(){
         let im=RgbaImage::from_fn(3,3,|_,y|{let v=(y*100)as u8;Rgba([v,v,v,255])});
