@@ -105,7 +105,7 @@ impl Mask{
         }
         Ok(self.edit(im,|x,y,_,_|mask.get_pixel(x,y)[0]==255))
     }
-    pub(super) fn show(&mut self,ui:&mut Ui,im:&RgbaImage,selection:Option<Region>,project:&Project,name:&str)->bool{
+    pub(super) fn show(&mut self,ui:&mut Ui,im:&RgbaImage,selection:Option<Region>,project:&Project,name:&str,suffix:&str)->bool{
         let(w,h)=im.dimensions();
         if w==0||h==0||w as u64*h as u64>MAX_PIXELS{return false;}
         let mut changed=false;
@@ -151,7 +151,7 @@ impl Mask{
             }
             if ui.button("마스크 PNG 외부 저장").clicked(){
                 let stem=name.rsplit('/').next().unwrap_or("texture.png").strip_suffix(".png").unwrap_or("texture");
-                if let Some(path)=rfd::FileDialog::new().add_filter("PNG",&["png"]).set_file_name(format!("{stem}-material-mask.png")).save_file(){
+                if let Some(path)=rfd::FileDialog::new().add_filter("PNG",&["png"]).set_file_name(format!("{stem}-{suffix}-material-mask.png")).save_file(){
                     self.notice=Some(match pixel_sheet::export_frame(&project.dir,&path,&self.mask_image(im)){
                         Ok(())=>"마스크 저장 완료".into(),Err(e)=>format!("저장 실패: {e:#}")
                     });
@@ -189,14 +189,43 @@ impl Mask{
             }
             if response.clicked()||response.drag_stopped(){self.end_stroke();}
         }
-        ui.weak("캔버스 클릭/드래그로 직접 추가·제거. 주황색 = 두 번째 재질. 큰 텍스처의 정밀 선택은 좌표 입력을 사용하세요.");
+        ui.weak("캔버스 클릭/드래그로 직접 추가·제거. 주황색 = 재정의 영역. 큰 텍스처의 정밀 선택은 좌표 입력을 사용하세요.");
         changed
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct NormalOverride{
+    pub(super) ao_enabled:bool,pub(super) ao:u8,
+    pub(super) height_enabled:bool,pub(super) luma:bool,pub(super) fixed_height:u8,
+}
+impl Default for NormalOverride{
+    fn default()->Self{Self{ao_enabled:true,ao:128,height_enabled:false,luma:false,fixed_height:255}}
+}
+fn validate_mask(im:&RgbaImage,mask:&Mask)->Result<()>{
+    let(w,h)=im.dimensions();
+    if w==0||h==0||w as u64*h as u64>MAX_PIXELS{bail!("Invalid masked source");}
+    if mask.dims.is_some_and(|d|d!=(w,h))||mask.dims.is_some()&&mask.bits.len()!=(w*h)as usize||mask.dims.is_none()&&!mask.bits.is_empty(){bail!("Mask dimensions changed");}
+    Ok(())
+}
+pub(super) fn pack_normal_masked(im:&RgbaImage,base:Material,alt:NormalOverride,mask:&Mask)->Result<RgbaImage>{
+    validate_mask(im,mask)?;
+    if base.kind!=Kind::Normal||alt.height_enabled&&!alt.luma&&alt.fixed_height==0{bail!("Invalid normal override");}
+    let mut out=super::pack(im,base)?;
+    let w=im.width();
+    for (x,y,p) in out.enumerate_pixels_mut(){
+        let src=*im.get_pixel(x,y);
+        if src[3]==0||!mask.selected(x,y,w){continue;}
+        if alt.ao_enabled{p[2]=alt.ao;}
+        if alt.height_enabled{
+            p[3]=if alt.luma{super::height(src,base.invert).max(1)}else{alt.fixed_height};
+        }
+    }
+    Ok(out)
+}
 pub(super) fn pack_masked(im:&RgbaImage,base:Material,alternate:Material,mask:&Mask)->Result<RgbaImage>{
     let(w,h)=im.dimensions();
-    if w==0||h==0||w as u64*h as u64>MAX_PIXELS||base.kind!=Kind::Specular{bail!("Invalid masked specular source");}
-    if mask.dims.is_some_and(|d|d!=(w,h))||mask.dims.is_some()&&mask.bits.len()!=(w*h)as usize{bail!("Mask dimensions changed");}
+    validate_mask(im,mask)?;
+    if base.kind!=Kind::Specular{bail!("Invalid masked specular source");}
     let a=specular(base)?;let b=specular(alternate)?;
     Ok(RgbaImage::from_fn(w,h,|x,y|if im.get_pixel(x,y)[3]==0{Rgba([0,10,0,255])}else if mask.selected(x,y,w){b}else{a}))
 }
@@ -273,6 +302,51 @@ mod tests{
         let path=dir.path().join("mask.png");pixel_sheet::export_frame(&root,&path,&m.mask_image(&im)).unwrap();
         let mut n=Mask::default();assert!(n.import(&im,&pixel_sheet::read_frame(&path).unwrap()).unwrap());assert_eq!(m.bits,n.bits);
         assert!(pixel_sheet::export_frame(&root,&path,&m.mask_image(&im)).is_err());
+    }
+    #[test]fn normal_mask_changes_only_selected_ba(){
+        let im=source();let mut m=Mask::default();
+        m.region(&im,Region{x:0,y:0,w:1,h:2},false);
+        let base=Material::default();
+        let plain=super::super::pack(&im,base).unwrap();
+        let alt=NormalOverride{ao_enabled:true,ao:17,height_enabled:true,luma:false,fixed_height:31};
+        let out=pack_normal_masked(&im,base,alt,&m).unwrap();
+        for (x,y,p) in out.enumerate_pixels(){
+            let q=plain.get_pixel(x,y);
+            assert_eq!(&p.0[..2],&q.0[..2]);
+            if x==0{assert_eq!(&p.0[2..],&[17,31]);}else{assert_eq!(p,q);}
+        }
+        assert_eq!(out.get_pixel(2,1).0,[128,128,255,255]);
+    }
+    #[test]fn normal_override_channels_independent_and_luma_inversion(){
+        let im=source();let mut m=Mask::default();m.edit(&im,|_,_,_,_|true);
+        let base=Material{height_from_luma:false,invert:true,..Default::default()};
+        let plain=super::super::pack(&im,base).unwrap();
+        let alt=NormalOverride{ao_enabled:false,height_enabled:true,luma:true,..Default::default()};
+        let out=pack_normal_masked(&im,base,alt,&m).unwrap();
+        assert_eq!(out.get_pixel(0,0)[2],plain.get_pixel(0,0)[2]);
+        assert_eq!(out.get_pixel(0,0)[3],super::super::height(*im.get_pixel(0,0),true).max(1));
+        let ao=NormalOverride{ao:0,..Default::default()};
+        assert_eq!(pack_normal_masked(&im,base,ao,&m).unwrap().get_pixel(0,0)[3],255);
+    }
+    #[test]fn normal_mask_empty_disabled_invalid(){
+        let im=source();let mut m=Mask::default();
+        let base=Material::default();
+        let plain=super::super::pack(&im,base).unwrap();
+        assert_eq!(pack_normal_masked(&im,base,NormalOverride::default(),&m).unwrap(),plain);
+        m.edit(&im,|_,_,_,_|true);
+        let disabled=NormalOverride{ao_enabled:false,height_enabled:false,..Default::default()};
+        assert_eq!(pack_normal_masked(&im,base,disabled,&m).unwrap(),plain);
+        assert!(pack_normal_masked(&im,base,NormalOverride{height_enabled:true,fixed_height:0,..Default::default()},&m).is_err());
+        assert!(pack_normal_masked(&RgbaImage::new(2,3),base,disabled,&m).is_err());
+        assert!(pack_normal_masked(&im,Material{kind:Kind::Specular,..base},disabled,&m).is_err());
+    }
+    #[test]fn separate_normal_specular_mask_state(){
+        let im=source();let mut n=Mask::default();let mut s=Mask::default();
+        n.region(&im,Region{x:0,y:0,w:1,h:1},false);
+        s.region(&im,Region{x:1,y:0,w:1,h:1},false);
+        assert!(n.selected(0,0,3)&&!n.selected(1,0,3));
+        assert!(s.selected(1,0,3)&&!s.selected(0,0,3));
+        n.restore(false);assert!(s.selected(1,0,3));
     }
     #[test]fn stale_dimensions_and_budget_rejected(){
         let im=source();let mut m=Mask::default();m.edit(&im,|_,_,_,_|true);
