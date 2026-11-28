@@ -74,7 +74,7 @@ struct PreviewKey{grid:Grid,revision:u64,src:u32,dst:u32}
 #[derive(Default)]
 pub(super) struct Sheet{
     source:Option<(PathBuf,String)>,local:Option<Result<Option<Value>,String>>,
-    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,io:FrameIo,
+    src:u32,dst:u32,all:bool,confirm:bool,preview:Option<PreviewKey>,a:Option<TextureHandle>,b:Option<TextureHandle>,io:FrameIo,batch_export:BatchExport,
 }
 impl Sheet{
     fn invalidate(&mut self){self.preview=None;self.a=None;self.b=None;}
@@ -143,6 +143,7 @@ impl Pixel{
             ui.separator();
             changed|=self.frame_io_ui(ui,project,name,g,s.src,s.dst,&mut s.io);
             if changed{s.invalidate();}
+            self.batch_export_ui(ui,project,name,g,&a,&mut s.batch_export);
             ui.weak("슬롯 수 변경은 프레임 슬롯 추가 / 삭제 패널에서 처리합니다.");
         });self.sheet=s;changed
     }
@@ -276,6 +277,83 @@ impl Pixel{
         changed
     }
 }
+const MAX_EXPORT_PIXELS:u64=16*1024*1024;
+const MAX_EXPORT_ENTRIES:usize=4096;
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Default)]
+enum ExportOrder{#[default] Slots,Playback}
+#[derive(Default)]
+struct BatchExport{order:ExportOrder,raw:bool,notice:Option<String>}
+#[derive(Clone,Debug,serde::Serialize,PartialEq,Eq)]
+struct ExportEntry{file:String,index:u32,ticks:Option<u32>}
+fn export_plan(g:Grid,a:&Animation,order:ExportOrder)->AnyResult<Vec<ExportEntry>>{
+    if g!=Grid::of(a)||g.count()==0||g.w as u64*g.h as u64>MAX_FRAME_PIXELS{bail!("Invalid or oversized frame grid");}
+    let count=match order{ExportOrder::Slots=>g.count()as usize,ExportOrder::Playback=>a.frames.len()};
+    if count==0||count>MAX_EXPORT_ENTRIES||g.w as u64*g.h as u64*count as u64>MAX_EXPORT_PIXELS{bail!("Batch export exceeds 4096 entries or 16777216 pixels");}
+    let result=match order{
+        ExportOrder::Slots=>(0..g.count()).map(|i|ExportEntry{file:format!("frame-{i:04}.png"),index:i,ticks:None}).collect(),
+        ExportOrder::Playback=>a.frames.iter().enumerate().map(|(step,f)|ExportEntry{file:format!("step-{step:04}-frame-{:04}.png",f.index),index:f.index,ticks:Some(f.ticks)}).collect(),
+    };
+    Ok(result)
+}
+fn write_batch<W:Write+std::io::Seek>(writer:W,image:&RgbaImage,g:Grid,a:&Animation,order:ExportOrder,raw:bool)->AnyResult<W>{
+    let entries=export_plan(g,a,order)?;
+    if g.w.checked_mul(g.cols)!=Some(image.width())||g.h.checked_mul(g.rows)!=Some(image.height()){bail!("Image dimensions do not match frame grid");}
+    let mut zip=zip::ZipWriter::new(writer);
+    let opts=zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for entry in &entries{
+        let q=g.cell(entry.index).context("Invalid slot index")?;
+        let frame=q.crop(image).context("Cannot extract frame")?;
+        zip.start_file(&entry.file,opts)?;zip.write_all(&encode_frame(&frame)?)?;
+    }
+    // Manifest preserves timing even for physical-slot export and documents duplicate playback steps.
+    let manifest=serde_json::json!({
+        "format":1,"order":if order==ExportOrder::Slots{"slots"}else{"playback"},
+        "source":if raw{"active_layer"}else{"composite"},
+        "width":g.w,"height":g.h,"columns":g.cols,"rows":g.rows,"interpolate":a.interpolate,
+        "files":entries,"playback":a.frames.iter().map(|f|serde_json::json!({"index":f.index,"ticks":f.ticks})).collect::<Vec<_>>()
+    });
+    zip.start_file("frames.json",opts)?;zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
+    Ok(zip.finish()?)
+}
+fn export_batch(project:&Path,path:&Path,image:&RgbaImage,g:Grid,a:&Animation,order:ExportOrder,raw:bool)->AnyResult<()>{
+    // Complete the archive in a temporary file; no partial final ZIP or clobber.
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    if parent.starts_with(project.canonicalize()?){bail!("Export outside the project directory");}
+    let dest=parent.join(path.file_name().context("Missing output filename")?);
+    if dest.extension().and_then(|s|s.to_str()).is_none_or(|s|!s.eq_ignore_ascii_case("zip")){bail!("Choose a .zip filename");}
+    if std::fs::symlink_metadata(&dest).is_ok(){bail!("Output already exists");}
+    let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
+    write_batch(tmp.as_file_mut(),image,g,a,order,raw)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dest).context("Could not publish archive; existing file is not overwritten")?;
+    Ok(())
+}
+impl Pixel{
+    fn batch_export_ui(&self,ui:&mut Ui,project:&Project,name:&str,g:Grid,a:&Animation,state:&mut BatchExport){
+        ui.collapsing("프레임 일괄 내보내기 (ZIP)",|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.selectable_value(&mut state.order,ExportOrder::Slots,"원본 슬롯 순서");
+                ui.selectable_value(&mut state.order,ExportOrder::Playback,"실제 재생 순서");
+                ui.checkbox(&mut state.raw,"활성 레이어만");
+            });
+            let can=match export_plan(g,a,state.order){
+                Ok(plan)=>{ui.label(format!("PNG {}개 + frames.json · 현재 편집 이미지 기준",plan.len()));true},
+                Err(e)=>{ui.colored_label(Color32::YELLOW,e.to_string());false}
+            };
+            ui.weak("재생 순서는 반복 프레임도 개별 파일로 저장 · 시간/인덱스는 frames.json에 기록 · 프로젝트 외부 새 ZIP만 허용");
+            if ui.add_enabled(can,egui::Button::new("프레임 ZIP 저장")).clicked(){
+                let stem=name.rsplit('/').next().unwrap_or("texture.png").strip_suffix(".png").unwrap_or("texture");
+                if let Some(path)=rfd::FileDialog::new().add_filter("ZIP",&["zip"]).set_file_name(format!("{stem}-frames.zip")).save_file(){
+                    let im=if state.raw{self.stack.layers[self.stack.active].pixels.as_ref()}else{&self.image};
+                    state.notice=Some(match export_batch(&project.dir,&path,im,g,a,state.order,state.raw){
+                        Ok(())=>"프레임 ZIP 내보내기 완료".into(),Err(e)=>format!("내보내기 실패: {e:#}")
+                    });
+                }
+            }
+            if let Some(n)=&state.notice{ui.label(n);}
+        });
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;use image::Rgba;use crate::pixel::Layer;
@@ -347,5 +425,53 @@ mod tests{
         let im=RgbaImage::new(2,1);assert!(export_frame(&root,&root.join("inside.png"),&im).is_err());
         let out=dir.path().join("out.png");export_frame(&root,&out,&im).unwrap();assert_eq!(read_frame(&out).unwrap(),im);
         assert!(export_frame(&root,&out,&RgbaImage::from_pixel(2,1,Rgba([255;4]))).is_err());assert_eq!(read_frame(&out).unwrap(),im);
+    }
+
+    fn export_animation()->Animation{
+        Animation::parse(&serde_json::json!({"animation":{"width":2,"height":1,"frametime":3,"interpolate":true,"frames":[3,{"index":0,"time":7},3]}}),4,2).unwrap().unwrap()
+    }
+    #[test]fn batch_plan_physical_and_repeated_playback(){
+        let a=export_animation();let slots=export_plan(grid(),&a,ExportOrder::Slots).unwrap();
+        assert_eq!(slots.iter().map(|f|f.index).collect::<Vec<_>>(),vec![0,1,2,3]);
+        assert!(slots.iter().all(|f|f.ticks.is_none()));
+        let steps=export_plan(grid(),&a,ExportOrder::Playback).unwrap();
+        assert_eq!(steps.iter().map(|f|(f.index,f.ticks)).collect::<Vec<_>>(),vec![(3,Some(3)),(0,Some(7)),(3,Some(3))]);
+        assert_ne!(steps[0].file,steps[2].file);
+    }
+    #[test]fn batch_zip_png_and_manifest_roundtrip(){
+        let p=fixture();let a=export_animation();
+        let output=write_batch(Cursor::new(vec![]),&p.image,grid(),&a,ExportOrder::Playback,false).unwrap();
+        let mut zip=zip::ZipArchive::new(Cursor::new(output.into_inner())).unwrap();assert_eq!(zip.len(),4);
+        let mut b=vec![];zip.by_name("step-0000-frame-0003.png").unwrap().read_to_end(&mut b).unwrap();
+        assert_eq!(image::load_from_memory_with_format(&b,image::ImageFormat::Png).unwrap().to_rgba8(),p.extract_frame(grid(),3,false).unwrap());
+        let m:Value=serde_json::from_reader(zip.by_name("frames.json").unwrap()).unwrap();
+        assert_eq!(m["playback"][1]["ticks"],7);assert_eq!(m["interpolate"],true);assert_eq!(m["files"][2]["index"],3);
+    }
+    #[test]fn batch_budget_and_wrong_grid(){
+        let a=export_animation();assert!(export_plan(Grid{w:1,..grid()},&a,ExportOrder::Slots).is_err());
+        let m=serde_json::json!({"animation":{"width":1024,"height":1024,"frames":vec![0;17]}});
+        let a=Animation::parse(&m,1024,1024).unwrap().unwrap();
+        assert!(export_plan(Grid::of(&a),&a,ExportOrder::Playback).is_err());
+        assert!(export_plan(Grid::of(&a),&a,ExportOrder::Slots).is_ok());
+    }
+    #[test]fn batch_export_no_overwrite_or_project_output(){
+        let dir=tempfile::tempdir().unwrap();let project=dir.path().join("project");std::fs::create_dir(&project).unwrap();
+        let p=fixture();let a=export_animation();let out=dir.path().join("frames.zip");
+        assert!(export_batch(&project,&project.join("inside.zip"),&p.image,grid(),&a,ExportOrder::Slots,false).is_err());
+        export_batch(&project,&out,&p.image,grid(),&a,ExportOrder::Slots,false).unwrap();
+        let bytes=std::fs::read(&out).unwrap();
+        assert!(export_batch(&project,&out,&p.image,grid(),&a,ExportOrder::Playback,true).is_err());assert_eq!(std::fs::read(&out).unwrap(),bytes);
+    }
+    #[test]fn failed_batch_does_not_publish_partial_archive(){
+        let dir=tempfile::tempdir().unwrap();let project=dir.path().join("project");std::fs::create_dir(&project).unwrap();
+        let out=dir.path().join("broken.zip");let a=export_animation();
+        assert!(export_batch(&project,&out,&RgbaImage::new(1,1),grid(),&a,ExportOrder::Slots,false).is_err());
+        assert!(!out.exists());assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(),1);
+    }
+    #[test]fn raw_manifest_and_no_editor_mutation(){
+        let p=fixture();let before=p.image.clone();let a=export_animation();
+        let out=write_batch(Cursor::new(vec![]),&p.stack.layers[0].pixels,grid(),&a,ExportOrder::Slots,true).unwrap();
+        let mut zip=zip::ZipArchive::new(Cursor::new(out.into_inner())).unwrap();let m:Value=serde_json::from_reader(zip.by_name("frames.json").unwrap()).unwrap();
+        assert_eq!(m["source"],"active_layer");assert_eq!(m["files"].as_array().unwrap().len(),4);assert_eq!(p.image,before);assert!(p.undo.is_empty());
     }
 }
