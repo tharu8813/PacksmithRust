@@ -8,6 +8,9 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::
 use walkdir::WalkDir;
 use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 
+#[path="animation_pair.rs"]
+mod animation_pair;
+
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const OBJECTS: &str = "https://resources.download.minecraft.net";
 const MAX_IMPORT: u64 = 2 * 1024 * 1024 * 1024;
@@ -157,10 +160,11 @@ fn copy_pack_tree(source: &Path, target: &Path) -> Result<()> {
 #[derive(Clone, Debug, Serialize, Deserialize)] pub struct ProjectMeta {pub name:String,pub version:String}
 #[derive(Clone, Debug)] pub struct Project {pub dir:PathBuf,pub meta:ProjectMeta,pub vanilla:Vanilla}
 impl Project {
-    pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{check_import_backup(&dir)?;let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; Ok(Self{dir,meta,vanilla})}
+    pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{check_import_backup(&dir)?;let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; animation_pair::recover(&dir)?; Ok(Self{dir,meta,vanilla})}
     pub fn create(dir:PathBuf,name:String,vanilla:Vanilla,format:(u32,u32))->Result<Self>{if dir.exists()&&fs::read_dir(&dir)?.next().is_some(){bail!("Select an empty project folder");} if name.trim().is_empty(){bail!("Project name is required");} let meta=ProjectMeta{name,version:vanilla.version.clone()}; write_json(&dir.join("pack/pack.mcmeta"),&metadata(format,&meta.name))?; write_json(&dir.join(".packsmith.json"),&meta)?; Ok(Self{dir,meta,vanilla})}
     pub fn pack(&self)->PathBuf{self.dir.join("pack")}
     pub fn has_override(&self,name:&str)->Result<bool>{
+        animation_pair::check_clear(&self.dir)?;
         Ok(joined(&self.pack(),name)?.is_file())
     }
     pub fn palette_path(&self)->Result<PathBuf>{
@@ -168,7 +172,7 @@ impl Project {
         joined(&self.dir,".packsmith-palette.json")
     }
     pub fn layer_path(&self,name:&str,png:&[u8])->Result<PathBuf>{
-        check_import_backup(&self.dir)?;
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         safe_path(name)?;
         if !name.ends_with(".png"){bail!("Layer storage is only for PNG resources");}
         // Keep each PNG version separate, so an interrupted PNG save cannot
@@ -177,15 +181,16 @@ impl Project {
         let version=format!("{:x}",Sha1::digest(png));
         joined(&self.dir,&format!(".packsmith-layers/{key}/{version}.pslayers"))
     }
-    pub fn overrides(&self)->Result<BTreeSet<String>> {let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
-    pub fn local(&self,n:&str)->Option<PathBuf>{let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
-    pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
-    pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
-    pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
-    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
+    pub fn overrides(&self)->Result<BTreeSet<String>> {animation_pair::check_clear(&self.dir)?;let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
+    pub fn local(&self,n:&str)->Option<PathBuf>{animation_pair::check_clear(&self.dir).ok()?;let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
+    pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{animation_pair::check_clear(&self.dir)?;let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
+    pub fn save_animation_pair(&self,n:&str,png:&[u8],meta:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::save(&self.dir,n,png,meta)}
+    pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
+    pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
+    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
         let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")); if out.starts_with(self.pack())||parent.canonicalize().is_ok_and(|p|self.pack().canonicalize().is_ok_and(|pack|p.starts_with(pack))){bail!("Export outside the pack folder");}fs::create_dir_all(parent)?;let mut tmp=tempfile::NamedTempFile::new_in(parent)?;{let mut z=ZipWriter::new(tmp.as_file_mut());for n in names{z.start_file(&n,SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;io::copy(&mut fs::File::open(joined(&self.pack(),&n)?)?,&mut z)?;}z.finish()?;}tmp.as_file().sync_all()?;tmp.persist(out)?;Ok(())}
     pub fn import_zip(&self, path: &Path) -> Result<()> {
-        check_import_backup(&self.dir)?;
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
         let mut z = ZipArchive::new(fs::File::open(path)?)?;
         let stage = tempfile::tempdir_in(&self.dir)?;
         let incoming = stage.path().join("incoming");

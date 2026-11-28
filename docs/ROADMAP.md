@@ -63,7 +63,8 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #43, Windows CI passed): alpha-aware spatial filters, exact native-resolution cached preview and bounded application. See docs/PIXEL_FILTERS.md.
 - Merged (PR #44, Windows CI passed): RGB median-cut/project palette quantization, Floyd–Steinberg and Bayer dithering. See docs/PIXEL_QUANTIZE.md.
 - Source implemented (CI pending): fixed-grid animation source frame selection, copy/swap/clear and native layer editing. See docs/PIXEL_SHEET.md.
-- Planned: structural sheet slot insertion/deletion with coordinated metadata/history/save, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
+- Source implemented (CI pending): explicit paired animation save with checksummed recovery journal and guarded project mutations. See docs/ANIMATION_PAIR_SAVE.md.
+- Planned: structural sheet slot insertion/deletion with coordinated metadata/history, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
