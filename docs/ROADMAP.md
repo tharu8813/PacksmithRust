@@ -4,28 +4,30 @@ Status vocabulary: **source implemented** means code was written, not that it co
 
 ## R0 - Native foundation
 - Source implemented: egui/eframe desktop shell, native dialogs, Korean font loading from local system, resource catalog, project file layout, worker threads, basic cancellation.
-- Unverified: cargo check, cargo test, release build, Windows launch, Korean input and font rendering.
+- Verified: Windows cargo check, cargo test, release build and artifact upload through PR #4. Unverified: Windows launch, Korean input and font rendering.
 - Acceptance gate: Windows CI passes, lockfile checked in, local app starts, smoke-test new/open/close project.
 
 ## R1 - Base resource pipeline
 - Source implemented: official Mojang manifest and client JAR, metadata/asset index, SHA-1 and size checks, versioned JAR cache, external asset object cache, optional eight-thread full asset retrieval, lazy retrieval, metadata fallback/manual override.
 - Source implemented: pack overlay, safe relative paths, staging ZIP import, ZIP output with JSON/PNG checks, original separation.
-- Unverified: actual network tests for old stable, recent stable, snapshot, cancelled/resumed downloads, corrupted cache, compatibility with Python projects. ZIP import now stages a complete merged pack before swapping directories and attempts rollback on rename failure (source implemented; CI pending). An interrupted swap can leave `.packsmith-import-backup`; project opening refuses until the user inspects it. Directory traversal checks are not a sandbox against malicious concurrent filesystem changes.
+- Unverified: actual network tests for old stable, recent stable, snapshot, cancelled/resumed downloads, corrupted cache, compatibility with Python projects. ZIP import now stages a complete merged pack before swapping directories and attempts rollback on rename failure (PR #1 merged; Windows CI passed). An interrupted swap can leave `.packsmith-import-backup`; project opening refuses until the user inspects it. Directory traversal checks are not a sandbox against malicious concurrent filesystem changes.
 
 ## R2 - Editor foundation
 - Source implemented: category catalog, search/filter, thumbnail page, related files, tabs, saved/dirty state, undo/redo, recursive typed JSON forms, PNG editor, GLSL syntax/heuristic validation and completion, optional external glslang.
 - Unverified: actual GUI interaction, performance with tens of thousands of assets, high-resolution images, compiler error mapping. Basic GLSL diagnostics are heuristics; not a full parser. Import preprocessing is approximate.
-- Planned: fast asynchronous thumbnail queue, virtualized grid, persistent recent sessions, robust undo grouping, workspace-level autosave/backup and guided import recovery, rich JSON schemas per game version.
+- Merged with Windows CI passing: asynchronous thumbnail queue (#2), grouped block/item catalog (#3), typed JSON reference graph (#4).
+- Planned: virtualized grid, persistent recent sessions, robust undo grouping, workspace-level autosave/backup and guided import recovery, rich JSON schemas per game version.
 
 ## R3 - Professional rendering and authoring
-- Planned: textured 3D model rendering with GPU (evaluate wgpu vs existing Glow renderer), parent/model inheritance, UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
+- Source implemented in current PR (CI pending): bounded file-parent resolution, texture alias resolution, inherited element/texture/display data and face texture inspection. See docs/MODEL_RESOLUTION.md.
+- Planned: textured 3D model rendering with GPU (evaluate wgpu vs existing Glow renderer), UV editor, element transforms, blockstate variants, item model conditions, entity textures, animation timeline.
 - Planned: shader language server or semantic parser, stage linking, version-aware Mojang preprocessor, GPU preview; compiler bundles only after license/release checks.
 - Planned: layered texture editor, selections, copy/paste, palette management, effects, PBR texture workflow; sound playback and waveform tools; GUI/HUD visual editor; version migration and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Tests supplied (not executed)
+## Initial regression tests (Windows CI passed through PR #4)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
@@ -35,4 +37,4 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - If `pack` is missing but `.packsmith-import-backup` exists, rename the backup to `pack` to restore the original.
 - If both exist, compare and copy them to a safe location before choosing which to retain; remove or move the backup only after verifying the chosen pack. Backup cleanup may have partially completed after a successful swap.
 - Staging needs additional disk space. Concurrent external edits and power-loss durability are not guaranteed; a guided recovery UI remains planned.
-- Added regression tests for unrelated overrides, directory/file conflicts, and unresolved backups. Execution pending CI.
+- Added regression tests for unrelated overrides, directory/file conflicts, and unresolved backups. Windows CI passed in PR #1.
