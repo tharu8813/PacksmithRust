@@ -1,0 +1,56 @@
+# Packsmith Studio · Rust Edition
+
+Version 0.1.0 (Rust rewrite / source preview)
+
+Minecraft Java Edition 리소스팩 편집기. 기존 Python 버전에서 코드를 옮기는 대신, 동작 명세를 참고해 Rust 네이티브 앱으로 새로 작성했습니다. Python, Node.js, WebView2를 실행 의존성으로 사용하지 않습니다. GUI는 egui/eframe 0.31.1 (OpenGL/Glow), 네트워크는 reqwest + rustls, 이미지 처리는 image, 데이터는 serde_json입니다.
+
+## Windows 실행 / 빌드
+
+1. https://rustup.rs/ 에서 Rust stable (MSVC) 설치. 이미 설치했다면 `rustup update stable`.
+2. Visual Studio Build Tools 2022에서 **Desktop development with C++**, Windows SDK를 설치합니다.
+3. 압축을 푼 폴더에서 `Start.bat` 실행. 첫 빌드는 crates.io 접근이 필요합니다.
+4. `Build_EXE.bat`은 테스트 후 release 빌드하여 `dist/PacksmithStudio.exe`에 복사합니다.
+
+직접 실행:
+
+```powershell
+cargo check --all-targets
+cargo test
+cargo run --release
+```
+
+현재 배포본은 소스 미리보기입니다. 작성 환경에 rustc/cargo 및 외부 패키지 네트워크가 없어서 컴파일, 단위 테스트, Windows 실행, Mojang 서버 다운로드는 실행하지 못했습니다. EXE와 Cargo.lock은 포함되어 있지 않습니다. 처음 성공적으로 빌드한 뒤 Cargo.lock을 보존하여 재현성을 확보하세요. .github/workflows/ci.yml은 GitHub에 올린 뒤 Windows 빌드를 검사하고 산출물을 생성하기 위한 워크플로이며 실행 결과가 포함된 것은 아닙니다.
+
+## 작업 흐름
+
+- 새 프로젝트 → 공식 버전 목록 → 정식 버전/스냅샷 검색 → 원본 리소스 준비 → 빈 폴더 지정 → 프로젝트 생성.
+- 기본 클라이언트 JAR과 에셋 인덱스를 다운로드하고, 제공된 크기와 SHA-1을 확인합니다. 외부 에셋은 필요할 때 다운로드하거나 전체 다운로드를 선택할 수 있습니다. 캐시 경로: `%LOCALAPPDATA%/PacksmithStudioRust`.
+- 블록 / 아이템 / GUI / 엔티티 / 셰이더 등 유형별 카탈로그에서 검색합니다. 썸네일, 목록, 필터, 페이지, 관련 리소스, 수정됨, 최근 작업을 제공합니다. 한국어 이름은 로컬에 해당 버전 ko_kr.json이 존재하는 경우 활용합니다.
+- 파일을 열면 별도 탭에서 수정합니다. JSON은 원시 코드 대신 데이터 타입에 따른 속성 폼으로 편집합니다. 숫자, 문자열, bool, null, 배열, 객체, 속성 추가/삭제/이름 변경/타입 변경, 배열 이동, 참조 후보, 실행 취소를 지원하도록 작성했습니다. 모든 버전별 스키마 검증이나 전용 모델 UI가 구현된 것은 아닙니다.
+- PNG 픽셀 편집: 연필, 지우개, 채우기, 스포이드, RGBA, 격자, 배율, 브러시, 회전, 반전, 리사이즈, 실행 취소/다시 실행. 4096px 크기 제한. 레이어 및 3D 렌더링은 후속 작업입니다.
+- GLSL 편집: vsh/fsh/glsl/vert/frag, 구문 색상, 입력 중 및 Ctrl+Space 후보, 현재 코드와 로컬 import 식별자, 괄호/주석/main/import 기본 진단, 진단 위치 이동. 실제 의미론 검사는 [glslang](https://github.com/KhronosGroup/glslang/releases)의 glslangValidator.exe 또는 glslang.exe를 선택하고 F5를 누릅니다. 컴파일러는 동봉하지 않습니다. 현재 import 확장은 제한된 모델이며 실제 Minecraft 전처리와 완전히 동일하지 않습니다. 게임 내 렌더링 및 프로그램 링크 검증은 지원하지 않습니다.
+- 사운드/기타 파일은 바이너리 내보내기 및 외부 파일 교체를 제공합니다. 재생 및 파형 편집은 아직 없습니다.
+- Ctrl+S로 현재 탭 저장. 수정본을 원본 캐시와 분리합니다. ZIP 가져오기 및 내보내기는 프로젝트 작업본을 대상으로 하며 기본 원본 리소스는 내보내지 않습니다.
+
+## 프로젝트 구조
+
+```
+.packsmith.json             프로젝트 이름/게임 버전
+pack/pack.mcmeta            팩 메타데이터
+pack/assets/...             사용자 수정/추가 파일
+```
+
+Python 버전의 위 구조는 읽을 수 있도록 설계했습니다. 다만 호환성을 테스트하지 않았으므로 기존 프로젝트를 복제한 뒤 여세요. Rust 캐시는 Python 캐시와 별도입니다. 오래된 버전은 리소스팩 구조가 없는 경우 지원하지 않으며, 팩 형식 자동 판별이 실패하면 직접 입력해야 합니다.
+
+## 소스 구조
+
+| 모듈 | 역할 |
+|---|---|
+| main.rs | GUI, 탭, 작업 스레드, 프로젝트 작업 |
+| core.rs | Mojang 다운로드, 캐시, 프로젝트 저장, ZIP |
+| catalog.rs | 리소스 종류, 검색용 이름과 분류 |
+| forms.rs | 타입 보존 JSON 속성 폼 |
+| pixel.rs | 이미지 캔버스와 픽셀 편집 |
+| shader.rs | GLSL 구문 색상, 후보, 진단, 외부 컴파일러 연결 |
+
+검증 상태 및 다음 작업: `docs/ROADMAP.md`.

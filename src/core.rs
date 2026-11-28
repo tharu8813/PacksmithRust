@@ -1,0 +1,136 @@
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha1::{Digest, Sha1};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read, Write}, path::{Path, PathBuf}, sync::{Arc,atomic::{AtomicBool, AtomicUsize, Ordering}}, time::Duration};
+use walkdir::WalkDir;
+use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
+
+const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+const OBJECTS: &str = "https://resources.download.minecraft.net";
+const MAX_IMPORT: u64 = 2 * 1024 * 1024 * 1024;
+pub type Progress<'a> = dyn Fn(String) + Sync + 'a;
+
+pub fn root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(std::env::temp_dir);
+    base.join("PacksmithStudioRust")
+}
+
+// Reject platform-specific aliases, traversal, ADS and reserved Windows names even on Unix.
+pub fn safe_path(s: &str) -> Result<PathBuf> {
+    if s.is_empty() || s.len() > 1024 || s.chars().any(|c| c.is_control() || "\\:*?\"<>|".contains(c)) { bail!("Unsafe resource path: {s}"); }
+    for p in s.split('/') {
+        let stem = p.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) || ["COM", "LPT"].iter().any(|prefix| stem.strip_prefix(*prefix).is_some_and(|x| matches!(x,"1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³")));
+        if p.is_empty() || p == "." || p == ".." || p.ends_with('.') || p.ends_with(' ') || device { bail!("Unsafe resource path: {s}"); }
+    }
+    Ok(PathBuf::from(s))
+}
+fn joined(base: &Path, name: &str) -> Result<PathBuf> {
+    let relative = safe_path(name)?;
+    let mut path = base.to_owned();
+    if fs::symlink_metadata(&path).is_ok_and(|m| link_like(&m)) { bail!("Linked directory is not supported"); }
+    for part in relative.components() {
+        path.push(part.as_os_str());
+        if fs::symlink_metadata(&path).is_ok_and(|m| link_like(&m)) { bail!("Linked path is not supported: {}", path.display()); }
+    }
+    Ok(path)
+}
+fn link_like(m: &fs::Metadata) -> bool {
+    #[cfg(windows)] { use std::os::windows::fs::MetadataExt; m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0 }
+    #[cfg(not(windows))] { m.file_type().is_symlink() }
+}
+pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+fn write_json(path: &Path, value: &impl Serialize) -> Result<()> { atomic(path, &serde_json::to_vec_pretty(value)?) }
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> { let b = fs::read(path)?; Ok(serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&b))?) }
+fn client() -> Result<Client> { Ok(Client::builder().user_agent("PacksmithStudioRust/0.1").connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180)).build()?) }
+fn sha_file(path: &Path) -> Result<String> { let mut f = fs::File::open(path)?; let mut h = Sha1::new(); let mut b = [0u8;65536]; loop { let n = f.read(&mut b)?; if n == 0 { break; } h.update(&b[..n]); } Ok(format!("{:x}",h.finalize())) }
+fn fetch(c: &Client, url: &str, target: &Path, sha: Option<&str>, size: Option<u64>, cancel: &AtomicBool) -> Result<()> {
+    let valid = |p: &Path| -> bool { p.is_file() && size.is_none_or(|s| fs::metadata(p).is_ok_and(|m| m.len()==s)) && sha.is_none_or(|s| sha_file(p).is_ok_and(|h|h==s)) };
+    if cancel.load(Ordering::Relaxed) { bail!("Cancelled"); }
+    if (sha.is_some() || size.is_some()) && valid(target) { return Ok(()); }
+    if !url.starts_with("https://") { bail!("HTTPS required"); }
+    let parent = target.parent().context("Missing destination parent")?; fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    let mut res = c.get(url).send()?.error_for_status()?;
+    let mut buf = [0u8;65536]; let mut total = 0u64;
+    loop { if cancel.load(Ordering::Relaxed) { bail!("Cancelled"); } let n = res.read(&mut buf)?; if n==0 {break;} total += n as u64; if total > size.unwrap_or(MAX_IMPORT) { bail!("Download exceeded expected size"); } tmp.write_all(&buf[..n])?; }
+    tmp.flush()?;
+    if !valid(tmp.path()) { bail!("Size or SHA-1 verification failed: {url}"); }
+    tmp.as_file().sync_all()?; tmp.persist(target)?; Ok(())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Version { pub id: String, #[serde(rename="type")] pub kind: String, pub url: String, pub sha1: Option<String> }
+#[derive(Deserialize)] struct Manifest { versions: Vec<Version> }
+pub fn versions(cache: &Path, cancel: &AtomicBool) -> Result<(Vec<Version>, bool)> {
+    let path=cache.join("manifest.json");
+    let fresh=(|| -> Result<Manifest> { let mut res=client()?.get(MANIFEST).send()?.error_for_status()?; let mut bytes=Vec::new(); res.by_ref().take(32*1024*1024).read_to_end(&mut bytes)?; if cancel.load(Ordering::Relaxed) {bail!("Cancelled");} let data=serde_json::from_slice(&bytes)?; atomic(&path,&bytes)?; Ok(data) })();
+    match fresh { Ok(v)=>Ok((v.versions,false)), Err(e)=>Ok((read_json::<Manifest>(&path).with_context(||format!("Manifest download failed: {e}"))?.versions,true)) }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)] pub struct Asset { pub hash:String, pub size:u64 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)] pub struct Ready { pub files:BTreeSet<String>, pub index:BTreeMap<String,Asset>, pub format:Option<(u32,u32)> }
+#[derive(Clone, Debug)] pub struct Vanilla { pub cache:PathBuf, pub version:String, pub ready:Arc<Ready> }
+impl Vanilla {
+    fn folder(&self)->PathBuf { self.cache.join("versions").join(&self.version) }
+    pub fn open(cache:&Path, version:&str)->Result<Self> { if safe_path(version)?.components().count()!=1 {bail!("Invalid version");} let path=cache.join("versions").join(version).join("ready.json"); let ready=if path.exists(){read_json(&path)?}else{Ready::default()}; Ok(Self{cache:cache.to_owned(),version:version.into(),ready:Arc::new(ready)}) }
+    fn object_path(&self, a:&Asset)->Result<PathBuf> { if a.hash.len()!=40 || !a.hash.bytes().all(|x| x.is_ascii_digit() || (b'a'..=b'f').contains(&x)) {bail!("Invalid asset hash");} Ok(self.cache.join("objects").join(&a.hash[..2]).join(&a.hash)) }
+    pub fn local(&self,name:&str)->Option<PathBuf> { let p=joined(&self.folder().join("jar_assets"),name).ok()?; if p.is_file(){return Some(p)} self.ready.index.get(name).and_then(|a|self.object_path(a).ok().filter(|p|p.is_file() && fs::metadata(p).is_ok_and(|m|m.len()==a.size))) }
+    pub fn get(&self,name:&str,cancel:&AtomicBool)->Result<PathBuf> { let p=joined(&self.folder().join("jar_assets"),name)?; if p.is_file(){return Ok(p)} let a=self.ready.index.get(name).context("Resource not found")?; let path=self.object_path(a)?; fetch(&client()?,&format!("{OBJECTS}/{}/{}",&a.hash[..2],a.hash),&path,Some(&a.hash),Some(a.size),cancel)?; Ok(path) }
+    pub fn prepare(mut self,v:&Version,full:bool,cancel:&AtomicBool,progress:&Progress<'_>)->Result<Self> {
+        if v.id!=self.version {bail!("Version mismatch");} let c=client()?; let folder=self.folder();
+        if self.ready.files.is_empty() {
+            progress("Downloading version metadata".into()); let meta=folder.join("version-meta.json"); fetch(&c,&v.url,&meta,v.sha1.as_deref(),None,cancel)?; let data:Value=read_json(&meta)?;
+            let dl=&data["downloads"]["client"]; let jar=folder.join("client.jar"); progress("Downloading and verifying client JAR".into());
+            fetch(&c,dl["url"].as_str().context("No client JAR")?,&jar,dl["sha1"].as_str(),dl["size"].as_u64(),cancel)?;
+            let mut zip=ZipArchive::new(fs::File::open(&jar)?)?; let mut ready=Ready::default();
+            let info:Value=zip.by_name("version.json").ok().and_then(|mut f|{let mut b=Vec::new(); f.read_to_end(&mut b).ok()?; serde_json::from_slice(&b).ok()}).unwrap_or(Value::Null);
+            ready.format=resource_format(&info,&v.id);
+            progress("Extracting base resources".into());
+            for i in 0..zip.len() { if cancel.load(Ordering::Relaxed){bail!("Cancelled");} let mut f=zip.by_index(i)?; let name=f.name().to_owned(); if f.is_dir() || !name.starts_with("assets/"){continue;} let p=joined(&folder.join("jar_assets"),&name)?; let mut b=Vec::new(); f.read_to_end(&mut b)?; atomic(&p,&b)?; ready.files.insert(name); }
+            if let Some(url)=data["assetIndex"]["url"].as_str() { progress("Downloading external asset index".into()); let p=folder.join("asset-index.json"); let ai=&data["assetIndex"]; fetch(&c,url,&p,ai["sha1"].as_str(),ai["size"].as_u64(),cancel)?; let raw:Value=read_json(&p)?; if let Some(obj)=raw["objects"].as_object(){for (key,val) in obj { let name=if key.starts_with("minecraft/")||key.starts_with("realms/"){format!("assets/{key}")}else{format!("assets/minecraft/{key}")}; safe_path(&name)?; let a:Asset=serde_json::from_value(val.clone())?; self.object_path(&a)?; ready.files.insert(name.clone()); ready.index.insert(name,a); }} }
+            if ready.files.is_empty(){bail!("No resource-pack assets found; very old versions are unsupported");} write_json(&folder.join("ready.json"),&ready)?; self.ready=Arc::new(ready);
+        }
+        if full { let total=self.ready.index.len(); let done=AtomicUsize::new(0); let pool=rayon::ThreadPoolBuilder::new().num_threads(8).build()?; pool.install(||self.ready.index.par_iter().try_for_each(|(name,a)| -> Result<()> { if self.folder().join("jar_assets").join(safe_path(name)?).is_file(){return Ok(());} let p=self.object_path(a)?; fetch(&c,&format!("{OBJECTS}/{}/{}",&a.hash[..2],a.hash),&p,Some(&a.hash),Some(a.size),cancel)?; let n=done.fetch_add(1,Ordering::Relaxed)+1; if n%32==0 || n==total {progress(format!("External assets {n}/{total}"));} Ok(()) }))?; }
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");} progress(format!("Ready: {} resources",self.ready.files.len())); Ok(self)
+    }
+}
+fn resource_format(v:&Value,version:&str)->Option<(u32,u32)> {
+    let n=|x:&Value| x.as_u64().and_then(|n|u32::try_from(n).ok());
+    let p=&v["pack_version"];
+    if let Some(major)=n(&p["resource_major"]){return Some((major,n(&p["resource_minor"]).unwrap_or(0)))}
+    let r=p.get("resource").unwrap_or(&v["resource_pack_version"]);
+    if let Some(major)=n(r){return Some((major,n(&v["resource_pack_version_minor"]).unwrap_or(0)))}
+    if let Some(major)=n(&r["major"]){return Some((major,n(&r["minor"]).unwrap_or(0)))}
+    if let Some(a)=r.as_array(){if a.len()==2{return Some((n(&a[0])?,n(&a[1])?))}}
+    let parts:Vec<_>=version.split('.').collect(); if !(2..=3).contains(&parts.len()) || parts[0]!="1" {return None;} let a=parts[1].parse::<u32>().ok()?; let b=if parts.len()==3{parts[2].parse::<u32>().ok()?}else{0};
+    let major=match a {6..=8=>1,9..=10=>2,11..=12=>3,13..=14=>4,15=>5,16=>if b<=1{5}else{6},17=>7,18=>8,19=>match b{0..=2=>9,3=>12,4=>13,_=>return None},20=>match b{0..=1=>15,2=>18,3..=4=>22,5..=6=>32,_=>return None},21=>match b{0..=1=>34,2..=3=>42,4=>46,5=>55,6=>63,7..=8=>64,_=>return None},_=>return None}; Some((major,0))
+}
+pub fn metadata(format:(u32,u32),name:&str)->Value {if format.0>=65 {json!({"pack":{"description":name,"min_format":[format.0,format.1],"max_format":[format.0,format.1]}})}else{json!({"pack":{"description":name,"pack_format":format.0}})}}
+#[derive(Clone, Debug, Serialize, Deserialize)] pub struct ProjectMeta {pub name:String,pub version:String}
+#[derive(Clone, Debug)] pub struct Project {pub dir:PathBuf,pub meta:ProjectMeta,pub vanilla:Vanilla}
+impl Project {
+    pub fn open(dir:PathBuf,cache:&Path)->Result<Self>{let meta:ProjectMeta=read_json(&dir.join(".packsmith.json"))?; let vanilla=Vanilla::open(cache,&meta.version)?; Ok(Self{dir,meta,vanilla})}
+    pub fn create(dir:PathBuf,name:String,vanilla:Vanilla,format:(u32,u32))->Result<Self>{if dir.exists()&&fs::read_dir(&dir)?.next().is_some(){bail!("Select an empty project folder");} if name.trim().is_empty(){bail!("Project name is required");} let meta=ProjectMeta{name,version:vanilla.version.clone()}; write_json(&dir.join("pack/pack.mcmeta"),&metadata(format,&meta.name))?; write_json(&dir.join(".packsmith.json"),&meta)?; Ok(Self{dir,meta,vanilla})}
+    pub fn pack(&self)->PathBuf{self.dir.join("pack")}
+    pub fn overrides(&self)->Result<BTreeSet<String>> {let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
+    pub fn local(&self,n:&str)->Option<PathBuf>{let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
+    pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
+    pub fn save(&self,n:&str,b:&[u8])->Result<()>{atomic(&joined(&self.pack(),n)?,b)}
+    pub fn revert(&self,n:&str)->Result<()>{if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
+    pub fn export(&self,out:&Path)->Result<()> {let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
+        let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")); if out.starts_with(self.pack())||parent.canonicalize().is_ok_and(|p|self.pack().canonicalize().is_ok_and(|pack|p.starts_with(pack))){bail!("Export outside the pack folder");}fs::create_dir_all(parent)?;let mut tmp=tempfile::NamedTempFile::new_in(parent)?;{let mut z=ZipWriter::new(tmp.as_file_mut());for n in names{z.start_file(&n,SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;io::copy(&mut fs::File::open(joined(&self.pack(),&n)?)?,&mut z)?;}z.finish()?;}tmp.as_file().sync_all()?;tmp.persist(out)?;Ok(())}
+    pub fn import_zip(&self,path:&Path)->Result<()> {let mut z=ZipArchive::new(fs::File::open(path)?)?; let stage=tempfile::tempdir_in(&self.dir)?;let mut names=BTreeSet::new();let mut total=0u64;
+        for i in 0..z.len(){let mut f=z.by_index(i)?;if f.is_dir(){continue;}let n=f.name().to_owned();safe_path(&n)?;if f.unix_mode().is_some_and(|m|m&0o170000==0o120000){bail!("ZIP symbolic links not allowed");}if !names.insert(n.to_ascii_lowercase()){bail!("Duplicate ZIP path: {n}");}total=total.checked_add(f.size()).context("ZIP size overflow")?;if total>MAX_IMPORT{bail!("ZIP exceeds 2 GiB");}let p=joined(stage.path(),&n)?;fs::create_dir_all(p.parent().context("No parent")?)?;let mut out=fs::File::create(p)?;let size=f.size();let copied=io::copy(&mut f.by_ref().take(size+1),&mut out)?;if copied!=size{bail!("ZIP size mismatch");}}
+        let meta:Value=read_json(&stage.path().join("pack.mcmeta")).context("ZIP must have pack.mcmeta at root")?;if !meta["pack"].is_object(){bail!("Invalid pack.mcmeta");} for e in WalkDir::new(stage.path()){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(stage.path())?.to_string_lossy().replace('\\',"/");self.save(&n,&fs::read(e.path())?)?;}}Ok(())}
+}
+#[cfg(test)] mod tests {use super::*;#[test]fn paths(){for p in ["../x","a/../x","/a","a\\b","C:/x","a//b","a/CON.png","a/x.","a/LPT1"]{assert!(safe_path(p).is_err(),"{p}");}assert!(safe_path("assets/minecraft/textures/block/stone.png").is_ok());}#[test]fn formats(){assert_eq!(resource_format(&json!({"pack_version":{"resource_major":69,"resource_minor":2}}),"x"),Some((69,2)));assert_eq!(resource_format(&Value::Null,"1.20.1"),Some((15,0)));assert_eq!(resource_format(&Value::Null,"26.9"),None);assert_eq!(metadata((69,2),"x")["pack"]["min_format"],json!([69,2]));}#[test]fn overlay_zip(){let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");let mut v=Vanilla::open(&cache,"1.20.1").unwrap();let n="assets/minecraft/lang/en_us.json";let p=v.folder().join("jar_assets").join(n);atomic(&p,b"{}").unwrap();Arc::make_mut(&mut v.ready).files.insert(n.into());let a=Project::create(t.path().join("project"),"Test".into(),v,(15,0)).unwrap();a.save(n,b"{\"test\":\"yes\"}").unwrap();assert_eq!(fs::read(&p).unwrap(),b"{}");let out=t.path().join("out.zip");a.export(&out).unwrap();a.revert(n).unwrap();assert_eq!(a.read(n,&AtomicBool::new(false)).unwrap(),b"{}");a.import_zip(&out).unwrap();assert_eq!(a.read(n,&AtomicBool::new(false)).unwrap(),b"{\"test\":\"yes\"}");}}
