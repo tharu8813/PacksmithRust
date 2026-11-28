@@ -252,7 +252,7 @@ impl Preview{
         self.open=open;
         WorkbenchAction{edit:list_command.map(crate::element_edit::Action::List).or_else(||command.map(crate::element_edit::Action::Transform)),document}
     }
-    pub fn show_state(&mut self,ctx:&egui::Context,plan:&crate::blockstate::Plan,mesh:&Mesh,enabled:bool){
+    pub fn show_state(&mut self,ctx:&egui::Context,plan:&crate::blockstate::Plan,mesh:&Mesh,enabled:bool,status:Option<&str>){
         if !self.open{return;}
         self.upload(ctx);let mut open=self.open;
         egui::Window::new("블록 상태 3D 미리보기").id(egui::Id::new("blockstate_composite"))
@@ -260,7 +260,7 @@ impl Preview{
                 ui.strong(&plan.source);
                 ui.weak(format!("읽기 전용 스냅샷 · 시드 {} · {}개 모델",plan.seed,plan.parts.len()));
                 ui.weak(plan.state.iter().map(|(k,v)|format!("{k}={v}")).collect::<Vec<_>>().join(", "));
-                ui.weak("상태나 리소스 수정 후 분석기에서 미리보기를 다시 생성하세요.");
+                if let Some(status)=status{ui.colored_label(Color32::YELLOW,format!("이전 결과 표시 중 · {status}"));}else{ui.weak("자동 갱신 · 현재 적용된 문서 기준");}
                 if !mesh.complete{ui.colored_label(Color32::YELLOW,"부분 미리보기 · 진단 확인");}
                 ui.add_enabled_ui(enabled,|ui|{
                     ui.horizontal_wrapped(|ui|{

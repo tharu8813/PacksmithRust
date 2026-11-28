@@ -181,11 +181,17 @@ fn plan(name:&str,a:&Analysis,state:&State,seed:u64)->anyhow::Result<Plan>{
     if parts.is_empty(){bail!("No matching model parts");}
     Ok(Plan{source:name.into(),state:state.clone(),seed,parts})
 }
-pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>,composite:&mut Option<Plan>){
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Selection{pub source:String,pub state:State,pub seed:u64}
+pub struct Request{pub selection:Selection,pub open:bool}
+pub fn resolve_selection(root:&Value,selection:&Selection)->anyhow::Result<Plan>{
+    plan(&selection.source,&analyze(root),&selection.state,selection.seed)
+}
+pub fn show(ui:&mut egui::Ui,project:&std::path::Path,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>,composite:&mut Option<Request>){
     egui::CollapsingHeader::new("블록 상태 분석").default_open(true).show(ui,|ui|{
         let a=analyze(root);
         ui.weak("현재 JSON 기준 · 게임 레지스트리가 아닌 파일에서 추론한 상태입니다.");
-        let id=ui.id().with((name,"state_filters"));
+        let id=ui.id().with((project,name,"state_filters"));
         let mut state=ui.ctx().data_mut(|d|d.get_temp::<State>(id)).unwrap_or_default();
         state.retain(|k,_|a.domains.contains_key(k));
         ui.horizontal_wrapped(|ui|{
@@ -218,7 +224,7 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         ui.label(format!("조건 일치 {matched}개 · 미확정 {uncertain}개"));
         if variants>1{ui.colored_label(Color32::YELLOW,"여러 variant 일치 · 상태 정의를 확인하세요.");}
         if a.truncated{ui.colored_label(Color32::YELLOW,"분석 한도 도달 · 결과는 일부만 표시됩니다.");}
-        let seed_id=ui.id().with((name,"preview_seed"));
+        let seed_id=ui.id().with((project,name,"preview_seed"));
         let mut seed=ui.ctx().data_mut(|d|d.get_temp::<u64>(seed_id)).unwrap_or(0);
         ui.horizontal_wrapped(|ui|{
             ui.label("미리보기 시드");ui.add(egui::DragValue::new(&mut seed).speed(1.));
@@ -227,12 +233,13 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         ui.ctx().data_mut(|d|d.insert_temp(seed_id,seed));
         let planned=plan(name,&a,&state,seed);
         if let Err(e)=&planned{ui.weak(e.to_string());}
-        if let Ok(p)=planned{
+        if let Ok(p)=&planned{
             ui.label(format!("합성 대상 {}개",p.parts.len()));
             if p.parts.iter().any(|p|p.uvlock){ui.weak("UV Lock 보정 사용 · 실제 게임과의 일치 여부는 검증 필요");}
-            if ui.button("현재 블록 상태 3D 미리보기").clicked(){*composite=Some(p);}
         }
-        let filter_id=ui.id().with((name,"matched_only"));
+        let open=ui.button("블록 상태 3D 미리보기 열기 / 갱신").clicked();
+        *composite=Some(Request{selection:Selection{source:name.into(),state:state.clone(),seed},open});
+        let filter_id=ui.id().with((project,name,"matched_only"));
         let mut only=ui.ctx().data_mut(|d|d.get_temp::<bool>(filter_id)).unwrap_or(false);
         ui.checkbox(&mut only,"불일치 규칙 숨기기");
         ui.ctx().data_mut(|d|d.insert_temp(filter_id,only));
@@ -272,7 +279,7 @@ pub fn show(ui:&mut egui::Ui,name:&str,root:&Value,entries:&[Entry],go:&mut Opti
         if !a.issues.is_empty(){ui.collapsing(format!("진단 {}건",a.issues.len()),|ui|{
             egui::ScrollArea::vertical().id_salt((name,"state_issues")).max_height(90.).show(ui,|ui|{for issue in &a.issues{ui.colored_label(Color32::YELLOW,issue);}});
         });}
-        ui.weak("3D 작업 공간은 원본 모델을 엽니다. 블록 상태 미리보기는 선택된 상태의 읽기 전용 스냅샷입니다.");
+        ui.weak("3D 작업 공간은 원본 모델을 엽니다. 블록 상태 미리보기는 읽기 전용이며 열린 창에서 자동 갱신됩니다.");
     });
 }
 #[cfg(test)]
