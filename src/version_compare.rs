@@ -27,7 +27,7 @@ struct Candidate{path:String,evidence:Evidence,occupied:bool}
 struct Suggestion{candidates:Vec<Candidate>,total:usize,unique:bool}
 #[derive(Default)]
 struct Renames{by_source:BTreeMap<String,Suggestion>,unknown:usize,read:u64}
-struct Report{source:String,target:String,source_format:Option<(u32,u32)>,target_format:Option<(u32,u32)>,rows:Vec<Row>,counts:[usize;6],read:u64,renames:Renames}
+struct Report{source:String,target:String,source_format:Option<(u32,u32)>,target_format:Option<(u32,u32)>,rows:Vec<Row>,counts:[usize;6],read:u64,renames:Renames,atlas:crate::atlas_migration::Draft}
 fn compare<F>(source:&BTreeSet<String>,target:&BTreeSet<String>,overrides:&BTreeSet<String>,mut fingerprint:F,progress:&AtomicUsize,cancel:&AtomicBool)->Result<(Vec<Row>,[usize;6])>
 where F:FnMut(bool,&str)->Result<(u64,String)>{
     if source.is_empty()||target.is_empty(){bail!("Both vanilla catalogs must be prepared");}
@@ -131,14 +131,15 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     let mut rename_budget=RENAME_BUDGET;
     let mut renames=infer(&rows,overrides,|right,name|if right{other.compare_fingerprint(name,&mut rename_budget,cancel)}else{p.vanilla.compare_fingerprint(name,&mut rename_budget,cancel)},cancel)?;
     renames.read=RENAME_BUDGET-rename_budget;
-    Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames})
+    let atlas=crate::atlas_migration::run(p,&other,overrides,cancel)?;
+    Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames,atlas})
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Report>,pending:Option<Pending>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool}
+pub struct Panel{target:String,report:Option<Report>,pending:Option<Pending>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;}
+    pub fn clear(&mut self){if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -149,7 +150,7 @@ impl Panel{
             let result=run(&p,&target,&overrides,&worker_progress,&cancel);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.report=None;self.error=None;self.page=0;self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
+        self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
     }
     fn poll(&mut self){
         let Some(p)=&self.pending else{return;};
@@ -170,7 +171,7 @@ impl Panel{
                         changed|=ui.selectable_value(&mut self.target,v.id.clone(),&v.id).changed();
                     }
                 });
-                if changed{self.report=None;self.error=None;self.page=0;}
+                if changed{self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();}
             });
             if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire)&&!self.target.trim().is_empty(),egui::Button::new("버전 비교")).clicked(){if let Err(e)=self.start(ui,p,entries){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();ui.label(format!("{}개 비교",p.progress.load(Ordering::Relaxed)));if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
@@ -178,6 +179,7 @@ impl Panel{
         if self.pending.is_some()||WORKER.load(Ordering::Acquire){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
         let Some(r)=&self.report else{return None;};
+        ui.collapsing("레거시 HUD 아틀라스 변환",|ui|self.atlas_view.show(ui,&r.atlas));
         ui.label(format!("{} ({:?}) → {} ({:?})",r.source,r.source_format,r.target,r.target_format));
         ui.weak(format!("{}개 경로 · 실제 파일 해시 읽기 {} MiB · 외부 에셋은 인덱스 해시",r.rows.len(),r.read.div_ceil(1024*1024)));
         ui.horizontal_wrapped(|ui|{for c in Change::ALL{ui.label(format!("{} {}",c.label(),r.counts[c.index()]));}});
