@@ -81,6 +81,9 @@ try {
     if ($r.schema_version -ne 1 -or $r.clean_exit -ne $true -or $r.frames -lt 3 -or $r.width -lt 320 -or $r.height -lt 240 -or $r.sampled_distinct_colors -lt 8 -or $r.editor_steps -ne 10) { throw "Invalid native smoke evidence" }
     $expectedInputSteps = if ($InputSmoke) { 28 } else { 0 }
     if ($r.input_steps -ne $expectedInputSteps) { throw "Incomplete native input evidence" }
+    if ($InputSmoke) {
+        if ($null -eq $r.idle -or $r.idle.elapsed_ms -lt 2000 -or $r.idle.elapsed_ms -gt 5000 -or $r.idle.updates -lt 0 -or $r.idle.updates -gt 20) { throw "Invalid welcome idle repaint evidence" }
+    } elseif ($null -ne $r.idle) { throw "Unexpected welcome idle evidence" }
     if ($r.app_version -ne [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion) { throw "Smoke version mismatch" }
     if ($SoftwareGl) {
         $trace = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($report,"trace.txt"))
