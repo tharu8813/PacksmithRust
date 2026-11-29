@@ -449,6 +449,11 @@ impl App {
                                 ui_kit::tab(ui, ui_kit::kind_glyph(catalog::kind(&d.name)), name, d.dirty(), active == Some(i), true)
                             }).inner;
                             let tab = t.tab.on_hover_text(&d.name);
+                            if d.name == "assets/smoke/lang/en_us.json" {
+                                if let Some(smoke) = &mut self.native_smoke {
+                                    smoke.capture("keyboard-document", &tab);
+                                }
+                            }
                             if reveal && self.active == Some(i) {
                                 tab.scroll_to_me(None);
                             }

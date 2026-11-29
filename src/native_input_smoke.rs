@@ -5,7 +5,7 @@ use anyhow::{ensure,Context,Result};
 use eframe::egui;
 use serde::Serialize;
 use std::{io::Write,path::PathBuf};
-pub(crate) const STEPS:u32=12;
+pub(crate) const STEPS:u32=14;
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 const LANG:&str="assets/smoke/lang/en_us.json";
@@ -14,18 +14,18 @@ const BATCH_SHADER:&str="// batch shortcut smoke";
 const RECOVERY_LANG:&[u8]=br#"{"block.smoke.test":"Recovered fixture"}"#;
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>,resize_requested:bool,compact_ready:bool,tab_seen:bool,viewport_size:egui::Vec2}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false,recovery_dir:None}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false,recovery_dir:None,resize_requested:false,compact_ready:false,tab_seen:false,viewport_size:egui::Vec2::ZERO}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
-    pub(crate) fn diagnostic(&self)->String{format!("issued={}, pointer_ready={}, text_focus={}, search_len={}, expected_prefix={}",self.issued,self.pointer_ready,self.focused,self.search_len,self.search_prefix)}
+    pub(crate) fn diagnostic(&self)->String{format!("issued={}, pointer_ready={}, widget_focus={}, search_len={}, expected_prefix={}, compact_ready={}, viewport={:?}, tab_seen={}",self.issued,self.pointer_ready,self.focused,self.search_len,self.search_prefix,self.compact_ready,self.viewport_size,self.tab_seen)}
     pub(crate) fn capture(&mut self,target:&str,response:&egui::Response)->Result<()>{
         if !response.enabled(){return Ok(());}
         let (expected,action)=match self.stage{
@@ -33,7 +33,8 @@ impl Input{
             3=>("shader-text","edit"),4=>("close","click"),5=>("cancel","click"),
             6=>("close","save"),7=>("close","click"),
             8 if self.batch_ready=>("close","save-all"),9=>("close","click"),
-            10=>("import-recovery-cancel","click"),11=>("import-recovery-restore","click"),_=>return Ok(()),
+            10=>("import-recovery-cancel","click"),11=>("import-recovery-restore","click"),
+            12 if self.compact_ready=>("library","click"),13=>("keyboard-document","keyboard-tab"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
         if self.issued{
@@ -41,7 +42,7 @@ impl Input{
             // mouse. OS cursor positioning alone is not a frame acknowledgment.
             // This observes real events; it never sets focus or alters input.
             #[cfg(windows)]
-            if !matches!(self.stage,6|8){
+            if !matches!(self.stage,6|8|13){
                 let scale=response.ctx.pixels_per_point();
                 let pointer=response.ctx.input(|i|i.pointer.hover_pos()).map(|p|((p.x*scale).round()as i32,(p.y*scale).round()as i32));
                 let near=pointer.zip(self.last_center).is_some_and(|(p,c)|p.0.abs_diff(c.0)<=4&&p.1.abs_diff(c.1)<=4);
@@ -59,7 +60,7 @@ impl Input{
                     self.pointer_ready=true;
                 }
             }
-            if matches!(self.stage,1|3)&&response.has_focus()&&!self.focused{
+            if (matches!(self.stage,1|3)||(self.stage==13&&self.tab_seen))&&response.has_focus()&&!self.focused{
                 // Acknowledge egui focus, not just foreground OS window.
                 // No content is written, and no programmatic focus is requested.
                 let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -120,6 +121,29 @@ impl Input{
             app.open_project_path(dir.clone())?;
             ensure!(app.import_recovery.as_ref().is_some_and(|(path,state)|path==&dir&&*state==crate::core::ImportRecovery::MissingPack),"Recovery dialog did not reopen");
         }
+        // Resize only the isolated fixture window, after the original 12 steps.
+        // Wait for the actual logical viewport before issuing any new input.
+        if self.stage==12{
+            if !self.resize_requested{
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(960.0,640.0)));
+                self.resize_requested=true;
+                return Ok(());
+            }
+            self.viewport_size=ctx.screen_rect().size();
+            self.compact_ready=(self.viewport_size.x-960.0).abs()<=4.0&&(self.viewport_size.y-640.0).abs()<=4.0;
+            if !self.compact_ready{return Ok(());}
+            if app.docs.is_empty(){
+                app.open_resource(LANG.into(),ctx);
+                self.compact_ready=false;
+                return Ok(());
+            }
+            ensure!(app.docs.len()==1&&app.docs[0].name==LANG&&!app.any_dirty(),"Unexpected compact keyboard fixture");
+        }
+        if self.stage==13{
+            self.viewport_size=ctx.screen_rect().size();
+            ensure!((self.viewport_size.x-960.0).abs()<=4.0&&(self.viewport_size.y-640.0).abs()<=4.0,"Compact viewport changed during keyboard navigation");
+            if self.issued&&ctx.input(|i|i.key_pressed(egui::Key::Tab)){self.tab_seen=true;}
+        }
         if !self.issued{return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
         let shader=doc.filter(|d|d.name==SHADER);
@@ -170,6 +194,8 @@ impl Input{
                     true
                 }else{false}
             }
+            12=>self.compact_ready&&app.active.is_none(),
+            13=>self.tab_seen&&self.focused&&doc.is_some_and(|d|d.name==LANG&&!d.dirty())&&app.docs.len()==1&&!app.any_dirty(),
             _=>false,
         };
         if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;self.pointer_ready=false;self.observations=0;self.last_observation=None;}
