@@ -46,15 +46,17 @@ public static class PacksmithSmokeInput {
     static INPUT KeyItem(ushort vk, bool up) {
         var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=up?2u:0u; return i;
     }
-    public static void QuickSave() {
-        var events=new[]{KeyItem(0x11,false),KeyItem(0x53,false),KeyItem(0x53,true),KeyItem(0x11,true)};
+    public static void QuickSave(bool all) {
+        var events=all
+            ? new[]{KeyItem(0x11,false),KeyItem(0x10,false),KeyItem(0x53,false),KeyItem(0x53,true),KeyItem(0x10,true),KeyItem(0x11,true)}
+            : new[]{KeyItem(0x11,false),KeyItem(0x53,false),KeyItem(0x53,true),KeyItem(0x11,true)};
         uint sent=SendInput((uint)events.Length,events,Marshal.SizeOf<INPUT>());
         if (sent!=(uint)events.Length) {
             int error=Marshal.GetLastWin32Error();
             if (sent>0) {
-                try { Key(0x53,true); } finally { Key(0x11,true); }
+                try { Key(0x53,true); } finally { try { if (all) Key(0x10,true); } finally { Key(0x11,true); } }
             }
-            throw new InvalidOperationException("Quick save SendInput accepted "+sent+" of 4 events: "+error);
+            throw new InvalidOperationException("Quick save SendInput accepted "+sent+" of "+events.Length+" events: "+error);
         }
     }
     public static int KeyForCharacter(char c, IntPtr layout) {
@@ -154,7 +156,7 @@ public static class PacksmithSmokeInput {
         [void][PacksmithSmokeInput]::SetForegroundWindow($window)
         Start-Sleep -Milliseconds 200
         Assert-Focus
-        $expected = @("click","search","click","edit","click","click","save","click")
+        $expected = @("click","search","click","edit","click","click","save","click","save-all","click")
         for ($step=0; $step -lt $expected.Count; $step++) {
             $path = Join-Path $InputDirectory "step-$step.json"
             while (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -172,7 +174,7 @@ public static class PacksmithSmokeInput {
             if (-not [PacksmithSmokeInput]::GetClientRect($window,[ref]$rect)) { throw "Client bounds unavailable" }
             if ($command.x -lt 0 -or $command.y -lt 0 -or $command.x -ge $rect.Right -or $command.y -ge $rect.Bottom -or $command.x -ge 16000 -or $command.y -ge 16000) { throw "Widget outside client bounds" }
             Write-Host "Windows input step $($step): $action ($($command.x), $($command.y))"
-            if ($action -ne "save") {
+            if ($action -notin @("save","save-all")) {
                 $point = New-Object PacksmithSmokeInput+POINT
                 $point.X = [int]$command.x
                 $point.Y = [int]$command.y
@@ -196,8 +198,13 @@ public static class PacksmithSmokeInput {
                 "edit" { Wait-TextFocus $step; Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
                 "save" {
                     Assert-Focus
-                    [PacksmithSmokeInput]::QuickSave()
+                    [PacksmithSmokeInput]::QuickSave($false)
                     Write-Host "Queued complete Ctrl+S chord without a hold"
+                }
+                "save-all" {
+                    Assert-Focus
+                    [PacksmithSmokeInput]::QuickSave($true)
+                    Write-Host "Queued complete Ctrl+Shift+S chord without a hold"
                 }
             }
         }
