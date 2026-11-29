@@ -13,12 +13,13 @@ static HOOK_ACTIVE:AtomicBool=AtomicBool::new(false);
 struct Event{unix_seconds:u64,kind:String,detail:String}
 #[derive(Serialize,Deserialize)]
 struct Report{schema_version:u32,app_version:String,os:String,arch:String,started:u64,created:u64,reason:String,events:Vec<Event>}
-struct Session{root:PathBuf,started:u64,events:Mutex<VecDeque<Event>>,notice:Mutex<Option<String>>}
+struct Session{root:PathBuf,started:u64,events:Mutex<VecDeque<Event>>,notice:Mutex<Option<String>>,writing:Mutex<()>,error_seen:AtomicBool}
 fn now()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()}
 fn bounded(s:&str,max:usize)->String{s.chars().take(max).map(|c|if c.is_control(){' '}else{c}).collect()}
 impl Session{
-    fn new(root:PathBuf)->Self{Self{root,started:now(),events:Mutex::new(VecDeque::new()),notice:Mutex::new(None)}}
+    fn new(root:PathBuf)->Self{Self{root,started:now(),events:Mutex::new(VecDeque::new()),notice:Mutex::new(None),writing:Mutex::new(()),error_seen:AtomicBool::new(false)}}
     fn add(&self,kind:&str,detail:&str){
+        if kind=="error"{self.error_seen.store(true,Ordering::Relaxed);}
         // Call sites use fixed event labels, not raw error messages or project paths.
         if let Ok(mut events)=self.events.try_lock(){
             if events.len()>=MAX_EVENTS{events.pop_front();}
@@ -30,15 +31,18 @@ impl Session{
         Report{schema_version:1,app_version:env!("CARGO_PKG_VERSION").into(),os:std::env::consts::OS.into(),arch:std::env::consts::ARCH.into(),started:self.started,created:now(),reason:bounded(reason,96),events}
     }
     fn write(&self,reason:&str)->Result<PathBuf>{
+        let _guard=self.writing.try_lock().map_err(|_|anyhow::anyhow!("Diagnostic writer busy"))?;
         ensure_root(&self.root)?;
         let entries=list(&self.root)?;
         if entries.len()>=MAX_REPORTS{bail!("Diagnostic report limit reached; remove old reports manually");}
         let bytes=serde_json::to_vec_pretty(&self.snapshot(reason))?;
         if bytes.len()as u64>MAX_FILE{bail!("Diagnostic report size limit");}
         use std::io::Write;
-        let mut tmp=tempfile::Builder::new().prefix("report-").suffix(".json").tempfile_in(&self.root)?;
+        let mut tmp=tempfile::Builder::new().prefix("pending-").tempfile_in(&self.root)?;
+        let name=tmp.path().file_name().context("Missing report name")?.to_string_lossy();
+        let path=self.root.join(format!("report-{name}.json"));
         tmp.write_all(&bytes)?;tmp.as_file().sync_all()?;
-        let (_,path)=tmp.keep()?;Ok(path)
+        tmp.persist_noclobber(&path)?;Ok(path)
     }
     fn note(&self,msg:String){if let Ok(mut n)=self.notice.try_lock(){*n=Some(msg);}}
 }
@@ -98,6 +102,7 @@ pub(crate) fn init(root:&Path){
 }
 pub(crate) fn event(kind:&str,detail:&str){if let Some(s)=SESSION.get(){s.add(kind,detail);}}
 pub(crate) fn startup_failed(){event("error","native_startup_failed");if let Some(s)=SESSION.get(){let _=s.write("native_startup_error");}}
+pub(crate) fn finish(){event("session","clean_exit");if let Some(s)=SESSION.get(){if s.error_seen.load(Ordering::Relaxed){let _=s.write("session_errors");}}}
 #[derive(Default)]
 pub(crate) struct View{paths:Vec<PathBuf>,selected:Option<Report>,notice:Option<String>,confirm_delete:Option<PathBuf>}
 impl View{
@@ -149,7 +154,7 @@ impl View{
                 for e in &r.events{ui.label(format!("{} · {} · {}",e.unix_seconds,e.kind,e.detail));}
             });
         }
-        ui.weak("Rust 패닉과 일부 시작 오류만 자동 기록됩니다. 네이티브 크래시, 강제 종료, OOM은 기록되지 않을 수 있습니다. 공유 전 내용을 확인하세요.");
+        ui.weak("Rust 패닉, 일부 시작 오류 및 일반 오류가 있었던 정상 종료 세션을 자동 기록합니다. 네이티브 크래시, 강제 종료, OOM은 기록되지 않을 수 있습니다. 공유 전 내용을 확인하세요.");
     }
     fn refresh(&mut self,root:&Path){match list(root){Ok(p)=>self.paths=p,Err(e)=>{self.paths.clear();self.notice=Some(format!("목록 조회 실패: {e:#}"));}}}
 }
