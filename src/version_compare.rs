@@ -157,18 +157,19 @@ struct GameReviewSession{
     root:std::path::PathBuf,
     target:String,
     stale:bool,
+    previous:Option<Arc<crate::migration_preflight::ExportSummary>>,
     view:crate::migration_game_test::View,
 }
 impl GameReviewSession{
     fn new(root:std::path::PathBuf,target:String)->Self{
-        Self{root,target,stale:false,view:Default::default()}
+        Self{root,target,stale:false,previous:None,view:Default::default()}
     }
 }
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<Arc<crate::migration_preflight::ExportSummary>>,project_name:String,game_name:String,game_review:Option<GameReviewSession>,integrity_view:crate::migration_output_diff::IntegrityView,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<Arc<crate::migration_preflight::ExportSummary>>,project_name:String,game_name:String,game_review:Option<GameReviewSession>,refresh_confirmed:bool,integrity_view:crate::migration_output_diff::IntegrityView,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.project_name.clear();self.game_name.clear();if let Some(session)=&mut self.game_review{session.stale=true;}self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.project_name.clear();self.game_name.clear();self.refresh_confirmed=false;if let Some(session)=&mut self.game_review{session.stale=true;}self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -198,7 +199,7 @@ impl Panel{
             let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,output,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.diff_view=Default::default();self.report_notice=None;Ok(())
+        self.refresh_confirmed=false;self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.diff_view=Default::default();self.report_notice=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
@@ -207,8 +208,13 @@ impl Panel{
         let kind=if game_test{"게임 테스트 환경"}else if project{"새 프로젝트"}else{"검토용 ZIP"};
         match result{
             Ok(summary)=>{
-                if summary.game_test{self.game_review=Some(GameReviewSession::new(summary.path.clone(),summary.target_version.clone()));}
-                self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(Arc::new(summary));
+                let summary=Arc::new(summary);
+                if summary.game_test{
+                    let mut session=GameReviewSession::new(summary.path.clone(),summary.target_version.clone());
+                    session.previous=Some(summary.clone());
+                    self.game_review=Some(session);
+                }
+                self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(summary);
             }
             Err(e)=>{self.export_notice=Some(format!("{kind} 생성 실패: {e:#}"));self.export_summary=None;self.integrity_view=Default::default();}
         }
@@ -228,11 +234,15 @@ impl Panel{
                 ui.weak("현재 프로젝트 세션에서 생성한 마지막 테스트 환경입니다. 새 테스트 환경 생성 성공 시 교체됩니다.");
                 if let Some(session)=&mut self.game_review{
                     if session.stale{ui.colored_label(Color32::YELLOW,"프로젝트 갱신 이후의 이전 테스트 기록 · 수정 내용은 테스트 팩에 반영되지 않았습니다. 새 비교/테스트가 필요합니다.");}
+                    if let Some(backup)=session.previous.as_ref().and_then(|p|p.backup.as_ref()){
+                        ui.label(format!("이전 팩 백업: {}",backup.join("pack").display()));
+                        ui.colored_label(Color32::YELLOW,"기존 로그는 교체 이전 기록일 수 있습니다. 게임을 다시 실행하고 리로드한 뒤 검사하세요.");
+                    }
                     if ui.button("이 테스트 기록 닫기 (파일 유지)").clicked(){forget=true;}
                     if !forget{open=session.view.show(ui,&session.root,&session.target,&p.meta.version,entries);}
                 }
             });
-            if forget{self.game_review=None;}
+            if forget{self.game_review=None;self.refresh_confirmed=false;}
         }
         ui.weak("준비된 바닐라 캐시끼리 읽기 전용 비교 · 팩 수정본은 별도 표시 · 미저장 변경 제외");
         ui.horizontal_wrapped(|ui|{
@@ -244,7 +254,7 @@ impl Panel{
                         changed|=ui.selectable_value(&mut self.target,v.id.clone(),&v.id).changed();
                     }
                 });
-                if changed{self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+                if changed{self.refresh_confirmed=false;self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
             });
             if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire)&&!self.target.trim().is_empty(),egui::Button::new("버전 비교")).clicked(){if let Err(e)=self.start(ui,p,entries){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();ui.label(format!("{}개 비교",p.progress.load(Ordering::Relaxed)));if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
@@ -282,6 +292,17 @@ impl Panel{
                 if let Some(parent)=rfd::FileDialog::new().pick_folder(){
                     let output=crate::migration_preflight::Destination::GameTest{parent,name:self.game_name.clone()};
                     if let Err(e)=self.start_export(ui,p,r.clone(),output){self.export_notice=Some(format!("테스트 환경 생성 실패: {e:#}"));}
+                }
+            }
+            if let Some(previous)=self.game_review.as_ref().and_then(|s|s.previous.clone()).filter(|s|s.target_version==r.target){
+                ui.separator();
+                ui.label("기존 게임 테스트 팩 갱신");
+                ui.weak(format!("대상: {} · {} · 이전 팩은 별도 백업으로 유지",previous.path.display(),previous.target_version));
+                ui.weak("새 사전 검사와 저장된 수정본만 사용합니다. 기존 팩이 외부에서 수정되었으면 갱신을 거부합니다. 월드, 옵션, 로그, 다른 팩은 변경하지 않습니다.");
+                ui.checkbox(&mut self.refresh_confirmed,"Minecraft를 종료했고 기존 테스트 팩 교체에 동의합니다.");
+                if ui.add_enabled(self.refresh_confirmed&&!WORKER.load(Ordering::Acquire)&&self.preflight_view.export_ready(&r.preflight),egui::Button::new("기존 테스트 팩 갱신")).clicked(){
+                    let output=crate::migration_preflight::Destination::GameRefresh{previous};
+                    if let Err(e)=self.start_export(ui,p,r.clone(),output){self.export_notice=Some(format!("테스트 팩 갱신 실패: {e:#}"));}
                 }
             }
             if let Some(n)=&self.export_notice{ui.label(n);}
