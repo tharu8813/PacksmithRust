@@ -176,6 +176,8 @@ jobs:
           assert r["sampled_distinct_colors"] >= 8
           assert r["editor_steps"] == 10, "Incomplete editor workflow"
           assert r["input_steps"] == 28, "Incomplete X11 input workflow"
+          idle = r["idle"]
+          assert 2000 <= idle["elapsed_ms"] <= 5000 and 0 <= idle["updates"] <= 20, "Welcome idle repaint regression"
           print(r)
           PY
       - uses: actions/upload-artifact@v4
