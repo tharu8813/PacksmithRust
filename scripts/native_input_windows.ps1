@@ -38,7 +38,7 @@ public static class PacksmithSmokeInput {
         var i=new INPUT(); i.Type=0; i.Data.Mouse.Flags=up?4u:2u; Send(i);
     }
     public static void Key(ushort vk,bool up) {
-        var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=(up?2u:0u)|(vk==0x23?1u:0u); Send(i);
+        var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=(up?2u:0u)|((vk==0x23||vk==0x21||vk==0x22)?1u:0u); Send(i);
     }
     // Queue a complete Ctrl+S chord without a frame-sized sleep. SendInput
     // inserts the events serially, but the app may process them in one or
@@ -156,7 +156,7 @@ public static class PacksmithSmokeInput {
         [void][PacksmithSmokeInput]::SetForegroundWindow($window)
         Start-Sleep -Milliseconds 200
         Assert-Focus
-        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click","click","keyboard-tab")
+        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click","click","keyboard-tab","next-tab","previous-tab","click","click","close-tab","click","save","close-tab")
         for ($step=0; $step -lt $expected.Count; $step++) {
             $path = Join-Path $InputDirectory "step-$step.json"
             while (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -174,7 +174,7 @@ public static class PacksmithSmokeInput {
             if (-not [PacksmithSmokeInput]::GetClientRect($window,[ref]$rect)) { throw "Client bounds unavailable" }
             if ($command.x -lt 0 -or $command.y -lt 0 -or $command.x -ge $rect.Right -or $command.y -ge $rect.Bottom -or $command.x -ge 16000 -or $command.y -ge 16000) { throw "Widget outside client bounds" }
             Write-Host "Windows input step $($step): $action ($($command.x), $($command.y))"
-            if ($action -notin @("save","save-all","keyboard-tab")) {
+            if ($action -notin @("save","save-all","keyboard-tab","next-tab","previous-tab","close-tab")) {
                 $point = New-Object PacksmithSmokeInput+POINT
                 $point.X = [int]$command.x
                 $point.Y = [int]$command.y
@@ -212,6 +212,9 @@ public static class PacksmithSmokeInput {
                     Send-Key 0x0D
                     Write-Host "Activated compact document tab by keyboard"
                 }
+                "next-tab" { Send-Chord 0x22 }
+                "previous-tab" { Send-Chord 0x21 }
+                "close-tab" { Send-Chord 0x57 }
                 "save" {
                     Assert-Focus
                     [PacksmithSmokeInput]::QuickSave($false)
