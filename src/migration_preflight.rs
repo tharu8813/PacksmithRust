@@ -409,7 +409,7 @@ impl ReferenceAudit{
         Ok(())
     }
 }
-pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit}
+pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit}
 pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<ExportSummary>{
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
     let project=p.dir.canonicalize()?;
@@ -424,6 +424,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     known.extend(pack_paths.iter().cloned());
     let mut audit=ReferenceAudit::default();
     let mut sound=crate::migration_sound_audit::Audit::default();
+    let mut shader=crate::migration_shader_audit::Audit::default();
     let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
     for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
     let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
@@ -440,6 +441,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
             if !proposals.is_some_and(|v|v.iter().any(|o|o.path==*name)){
                 audit.inspect(name,&bytes,&known,cancel)?;
                 sound.observe(name,&bytes,cancel)?;
+                shader.observe(name,&bytes,cancel)?;
                 write_entry(&mut zip,name,&bytes,&mut total)?;count+=1;
             }
             if let Some(proposals)=proposals{
@@ -455,6 +457,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
                     };
                     audit.inspect(&o.path,converted.as_ref(),&known,cancel)?;
                     sound.observe(&o.path,converted.as_ref(),cancel)?;
+                    shader.observe(&o.path,converted.as_ref(),cancel)?;
                     write_entry(&mut zip,&o.path,converted.as_ref(),&mut total)?;count+=1;
                 }
             }
@@ -479,12 +482,19 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         let mut bytes=Vec::new();file.take(limit as u64+1).read_to_end(&mut bytes)?;
         if bytes.len()>limit{bail!("Target sound document read limit");}Ok(bytes)
     })?;
+    shader.finish(&pack_paths,&known,cancel,|name,limit|{
+        let path=vanilla.local(name).context("Offline target shader unavailable")?;
+        let file=std::fs::File::open(path)?;let meta=file.metadata()?;
+        if !meta.is_file()||meta.len()>limit as u64{bail!("Target shader file limit");}
+        let mut bytes=Vec::new();file.take(limit as u64+1).read_to_end(&mut bytes)?;
+        if bytes.len()>limit{bail!("Target shader read limit");}Ok(bytes)
+    })?;
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
     tmp.as_file().sync_all()?;
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
-    tmp.persist_noclobber(&destination)?;Ok(ExportSummary{files:count,path:destination,audit,sound})
+    tmp.persist_noclobber(&destination)?;Ok(ExportSummary{files:count,path:destination,audit,sound,shader})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
