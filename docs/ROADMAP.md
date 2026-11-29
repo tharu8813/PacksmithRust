@@ -137,6 +137,7 @@ Status vocabulary: **source implemented** means code was written, not that it co
 
 ## R4 - Distribution
 - Source implemented (CI pending): Cargo-derived app version, original procedural window and PE icon, Windows MSVC VERSIONINFO resources without new dependencies, preview ZIP packaging with PE architecture, executable version validation, SHA-256 manifest and archive readback/checksum. Local build and CI packaging integrated. No signed installer/public release yet.
+- CI #486 failed before compilation: the checked-in Cargo.lock predates lewton/rodio/vorbis_rs; previous successful CI resolved 40 additional packages. Temporarily resolve once with cargo check, upload the actual resolved lock and log its diff, then use --locked for tests, release and package metadata. Restore fully locked CI after committing the generated lock. No dependency version edits in this fix.
 - Planned: dependency/license review and notices (no root LICENSE observed), installer and signing, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, update system, physical Windows GUI verification.
 
 ## Initial regression tests (Windows CI passed through PR #114)
