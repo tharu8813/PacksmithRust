@@ -10,7 +10,7 @@ const LANG:&str="assets/smoke/lang/en_us.json";
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const ORIGINAL:&[u8]=br#"{"block.smoke.test":"Original"}"#;
 const EDITED:&str="Saved by native workflow";
-pub(crate) const STEPS:u32=9;
+pub(crate) const STEPS:u32=10;
 #[derive(Default)]
 pub(crate) struct Workflow{stage:u32}
 impl Workflow{
@@ -62,19 +62,21 @@ impl Workflow{
             6=>{
                 ensure!(app.docs.len()==2&&app.active==Some(1)&&app.docs[1].name==SHADER,"Shader tab not active");
                 ensure!(matches!(&app.docs[1].content,Content::Shader{..}),"Expected shader editor");
+            }
+            7=>{
                 app.open_resource(LANG.into(),ctx);
                 ensure!(app.docs.len()==2&&app.active==Some(0)&&app.pending.is_none(),"Existing tab selection duplicated or reloaded document");
                 app.request_close(1);
                 ensure!(app.docs.len()==1&&app.active==Some(0)&&app.confirm_close.is_none(),"Clean tab close failed");
             }
-            7=>{
+            8=>{
                 let dir=app.project.as_ref().context("Missing fixture project")?.dir.clone();
                 ensure!(app.project_switch_ok(),"Clean project switch blocked");
                 app.set_project(Project::open(dir,&app.cache)?)?;
                 ensure!(app.docs.is_empty()&&app.active.is_none(),"Reopen retained stale tabs");
                 app.open_resource(LANG.into(),ctx);
             }
-            8=>{
+            9=>{
                 ensure!(app.docs.len()==1&&app.active==Some(0),"Saved resource reopen failed");
                 let d=&app.docs[0];
                 let Content::Json{value,..}=&d.content else{anyhow::bail!("Reopened document not JSON");};
