@@ -8,6 +8,9 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+rem Resolve the existing lock once before requiring locked builds.
+cargo check --all-targets
+if errorlevel 1 goto fail
 cargo test --locked
 if errorlevel 1 goto fail
 cargo build --release --locked
