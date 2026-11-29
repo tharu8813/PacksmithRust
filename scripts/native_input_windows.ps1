@@ -40,6 +40,23 @@ public static class PacksmithSmokeInput {
     public static void Key(ushort vk,bool up) {
         var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=(up?2u:0u)|(vk==0x23?1u:0u); Send(i);
     }
+    // Queue a complete Ctrl+S chord without a frame-sized sleep. SendInput
+    // inserts the events serially, but the app may process them in one or
+    // several frames. Release both keys if the OS accepts only a prefix.
+    static INPUT KeyItem(ushort vk, bool up) {
+        var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=up?2u:0u; return i;
+    }
+    public static void QuickSave() {
+        var events=new[]{KeyItem(0x11,false),KeyItem(0x53,false),KeyItem(0x53,true),KeyItem(0x11,true)};
+        uint sent=SendInput((uint)events.Length,events,Marshal.SizeOf<INPUT>());
+        if (sent!=(uint)events.Length) {
+            int error=Marshal.GetLastWin32Error();
+            if (sent>0) {
+                try { Key(0x53,true); } finally { Key(0x11,true); }
+            }
+            throw new InvalidOperationException("Quick save SendInput accepted "+sent+" of 4 events: "+error);
+        }
+    }
     public static int KeyForCharacter(char c, IntPtr layout) {
         short mapped=VkKeyScanEx(c,layout);
         if (mapped==-1 || (mapped & 0xFE00)!=0)
@@ -177,7 +194,11 @@ public static class PacksmithSmokeInput {
             switch ($action) {
                 "search" { Wait-TextFocus $step; Send-Text "test.fsh" }
                 "edit" { Wait-TextFocus $step; Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
-                "save" { Send-Chord 0x53 }
+                "save" {
+                    Assert-Focus
+                    [PacksmithSmokeInput]::QuickSave()
+                    Write-Host "Queued complete Ctrl+S chord without a hold"
+                }
             }
         }
     } finally {
