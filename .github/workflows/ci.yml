@@ -125,3 +125,8 @@ jobs:
           name: PacksmithStudio-Linux-Native-Smoke
           path: ${{ runner.temp }}/packsmith-native-smoke.json
           if-no-files-found: error
+      - name: Test pinned real Minecraft releases
+        shell: bash
+        run: |
+          cargo test --locked mojang_live_integration:: -- --ignored --list
+          cargo test --locked mojang_live_integration:: -- --ignored --nocapture --test-threads=1
