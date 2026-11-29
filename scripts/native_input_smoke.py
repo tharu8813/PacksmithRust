@@ -69,15 +69,20 @@ def run():
                     xdo("key", "Return")
                     xdo("type", "--clearmodifiers", "--delay", "30", "// input smoke")
                 elif action == "save":
-                    # Keep the modifier held across a rendered frame: the
-                    # production shortcut examines current modifier state.
-                    xdo("keydown", "Control_L")
+                    # One quick chord with no deliberate frame-sized hold.
+                    # The application must still persist the edited fixture.
+                    check()
+                    focus = subprocess.run(["xdotool", "getwindowfocus"],
+                                           capture_output=True, text=True, check=True, timeout=5)
+                    if focus.stdout.strip() != win:
+                        raise RuntimeError("Smoke window lost focus before save")
                     try:
-                        xdo("keydown", "s")
-                        time.sleep(0.25)
-                    finally:
-                        xdo("keyup", "s")
-                        xdo("keyup", "Control_L")
+                        xdo("key", "--delay", "0", "ctrl+s")
+                    except Exception:
+                        # Best-effort release on a partial injection failure.
+                        xdo("keyup", "s", "Control_L")
+                        raise
+                    print("Sent Ctrl+S without a hold", flush=True)
             code = proc.wait(timeout=max(1, deadline - time.monotonic()))
             if code != 0:
                 raise RuntimeError(f"Application failed after input: {code}")
