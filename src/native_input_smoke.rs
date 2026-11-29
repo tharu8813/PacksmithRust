@@ -1,0 +1,67 @@
+//! X11 CI input handshake. Publishes only known widget centers; the external
+//! driver sends actual OS pointer and keyboard events in a private Xvfb.
+use crate::{App,Content};
+use anyhow::{ensure,Context,Result};
+use eframe::egui;
+use serde::Serialize;
+use std::{io::Write,path::PathBuf};
+pub(crate) const STEPS:u32=8;
+const SHADER:&str="assets/smoke/shaders/core/test.fsh";
+const MARKER:&str="// input smoke";
+#[derive(Serialize)]
+struct Command{step:u32,action:&'static str,x:i32,y:i32}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool}
+impl Input{
+    pub(crate) fn from_env()->Result<Option<Self>>{
+        let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
+        let dir=PathBuf::from(dir);
+        ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
+        ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
+        Ok(Some(Self{dir,stage:0,issued:false}))
+    }
+    pub(crate) fn completed(&self)->u32{self.stage}
+    pub(crate) fn active(&self)->bool{self.stage<STEPS}
+    pub(crate) fn capture(&mut self,target:&str,response:&egui::Response)->Result<()>{
+        if self.issued||!response.enabled(){return Ok(());}
+        let (expected,action)=match self.stage{
+            0=>("library","click"),1=>("search","search"),2=>("shader-resource","click"),
+            3=>("shader-text","edit"),4=>("close","click"),5=>("cancel","click"),
+            6=>("close","save"),7=>("close","click"),_=>return Ok(()),
+        };
+        if target!=expected{return Ok(());}
+        let center=response.rect.center()*response.ctx.pixels_per_point();
+        ensure!(center.x.is_finite()&&center.y.is_finite()&&center.x>=0.&&center.y>=0.,"Invalid widget center");
+        let command=Command{step:self.stage,action,x:center.x.round()as i32,y:center.y.round()as i32};
+        let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
+        tmp.write_all(&serde_json::to_vec(&command)?)?;tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(self.dir.join(format!("step-{}.json",self.stage)))?;
+        self.issued=true;Ok(())
+    }
+    pub(crate) fn drive(&mut self,app:&App)->Result<()>{
+        ensure!(app.error.is_none(),"Unexpected input workflow error: {:?}",app.error);
+        if !self.issued||app.pending.is_some()||!self.active(){return Ok(());}
+        let doc=app.active.and_then(|i|app.docs.get(i));
+        let shader=doc.filter(|d|d.name==SHADER);
+        let edited=shader.is_some_and(|d|matches!(&d.content,Content::Shader{code,..} if code.contains(MARKER)));
+        let advance=match self.stage{
+            0=>app.active.is_none(),
+            1=>app.search=="test.fsh",
+            2=>shader.is_some()&&app.docs.len()==2,
+            3=>edited&&shader.is_some_and(|d|d.dirty()),
+            4=>app.confirm_close==app.active&&app.confirm_close.is_some()&&edited,
+            5=>app.confirm_close.is_none()&&edited&&shader.is_some_and(|d|d.dirty()),
+            6=>{
+                if edited&&shader.is_some_and(|d|!d.dirty()){
+                    let p=app.project.as_ref().context("Missing fixture project")?;
+                    let bytes=std::fs::read(p.pack().join(SHADER))?;
+                    ensure!(String::from_utf8(bytes)?.contains(MARKER),"Shortcut did not persist text");
+                    true
+                }else{false}
+            }
+            7=>app.docs.len()==1&&app.confirm_close.is_none()&&!app.any_dirty()&&app.docs.iter().all(|d|d.name!=SHADER),
+            _=>false,
+        };
+        if advance{self.stage+=1;self.issued=false;}
+        Ok(())
+    }
+}
