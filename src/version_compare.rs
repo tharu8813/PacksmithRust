@@ -153,10 +153,10 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
 struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>,project:bool}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,project_name:String,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,project_name:String,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.project_name.clear();if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.project_name.clear();self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -186,7 +186,7 @@ impl Panel{
             let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,output,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel,project});self.export_notice=None;self.export_summary=None;Ok(())
+        self.export=Some(PendingExport{rx,cancel,project});self.export_notice=None;self.export_summary=None;self.diff_view=Default::default();self.report_notice=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
@@ -249,6 +249,17 @@ impl Panel{
                 let a=&s.audit;
                 ui.label(format!("마지막 생성 {}: {}",if s.project{"프로젝트"}else{"ZIP"},s.path.display()));
                 if s.project{ui.weak("프로젝트 열기 메뉴에서 위 폴더를 선택하면 대상 버전으로 편집할 수 있습니다.");}
+                ui.collapsing("실제 변환 전후 파일 비교",|ui|self.diff_view.show(ui,&s.diff));
+                ui.label(format!("생성 시점 수동 검토 행 {}개 · 실제 게임 호환성 보증 아님",s.review_count));
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("결과 보고서 JSON 저장").clicked(){
+                        if let Some(path)=rfd::FileDialog::new().set_file_name("migration-report.json").add_filter("JSON",&["json"]).save_file(){
+                            self.report_notice=Some(match s.save_report(p,&path){Ok(())=>format!("보고서 저장 완료: {}",path.display()),Err(e)=>format!("보고서 저장 실패: {e:#}")});
+                        }
+                    }
+                    ui.weak("최대 4096개 파일 행 (변경/추가 우선) · 전체 개수 및 검사 진단 포함");
+                });
+                if let Some(notice)=&self.report_notice{ui.weak(notice);}
                 ui.weak("최종 출력 JSON 및 로컬 대상 바닐라 간접 참조 검사 · 부모 모델 순환 확인 · 게임 검증 아님 · 결과는 마지막 생성물에만 해당");
                 ui.label(format!("JSON {}개 · 참조 {}개 · 누락 {}개 · 읽기 실패 {}개 · 미검사 {}개 · 일부 검사 {}개",a.checked,a.edges,a.missing,a.invalid,a.skipped,a.truncated));
                 ui.label(format!("대상 바닐라 읽기 {}개 · 읽기 실패 {}개 · 간접 검사 생략 {}건 · 부모 모델 순환 {}개",a.vanilla_checked,a.vanilla_unreadable,a.deferred,a.parent_cycles));
