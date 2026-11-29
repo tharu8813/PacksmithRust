@@ -205,7 +205,7 @@ impl App {
     pub(crate) fn header_ui(&mut self, ctx: &egui::Context, blocked: bool) {
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 8 });
         let panel = egui::TopBottomPanel::top("header").frame(frame).show(ctx, |ui| {
-            let compact = compact_header(ui.available_width());
+            let compact = compact_header(ctx.screen_rect().width());
             ui.horizontal(|ui| {
                 // Brand
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
@@ -1262,7 +1262,7 @@ fn status_message_width(width: f32) -> f32 {
 }
 
 fn welcome_tile_layout(width: f32) -> (f32, f32, bool) {
-    let row = width.clamp(1.0, 616.0);
+    let row = width.clamp(0.0, 616.0);
     let stacked = row < 496.0;
     let tile = if stacked { row.min(300.0) } else { (row - 16.0) / 2.0 };
     (row, tile, stacked)
