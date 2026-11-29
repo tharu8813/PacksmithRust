@@ -82,7 +82,7 @@ jobs:
           if-no-files-found: warn
       - name: Verify Windows native GUI with isolated Mesa llvmpipe
         shell: pwsh
-        run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe -SoftwareGl
+        run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe -SoftwareGl -InputSmoke
       - name: Retain Windows software GL evidence
         if: always()
         uses: actions/upload-artifact@v4
