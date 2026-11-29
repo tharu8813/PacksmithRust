@@ -151,12 +151,12 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames,atlas,json,item_schema,metadata,preflight})
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
-struct PendingExport{rx:mpsc::Receiver<Result<usize>>,cancel:Arc<AtomicBool>}
+struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -167,7 +167,7 @@ impl Panel{
             let result=p.overrides().and_then(|overrides|run(&p,&target,&overrides,&worker_progress,&cancel));
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.report=None;self.error=None;self.export_notice=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
+        self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
     }
     fn poll(&mut self){
         let Some(p)=&self.pending else{return;};
@@ -185,13 +185,16 @@ impl Panel{
             let result=crate::migration_preflight::export_combined(&p,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,&path,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel});self.export_notice=None;Ok(())
+        self.export=Some(PendingExport{rx,cancel});self.export_notice=None;self.export_summary=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Export worker stopped"))};
         self.export=None;
-        self.export_notice=Some(match result{Ok(n)=>format!("검토용 ZIP 생성 완료 · {n}개 파일"),Err(e)=>format!("ZIP 생성 실패: {e:#}")});
+        match result{
+            Ok(summary)=>{self.export_notice=Some(format!("검토용 ZIP 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(summary);}
+            Err(e)=>{self.export_notice=Some(format!("ZIP 생성 실패: {e:#}"));self.export_summary=None;}
+        }
     }
     pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry],versions:&[Version])->Option<String>{
         self.poll();self.poll_export();let mut open=None;
@@ -210,7 +213,7 @@ impl Panel{
                         changed|=ui.selectable_value(&mut self.target,v.id.clone(),&v.id).changed();
                     }
                 });
-                if changed{self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+                if changed{self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
             });
             if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire)&&!self.target.trim().is_empty(),egui::Button::new("버전 비교")).clicked(){if let Err(e)=self.start(ui,p,entries){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();ui.label(format!("{}개 비교",p.progress.load(Ordering::Relaxed)));if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
@@ -229,6 +232,17 @@ impl Panel{
                 }
             }
             if let Some(n)=&self.export_notice{ui.label(n);}
+            if let Some(s)=&self.export_summary{
+                let a=&s.audit;
+                ui.label(format!("마지막 생성 ZIP: {}",s.path.display()));
+                ui.weak("최종 출력 JSON의 직접 참조 경로 검사 · 대상 바닐라 카탈로그 기준 · 게임 검증 아님 · 결과는 마지막 ZIP에만 해당");
+                ui.label(format!("JSON {}개 · 참조 {}개 · 누락 {}개 · 읽기 실패 {}개 · 미검사 {}개 · 일부 검사 {}개",a.checked,a.edges,a.missing,a.invalid,a.skipped,a.truncated));
+                if a.missing+a.invalid+a.skipped+a.truncated>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
+                ui.collapsing("마지막 ZIP 참조 검사 상세",|ui|{
+                    egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
+                    if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
+                });
+            }
         });
         if self.export.is_some(){return None;}
         ui.collapsing("레거시 GUI 아틀라스 변환",|ui|self.atlas_view.show(ui,&r.atlas));
