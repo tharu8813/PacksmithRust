@@ -254,6 +254,15 @@ impl Panel{
                     egui::ScrollArea::vertical().id_salt("migration-sound-audit").max_height(220.).show(ui,|ui|{for issue in &sound.issues{ui.weak(issue);}});
                     if sound.omitted>0{ui.weak(format!("추가 사운드 진단 {}개 생략",sound.omitted));}
                 });
+                let shader=&s.shader;
+                ui.label(format!("셰이더 문서 {}개 (바닐라 {}개) · import {}개 · 단계 참조 {}개",shader.documents,shader.vanilla,shader.imports,shader.stages));
+                ui.label(format!("셰이더 누락 {}건 · 잘못된 참조 {}건 · 순환 연결 {}건 · 불완전 {}건",shader.missing,shader.invalid,shader.cycles,shader.incomplete));
+                ui.weak("기존 편집기 경로 규칙과 레거시 단계 ID 기준 · 조건부 import/버전별 파이프라인/GLSL 컴파일 미검증");
+                if shader.missing+shader.invalid+shader.cycles+shader.incomplete>0{ui.colored_label(Color32::YELLOW,"셰이더 수동 검토 필요");}
+                ui.collapsing("마지막 ZIP 셰이더 검사 상세",|ui|{
+                    egui::ScrollArea::vertical().id_salt("migration-shader-audit").max_height(220.).show(ui,|ui|{for issue in &shader.issues{ui.weak(issue);}});
+                    if shader.omitted>0{ui.weak(format!("추가 셰이더 진단 {}개 생략",shader.omitted));}
+                });
             }
         });
         if self.export.is_some(){return None;}
