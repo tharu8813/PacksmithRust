@@ -100,21 +100,26 @@ impl Audit{
     }
     // Only a valid explicit replace discards lower-layer links. A missing/invalid
     // lower document makes non-replacing events incomplete, not definitively missing.
-    fn effective(&self,id:&str,known:&BTreeSet<String>)->(Vec<Link>,usize,bool,bool){
+    fn effective(&self,id:&str,pack_paths:&BTreeSet<String>)->(Vec<Link>,usize,bool,bool){
         let Some((ns,_))=id_parts(id)else{return(vec![],1,false,false);};
         let upper=self.pack.get(ns);
         let u=upper.and_then(Option::as_ref).and_then(|d|d.get(id));
         let bdoc=self.base.get(ns).and_then(Option::as_ref);
         let b=bdoc.and_then(|d|d.get(id));
-        let upper_unknown=upper.is_some_and(Option::is_none)||(upper.is_none()&&known.contains(&format!("assets/{ns}/sounds.json"))&&!self.base.contains_key(ns));
+        let upper_unknown=pack_paths.contains(&format!("assets/{ns}/sounds.json"))&&upper.and_then(Option::as_ref).is_none();
+        if upper_unknown{return(vec![],0,false,true);}
         let replace=u.is_some_and(|e|e.replace);
-        let incomplete=upper_unknown||(!replace&&bdoc.is_none());
+        let incomplete=!replace&&bdoc.is_none();
         let mut links=Vec::new();let mut invalid=0;
         if !replace{if let Some(e)=b{links.extend(e.links.iter().cloned());invalid+=e.invalid;}}
         if let Some(e)=u{links.extend(e.links.iter().cloned());invalid+=e.invalid;}
         (links,invalid,u.is_some()||b.is_some(),incomplete)
     }
-    pub(crate) fn finish(&mut self,pack_paths:&BTreeSet<String>,known:&BTreeSet<String>,vanilla:&BTreeSet<String>,cancel:&AtomicBool,mut load:impl FnMut(&str,usize)->Result<Vec<u8>>)->Result<()>{
+    pub(crate) fn finish(&mut self,pack_paths:&BTreeSet<String>,known:&BTreeSet<String>,vanilla:&BTreeSet<String>,cancel:&AtomicBool,load:impl FnMut(&str,usize)->Result<Vec<u8>>)->Result<()>{
+        let result=self.traverse(pack_paths,known,vanilla,cancel,load);
+        self.pack.clear();self.base.clear();result
+    }
+    fn traverse(&mut self,pack_paths:&BTreeSet<String>,known:&BTreeSet<String>,vanilla:&BTreeSet<String>,cancel:&AtomicBool,mut load:impl FnMut(&str,usize)->Result<Vec<u8>>)->Result<()>{
         // Root only events defined by the final pack. Follow reachable vanilla
         // events, rather than reporting unrelated vanilla defects.
         let roots:Vec<String>=self.pack.values().filter_map(Option::as_ref).flat_map(|d|d.keys().cloned()).collect();
@@ -135,14 +140,13 @@ impl Audit{
                 let Some((ns,_))=id_parts(&id)else{continue;};
                 let ns=ns.to_owned();
                 self.ensure_base(&ns,vanilla,cancel,&mut load)?;
-                // An omitted/invalid upper document must never be treated as absent.
-                let upper_unknown=pack_paths.contains(&format!("assets/{ns}/sounds.json"))&&!self.pack.contains_key(&ns);
-                let (links,invalid,found,incomplete)=self.effective(&id,known);
-                if upper_unknown||incomplete{
+                // An omitted/invalid upper document must never expose guessed lower links.
+                let (links,invalid,found,incomplete)=self.effective(&id,pack_paths);
+                if incomplete{
                     self.incomplete+=1;self.note(format!("{id}: 이벤트 병합/참조 확인 불완전"));
                 }
                 if !found{
-                    if !upper_unknown&&!incomplete{self.missing+=1;self.note(format!("{id}: 대상 사운드 이벤트 없음"));}
+                    if !incomplete{self.missing+=1;self.note(format!("{id}: 대상 사운드 이벤트 없음"));}
                     state.insert(id,2);continue;
                 }
                 self.events+=1;self.invalid+=invalid;
@@ -191,6 +195,16 @@ mod tests{
         a.observe(doc,br#"{"a":{"sounds":[{"type":"event","name":"unknown"}]}}"#,&flag).unwrap();
         a.finish(&pack,&pack,&vanilla,&flag,|_,_|bail!("uncached")).unwrap();
         assert_eq!(a.missing,0);assert!(a.incomplete>0);
+    }
+    #[test]fn unknown_upper_layer_does_not_expose_lower_links(){
+        let doc="assets/custom/sounds.json";let upper="assets/minecraft/sounds.json";
+        let pack=set(&[doc,upper]);let vanilla=set(&[upper]);let known=pack.clone();
+        let flag=AtomicBool::new(false);let mut a=Audit::default();
+        a.observe(doc,br#"{"a":{"sounds":[{"name":"b","type":"event"}]}}"#,&flag).unwrap();
+        a.observe(upper,b"invalid",&flag).unwrap();
+        a.finish(&pack,&known,&vanilla,&flag,|_,_|Ok(br#"{"b":{"sounds":["absent"]}}"#.to_vec())).unwrap();
+        assert_eq!(a.missing,0);assert_eq!(a.events,1);assert!(a.incomplete>0);
+        assert!(a.pack.is_empty()&&a.base.is_empty());
     }
     #[test]fn malformed_entry_and_cancel(){
         let doc="assets/minecraft/sounds.json";let pack=set(&[doc]);let flag=AtomicBool::new(false);let mut a=Audit::default();
