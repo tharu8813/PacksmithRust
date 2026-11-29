@@ -215,6 +215,65 @@ fn check_import_backup(dir: &Path) -> Result<()> {
         Err(e) => Err(e.into()),
     }
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum ImportRecovery { MissingPack, BothPresent }
+// Only a missing live pack can be restored automatically after confirmation.
+// Any existing destination (including an empty directory or a link) blocks it.
+pub(crate) fn inspect_import_recovery(dir:&Path)->Result<Option<ImportRecovery>>{
+    let backup=import_backup(dir);
+    let meta=match fs::symlink_metadata(&backup){
+        Ok(m)=>m,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),
+    };
+    let root=fs::symlink_metadata(dir)?;
+    anyhow::ensure!(root.is_dir()&&!link_like(&root),"Recovery project root must be an ordinary directory");
+    anyhow::ensure!(meta.is_dir()&&!link_like(&meta),"Import backup must be an ordinary directory");
+    match fs::symlink_metadata(dir.join("pack")){
+        Ok(_)=>return Ok(Some(ImportRecovery::BothPresent)),
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+    }
+    // Validate the project and backup before offering restoration. Do not
+    // follow links or parse arbitrary large metadata files on the UI thread.
+    let read_metadata=|path:&Path|->Result<Vec<u8>>{
+        let m=fs::symlink_metadata(path)?;
+        anyhow::ensure!(m.is_file()&&!link_like(&m)&&m.len()<=1024*1024,"Invalid or oversized recovery metadata");
+        let mut bytes=Vec::new();
+        fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len()<=1024*1024,"Recovery metadata too large");
+        Ok(bytes)
+    };
+    let bytes=read_metadata(&dir.join(".packsmith.json"))?;
+    let project:ProjectMeta=serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?;
+    anyhow::ensure!(!project.name.trim().is_empty()&&safe_path(&project.version)?.components().count()==1,"Invalid project metadata");
+    animation_pair::check_clear(dir)?;
+    let bytes=read_metadata(&backup.join("pack.mcmeta"))?;
+    let pack:Value=serde_json::from_slice(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&bytes))?;
+    validate_pack_metadata(&pack)?;
+    for (index,entry) in WalkDir::new(&backup).follow_links(false).into_iter().enumerate(){
+        anyhow::ensure!(index<100_000,"Backup contains too many entries for guided recovery");
+        let entry=entry?;
+        let m=fs::symlink_metadata(entry.path())?;
+        anyhow::ensure!(!link_like(&m)&&(m.is_file()||m.is_dir()),"Unsupported linked or special backup entry");
+        let relative=entry.path().strip_prefix(&backup)?;
+        if !relative.as_os_str().is_empty(){
+            let name=relative.to_str().context("Non-UTF-8 backup path")?.replace('\\',"/");
+            safe_path(&name)?;
+        }
+    }
+    Ok(Some(ImportRecovery::MissingPack))
+}
+pub(crate) fn restore_import_backup(dir:&Path)->Result<()>{
+    anyhow::ensure!(inspect_import_recovery(dir)?==Some(ImportRecovery::MissingPack),"Only a validated backup with a missing pack can be restored");
+    // Recheck vacancy immediately before rename. Like import itself, this
+    // assumes no concurrent external filesystem changes to the project.
+    match fs::symlink_metadata(dir.join("pack")){
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+        Err(e)=>return Err(e.into()),
+        Ok(_)=>bail!("Pack destination appeared; recovery refused"),
+    }
+    fs::rename(import_backup(dir),dir.join("pack")).context("Restore import backup")?;
+    Ok(())
+}
 fn copy_pack_tree(source: &Path, target: &Path) -> Result<()> {
     for entry in WalkDir::new(source).follow_links(false) {
         let entry = entry?;
@@ -763,6 +822,31 @@ mod import_transaction_tests {
         assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(), before);
         assert!(p.pack().join("assets/a/conflict/file.json").is_file());
         assert!(!import_backup(&p.dir).exists());
+    }
+    #[test]
+    fn guided_import_recovery_restores_missing_pack(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/a/lang/en_us.json";p.save(n,b"{}").unwrap();
+        assert_eq!(inspect_import_recovery(&p.dir).unwrap(),None);
+        let backup=import_backup(&p.dir);fs::rename(p.pack(),&backup).unwrap();
+        assert_eq!(inspect_import_recovery(&p.dir).unwrap(),Some(ImportRecovery::MissingPack));
+        assert!(!p.pack().exists());assert!(backup.exists());
+        restore_import_backup(&p.dir).unwrap();
+        let reopened=Project::open(p.dir.clone(),&t.path().join("cache")).unwrap();
+        assert_eq!(fs::read(reopened.pack().join(n)).unwrap(),b"{}");
+        assert!(!backup.exists());assert!(restore_import_backup(&p.dir).is_err());
+    }
+    #[test]
+    fn guided_import_recovery_refuses_existing_destination_and_invalid_metadata(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let backup=import_backup(&p.dir);fs::rename(p.pack(),&backup).unwrap();
+        fs::create_dir(p.pack()).unwrap();
+        assert_eq!(inspect_import_recovery(&p.dir).unwrap(),Some(ImportRecovery::BothPresent));
+        assert!(restore_import_backup(&p.dir).is_err());assert!(p.pack().is_dir());assert!(backup.join("pack.mcmeta").is_file());
+        fs::remove_dir(p.pack()).unwrap();
+        fs::write(backup.join("pack.mcmeta"),b"{broken").unwrap();
+        assert!(inspect_import_recovery(&p.dir).is_err());assert!(restore_import_backup(&p.dir).is_err());
+        assert!(!p.pack().exists());assert_eq!(fs::read(backup.join("pack.mcmeta")).unwrap(),b"{broken");
     }
     #[test]
     fn unresolved_backup_blocks_open_and_import() {
