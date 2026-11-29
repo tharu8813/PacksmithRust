@@ -221,7 +221,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui_kit::pulse_dot(ui, ACCENT, false);
-                            ui.label(RichText::new(&p.meta.name).strong().color(TEXT));
+                            let max_name_width = (ctx.screen_rect().width() * 0.10).clamp(80.0, 160.0);
+                            project_name_label(ui, &p.meta.name, max_name_width);
                             ui.label(RichText::new(format!("MC {}", p.meta.version)).size(11.5).color(MUTED));
                         });
                     }).response.on_hover_text(p.dir.display().to_string());
@@ -349,7 +350,7 @@ impl App {
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 10 });
         egui::SidePanel::left("navigation").resizable(false).exact_width(224.0).frame(frame).show(ctx, |ui| {
             ui.add_enabled_ui(!blocked && self.project.is_some(), |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(ui.available_height() - 92.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - 92.0).max(0.0)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     for (title, cats) in NAV_GROUPS {
                         ui_kit::section_label(ui, title);
@@ -373,7 +374,7 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.with_layout(Layout::top_down(Align::Min), |ui| match &self.project {
                         Some(p) => {
-                            ui.label(RichText::new(&p.meta.name).strong().color(TEXT));
+                            project_name_label(ui, &p.meta.name, ui.available_width());
                             ui.label(RichText::new(format!("Minecraft {}", p.meta.version)).size(11.5).color(MUTED));
                             let modified = self.entries.iter().filter(|e| e.modified).count();
                             ui.horizontal(|ui| {
@@ -397,26 +398,45 @@ impl App {
         let frame = egui::Frame::new().fill(CANVAS).inner_margin(egui::Margin { left: 20, right: 20, top: 10, bottom: 10 });
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             ui.add_enabled_ui(editor_enabled, |ui| {
-                if self.project.is_none() {
+                let reveal_id = Id::new("shell_active_tab_reveal");
+                let Some(project) = &self.project else {
+                    ctx.data_mut(|data| data.remove::<TabSelection>(reveal_id));
                     self.welcome_ui(ui, ctx);
                     return;
-                }
+                };
+                let selection = (project.dir.clone(), self.active.and_then(|i| self.docs.get(i)).map(|doc| doc.name.clone()));
+                let reveal = ctx.data_mut(|data| {
+                    let previous = data.get_temp::<TabSelection>(reveal_id);
+                    let changed = tab_selection_changed(previous.as_ref(), &selection);
+                    if changed {
+                        data.insert_temp(reveal_id, selection);
+                    }
+                    changed
+                });
                 let mut active = self.active;
                 let mut close_tab = None;
-                egui::ScrollArea::horizontal().id_salt("tabs").scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
+                egui::ScrollArea::horizontal().id_salt("tabs").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 2.0;
                         let library = ui_kit::tab(ui, "📚", "라이브러리", false, active.is_none(), false);
                         if let Some(smoke) = &mut self.native_smoke {
                             smoke.capture("library", &library.tab);
                         }
+                        if reveal && active.is_none() {
+                            library.tab.scroll_to_me(None);
+                        }
                         if library.tab.clicked() {
                             active = None;
                         }
                         for (i, d) in self.docs.iter().enumerate() {
                             let name = d.name.rsplit('/').next().unwrap_or(&d.name);
-                            let t = ui_kit::tab(ui, ui_kit::kind_glyph(catalog::kind(&d.name)), name, d.dirty(), active == Some(i), true);
+                            let t = ui.push_id(("document_tab", &d.name), |ui| {
+                                ui_kit::tab(ui, ui_kit::kind_glyph(catalog::kind(&d.name)), name, d.dirty(), active == Some(i), true)
+                            }).inner;
                             let tab = t.tab.on_hover_text(&d.name);
+                            if reveal && self.active == Some(i) {
+                                tab.scroll_to_me(None);
+                            }
                             if t.close || tab.middle_clicked() {
                                 close_tab = Some(i);
                             } else if tab.clicked() {
@@ -425,12 +445,16 @@ impl App {
                         }
                     });
                 });
+                if self.active != active {
+                    ctx.request_repaint();
+                }
                 self.active = active;
                 let (line, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(line, CornerRadius::ZERO, BORDER);
                 ui.add_space(6.0);
                 if let Some(i) = close_tab {
                     self.request_close(i);
+                    ctx.request_repaint();
                 }
                 let key = match self.active.and_then(|i| self.docs.get(i)) {
                     Some(d) => format!("doc:{}", d.name),
@@ -1198,6 +1222,39 @@ impl App {
                 self.report(result);
             }
         }
+    }
+}
+
+// Use a document path, not its mutable tab index, for reveal decisions.
+type TabSelection = (PathBuf, Option<String>);
+
+fn tab_selection_changed(previous: Option<&TabSelection>, current: &TabSelection) -> bool {
+    previous != Some(current)
+}
+
+fn project_name_label(ui: &mut egui::Ui, name: &str, width: f32) {
+    let galley = ui_kit::single_line(ui, name, FontId::proportional(13.5), TEXT, width);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, TEXT);
+    response.on_hover_text(name);
+}
+
+#[cfg(test)]
+mod shell_navigation_tests {
+    use super::*;
+
+    #[test]
+    fn tab_reveal_follows_document_identity_not_repeated_frames() {
+        let library = (PathBuf::from("project-a"), None);
+        let first = (PathBuf::from("project-a"), Some("assets/a/model.json".into()));
+        let second = (PathBuf::from("project-a"), Some("assets/b/model.json".into()));
+        let other_project = (PathBuf::from("project-b"), first.1.clone());
+        assert!(tab_selection_changed(None, &library));
+        assert!(tab_selection_changed(Some(&library), &first));
+        assert!(!tab_selection_changed(Some(&first), &first));
+        assert!(tab_selection_changed(Some(&first), &second));
+        assert!(tab_selection_changed(Some(&second), &library));
+        assert!(tab_selection_changed(Some(&first), &other_project));
     }
 }
 
