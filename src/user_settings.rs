@@ -21,8 +21,8 @@ impl Default for Preferences{
 }
 impl Preferences{
     fn normalize(&mut self){
-        for (v,default,min) in [(&mut self.window_size[0],1440.,960.)]{*v=if v.is_finite(){v.clamp(min,7680.)}else{default};}
-        let h=&mut self.window_size[1];*h=if h.is_finite(){h.clamp(640.,4320.)}else{900.};
+        let w=self.window_size[0];self.window_size[0]=if w.is_finite(){w.clamp(960.,7680.)}else{1440.};
+        let h=self.window_size[1];self.window_size[1]=if h.is_finite(){h.clamp(640.,4320.)}else{900.};
         let mut unique=std::collections::BTreeSet::new();
         self.recent_projects.retain(|p|p.is_absolute()&&p.to_str().is_some_and(|s|s.len()<=4096)&&unique.insert(p.clone()));
         self.recent_projects.truncate(MAX_RECENT);
