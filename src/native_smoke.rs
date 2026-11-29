@@ -48,7 +48,7 @@ impl Smoke{
     pub(crate) fn exited(&self){if let Ok(mut r)=self.shared.lock(){if let Some(r)=r.report.as_mut(){r.clean_exit=true;}}}
     pub(crate) fn drive(&mut self,app:&mut crate::App,ctx:&egui::Context){
         if self.failed{return;}
-        let result=if let Some(error)=self.capture_error.take(){Err(anyhow::anyhow!("Input target: {error}"))}else if self.workflow.completed()<crate::native_editor_smoke::STEPS{self.workflow.drive(app,ctx)}else if let Some(input)=&mut self.input{input.drive(app)}else{Ok(())};
+        let result=if let Some(error)=self.capture_error.take(){Err(anyhow::anyhow!("Input target: {error}"))}else if self.workflow.completed()<crate::native_editor_smoke::STEPS{self.workflow.drive(app,ctx)}else if let Some(input)=&mut self.input{input.drive(app,ctx)}else{Ok(())};
         if let Err(e)=result{
             self.failed=true;
             if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Editor workflow step {}, input step {}: {e:#}",self.workflow.completed(),self.input_steps()));}
