@@ -288,7 +288,10 @@ impl ReferenceAudit{
             }
             self.edges+=1;
             if link.role=="부모 모델"{self.parents.insert(name.into(),link.target.clone());}
-            else if model_path(&link.target)&&known.contains(&link.target)&&self.alias_roots.len()<AUDIT_DOC_LIMIT{self.alias_roots.insert(link.target.clone());}
+            else if model_path(&link.target)&&known.contains(&link.target)&&!self.alias_roots.contains(&link.target){
+                if self.alias_roots.len()<AUDIT_DOC_LIMIT{self.alias_roots.insert(link.target.clone());}
+                else{self.alias_incomplete+=1;self.note("텍스처 별칭 참조 대상 한도 초과".into());}
+            }
             if !known.contains(&link.target){
                 self.missing+=1;self.note(format!("{name}: {} → {} · 최종 팩/대상 바닐라에 경로 없음",link.role,link.target));
             }else if crate::references::supported(&link.target)&&!self.pending.contains(&link.target){
