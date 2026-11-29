@@ -120,25 +120,25 @@ fn download(a:&Asset,parent:&Path,flag:&AtomicBool,progress:&AtomicU64)->Result<
     download_to(r,a,&expected,parent,flag,progress)
 }
 enum Message{Checked(Check),Downloaded(PathBuf)}
-struct Pending{rx:mpsc::Receiver<Result<Message>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>,size:Option<u64>}
+struct Pending{automatic:bool,rx:mpsc::Receiver<Result<Message>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicU64>,size:Option<u64>}
 #[derive(Default)]
-pub(crate) struct Panel{pending:Option<Pending>,update:Option<Update>,notice:Option<String>,saved:Option<PathBuf>}
+pub(crate) struct Panel{auto_attempted:bool,pending:Option<Pending>,update:Option<Update>,notice:Option<String>,saved:Option<PathBuf>}
 impl Drop for Panel{fn drop(&mut self){if let Some(p)=&self.pending{p.cancel.store(true,Ordering::Relaxed);}}}
 impl Panel{
-    fn start(&mut self,ctx:&egui::Context,size:Option<u64>,work:impl FnOnce(&AtomicBool,&AtomicU64)->Result<Message>+Send+'static){
+    fn start(&mut self,ctx:&egui::Context,size:Option<u64>,automatic:bool,work:impl FnOnce(&AtomicBool,&AtomicU64)->Result<Message>+Send+'static){
         if self.pending.is_some(){return;}
         let cancel=Arc::new(AtomicBool::new(false));let progress=Arc::new(AtomicU64::new(0));
         let c=cancel.clone();let p=progress.clone();let ctx=ctx.clone();let(tx,rx)=mpsc::channel();
         self.notice=None;self.saved=None;
         match std::thread::Builder::new().name("release-update".into()).spawn(move||{let result=work(&c,&p);let _=tx.send(result);ctx.request_repaint();}){
-            Ok(_)=>self.pending=Some(Pending{rx,cancel,progress,size}),
+            Ok(_)=>self.pending=Some(Pending{automatic,rx,cancel,progress,size}),
             Err(e)=>self.notice=Some(format!("작업 시작 실패: {e}")),
         }
     }
-    pub(crate) fn show(&mut self,ui:&mut Ui,cache:&Path,project:Option<&Path>){
-        ui.label(format!("현재 버전: {}",env!("CARGO_PKG_VERSION")));
-        ui.weak("GitHub 공식 저장소의 최신 정식 릴리스만 확인합니다. 자동 설치/실행은 하지 않습니다.");
-        ui.hyperlink_to("GitHub Releases",RELEASE);
+    pub(crate) fn tick(&mut self,ctx:&egui::Context,automatic:bool){
+        if !automatic{
+            if let Some(p)=&self.pending{if p.automatic{p.cancel.store(true,Ordering::Relaxed);}}
+        }
         if let Some(p)=&self.pending{
             let result=match p.rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>Some(Err(anyhow::anyhow!("Update worker stopped")))};
             if let Some(result)=result{
@@ -152,8 +152,19 @@ impl Panel{
                 }
             }
         }
+        if automatic&&!self.auto_attempted&&self.pending.is_none(){
+            self.auto_attempted=true;
+            self.update=None;self.start(ctx,None,true,|c,_|check(c).map(Message::Checked));
+        }
+        if self.pending.is_some(){ctx.request_repaint_after(Duration::from_millis(150));}
+    }
+    pub(crate) fn available_version(&self)->Option<String>{self.update.as_ref().map(|u|u.version.to_string())}
+    pub(crate) fn show(&mut self,ui:&mut Ui,cache:&Path,project:Option<&Path>){
+        ui.label(format!("현재 버전: {}",env!("CARGO_PKG_VERSION")));
+        ui.weak("GitHub 공식 저장소의 최신 정식 릴리스만 확인합니다. 설정에서 실행 시 자동 확인을 선택할 수 있습니다. 자동 설치/실행은 하지 않습니다.");
+        ui.hyperlink_to("GitHub Releases",RELEASE);
         if ui.add_enabled(self.pending.is_none(),egui::Button::new("업데이트 확인")).clicked(){
-            self.update=None;self.start(ui.ctx(),None,|c,_|check(c).map(Message::Checked));
+            self.auto_attempted=true;self.update=None;self.start(ui.ctx(),None,false,|c,_|check(c).map(Message::Checked));
         }
         if let Some(p)=&self.pending{
             ui.horizontal(|ui|{ui.spinner();if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}});
@@ -167,7 +178,7 @@ impl Panel{
                 if ui.add_enabled(self.pending.is_none()&&cfg!(all(windows,target_arch="x86_64")),egui::Button::new(format!("{} 다운로드",a.name))).clicked(){
                     if let Some(dir)=rfd::FileDialog::new().pick_folder(){
                         let safe=dir.canonicalize().ok().filter(|d|!cache.canonicalize().is_ok_and(|c|d.starts_with(c))&&!project.and_then(|p|p.canonicalize().ok()).is_some_and(|p|d.starts_with(p)));
-                        if let Some(dir)=safe{self.start(ui.ctx(),Some(a.size),move|c,p|download(&a,&dir,c,p).map(Message::Downloaded));}
+                        if let Some(dir)=safe{self.start(ui.ctx(),Some(a.size),false,move|c,p|download(&a,&dir,c,p).map(Message::Downloaded));}
                         else{self.notice=Some("프로젝트 및 앱 데이터 외부의 다운로드 폴더를 선택하세요.".into());}
                     }
                 }
