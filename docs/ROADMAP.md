@@ -132,13 +132,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #111, Windows and Mesa GL CI passed): direct staged target-version project generation sharing the ZIP conversion and audits, explicit new folder name, no-clobber reservation, manifest-last publication. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #112, Windows and Mesa GL CI passed): actual output-byte diff, path/byte accounting guard, paginated searchable results and explicit bounded JSON review report with audit counters. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #113, Windows and Mesa GL CI passed): independent manual game test directory, exact staged pack, launcher instructions and bounded local game log review. Actual Minecraft runs remain planned. See docs/MIGRATION_PREFLIGHT.md.
-- Source implemented (CI pending): staged output readback and SHA-1 integrity snapshot, cancellable post-publication ZIP/pack verification, three-mode tamper regression coverage. See docs/MIGRATION_PREFLIGHT.md.
+- Merged (PR #114, Windows and Mesa GL CI passed, 460 tests): staged output readback and SHA-1 integrity snapshot, cancellable post-publication ZIP/pack verification, three-mode tamper regression coverage. See docs/MIGRATION_PREFLIGHT.md.
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict resolution, safe publication and pack comparison.
 
 ## R4 - Distribution
-- Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
+- Source implemented (CI pending): Cargo-derived app version, original procedural window and PE icon, Windows MSVC VERSIONINFO resources without new dependencies, preview ZIP packaging with PE architecture, executable version validation, SHA-256 manifest and archive readback/checksum. Local build and CI packaging integrated. No signed installer/public release yet.
+- Planned: dependency/license review and notices (no root LICENSE observed), installer and signing, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, update system, physical Windows GUI verification.
 
-## Initial regression tests (Windows CI passed through PR #113)
+## Initial regression tests (Windows CI passed through PR #114)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
