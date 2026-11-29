@@ -20,12 +20,94 @@ fn save_chord_pressed(events:&[egui::Event],shift:bool)->bool{
         key:egui::Key::S,pressed:true,repeat:false,modifiers,.. 
     } if modifiers.command&&modifiers.shift==shift&&!modifiers.alt))
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DocumentShortcut { Previous, Next, Close }
+
+fn document_shortcut_pressed(events: &[egui::Event]) -> Option<DocumentShortcut> {
+    events.iter().find_map(|event| match event {
+        egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.command && !modifiers.shift && !modifiers.alt => match key {
+                egui::Key::PageUp => Some(DocumentShortcut::Previous),
+                egui::Key::PageDown => Some(DocumentShortcut::Next),
+                egui::Key::W => Some(DocumentShortcut::Close),
+                _ => None,
+            },
+        _ => None,
+    })
+}
+
+// Slot zero is the library, followed by the open document tabs in visual order.
+fn adjacent_document(active: Option<usize>, len: usize, forward: bool) -> Option<usize> {
+    if len == 0 { return None; }
+    let slot = active.filter(|&i| i < len).map_or(0, |i| i + 1);
+    let next = if forward {
+        if slot == len { 0 } else { slot + 1 }
+    } else if slot == 0 { len } else { slot - 1 };
+    next.checked_sub(1)
+}
+
 #[cfg(test)]
 mod save_shortcut_tests{
     use super::*;
     fn key(key:egui::Key,pressed:bool,repeat:bool,modifiers:egui::Modifiers)->egui::Event{
         egui::Event::Key{key,physical_key:None,pressed,repeat,modifiers}
     }
+    #[test]
+    fn document_chords_require_exact_modifiers_and_nonrepeat_press() {
+        let command = egui::Modifiers::COMMAND;
+        for (k, expected) in [
+            (egui::Key::PageUp, DocumentShortcut::Previous),
+            (egui::Key::PageDown, DocumentShortcut::Next),
+            (egui::Key::W, DocumentShortcut::Close),
+        ] {
+            assert_eq!(document_shortcut_pressed(&[key(k,true,false,command)]),Some(expected));
+            for event in [
+                key(k,false,false,command), key(k,true,true,command),
+                key(k,true,false,egui::Modifiers::NONE),
+                key(k,true,false,egui::Modifiers{shift:true,..command}),
+                key(k,true,false,egui::Modifiers{alt:true,..command}),
+            ] { assert_eq!(document_shortcut_pressed(&[event]),None); }
+        }
+        assert_eq!(document_shortcut_pressed(&[key(egui::Key::S,true,false,command)]),None);
+    }
+
+    #[test]
+    fn navigation_wraps_through_library_without_invalid_indices() {
+        assert_eq!(adjacent_document(None,0,true),None);
+        assert_eq!(adjacent_document(None,0,false),None);
+        assert_eq!(adjacent_document(None,3,true),Some(0));
+        assert_eq!(adjacent_document(Some(0),3,true),Some(1));
+        assert_eq!(adjacent_document(Some(2),3,true),None);
+        assert_eq!(adjacent_document(None,3,false),Some(2));
+        assert_eq!(adjacent_document(Some(0),3,false),None);
+        assert_eq!(adjacent_document(Some(2),3,false),Some(1));
+        assert_eq!(adjacent_document(Some(99),3,true),Some(0));
+        assert_eq!(adjacent_document(Some(0),1,true),None);
+    }
+
+    #[test]
+    fn document_close_uses_existing_dirty_confirmation() {
+        let temp = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut app = App::new(ctx, user_settings::Store::load(temp.path()), temp.path().to_owned());
+            app.docs.push(Doc::new("assets/test/lang/en_us.json".into(), br#"{"name":"original"}"#.to_vec()).unwrap());
+            app.active = Some(0);
+            if let Content::Json { value, .. } = &mut app.docs[0].content {
+                value["name"] = serde_json::json!("edited");
+            }
+            assert!(app.docs[0].dirty());
+            app.apply_document_shortcut(DocumentShortcut::Close);
+            assert_eq!(app.confirm_close, Some(0));
+            assert_eq!(app.docs.len(), 1);
+            assert!(app.docs[0].dirty());
+            app.confirm_close = None;
+            app.active = None;
+            app.apply_document_shortcut(DocumentShortcut::Close);
+            assert_eq!(app.docs.len(), 1);
+        });
+    }
+
     #[test]
     fn quick_save_survives_release_in_same_frame(){
         let ctx=egui::Context::default();
@@ -242,6 +324,17 @@ fn apply_sheet_structure(&mut self,i:usize,request:pixel::SheetRequest)->Result<
     self.docs[i].mark_saved(png);self.docs[mi].mark_saved(meta);
     self.animation.clear();self.timeline.clear();self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();
     self.refresh()?;self.status="프레임 슬롯 변경 및 통합 저장 완료".into();Ok(())
+}
+fn apply_document_shortcut(&mut self, command: DocumentShortcut) {
+    match command {
+        DocumentShortcut::Previous => self.active = adjacent_document(self.active, self.docs.len(), false),
+        DocumentShortcut::Next => self.active = adjacent_document(self.active, self.docs.len(), true),
+        DocumentShortcut::Close => {
+            if let Some(i) = self.active.filter(|&i| i < self.docs.len()) {
+                self.request_close(i);
+            }
+        }
+    }
 }
 fn request_close(&mut self,i:usize){if self.docs.get(i).is_some_and(Doc::dirty){self.confirm_close=Some(i);}else{self.close(i);}}
 fn close(&mut self,i:usize){if i>=self.docs.len(){return;}let removed=self.docs.remove(i);if self.event_player.owns(&removed.name){self.event_player.stop();}if removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.animation.clear();self.timeline.clear();self.gui_scaling.clear();}if self.item_live.source()==Some(removed.name.as_str()){self.clear_item_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.item_live.invalidate();}if self.state_live.source()==Some(removed.name.as_str()){self.clear_state_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.state_live.invalidate();}if self.live.root.as_deref()==Some(removed.name.as_str()){self.live.clear();self.preview.clear();self.resolved_model=None;}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.live.invalidate();}self.active=match self.active{Some(a)if a==i=>if self.docs.is_empty(){None}else{Some(i.min(self.docs.len()-1))},Some(a)if a>i=>Some(a-1),x=>x};}
@@ -531,6 +624,25 @@ if let Some(n)=state_model_req{self.open_model_workbench(n,ctx);}else if let Som
 }
 }
 impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.is_some()||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(16));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&self.project.is_some()&&ctx.input(|i|save_all_shortcut_pressed(&i.events)){let r=self.save_all();self.report(r);}else if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
+// Dispatch once, using the existing editor/busy/modal gate. Save chords
+// retain priority; a close request must block the editor in this same frame.
+if editor_enabled && self.project.is_some() && self.error.is_none()
+    && !ctx.input(|i| save_all_shortcut_pressed(&i.events) || save_shortcut_pressed(&i.events))
+{
+    let command = ctx.input_mut(|i| {
+        let command = document_shortcut_pressed(&i.events);
+        if command.is_some() {
+            i.events.retain(|event| document_shortcut_pressed(std::slice::from_ref(event)).is_none());
+        }
+        command
+    });
+    if let Some(command) = command {
+        self.apply_document_shortcut(command);
+        ctx.request_repaint();
+    }
+}
+let editor_enabled = editor_enabled && self.confirm_close.is_none() && self.error.is_none();
+let blocked = blocked || self.confirm_close.is_some() || self.error.is_some();
 self.header_ui(ctx,blocked);
 self.status_ui(ctx);
 self.sidebar_ui(ctx,blocked);
