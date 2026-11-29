@@ -166,6 +166,41 @@ fn resource_format(v:&Value,version:&str)->Option<(u32,u32)> {
     let parts:Vec<_>=version.split('.').collect(); if !(2..=3).contains(&parts.len()) || parts[0]!="1" {return None;} let a=parts[1].parse::<u32>().ok()?; let b=if parts.len()==3{parts[2].parse::<u32>().ok()?}else{0};
     let major=match a {6..=8=>1,9..=10=>2,11..=12=>3,13..=14=>4,15=>5,16=>if b<=1{5}else{6},17=>7,18=>8,19=>match b{0..=2=>9,3=>12,4=>13,_=>return None},20=>match b{0..=1=>15,2=>18,3..=4=>22,5..=6=>32,_=>return None},21=>match b{0..=1=>34,2..=3=>42,4=>46,5=>55,6=>63,7..=8=>64,_=>return None},_=>return None}; Some((major,0))
 }
+// Minecraft 1.21.9+ supports exact major/minor bounds and integer shorthand.
+// Validate the top-level pack version declaration, not game-specific content.
+fn pack_bound(v:&Value,upper:bool)->Result<(u32,u32)>{
+    let number=|x:&Value|x.as_u64().filter(|&n|n<=i32::MAX as u64).map(|n|n as u32).context("Pack version must be a nonnegative 32-bit integer");
+    let (major,minor)=if let Some(a)=v.as_array(){
+        match a.as_slice(){
+            [major] => (number(major)?,if upper{i32::MAX as u32}else{0}),
+            [major,minor] => (number(major)?,number(minor)?),
+            _ => bail!("Pack version must contain one or two integers"),
+        }
+    }else{(number(v)?,if upper{i32::MAX as u32}else{0})};
+    if major==0{bail!("Pack major version must be positive");}
+    Ok((major,minor))
+}
+pub(crate) fn validate_pack_metadata(value:&Value)->Result<()>{
+    let p=value.get("pack").and_then(Value::as_object).context("Missing pack object")?;
+    if p.get("description").is_none_or(Value::is_null){bail!("Missing pack description");}
+    let legacy=p.get("pack_format");
+    if let Some(v)=legacy{if !v.as_u64().is_some_and(|n|n>0&&n<=i32::MAX as u64){bail!("Invalid pack_format");}}
+    match (p.get("min_format"),p.get("max_format")){
+        (None,None)=>{
+            let major=legacy.and_then(Value::as_u64).context("Missing pack_format or modern format range")?;
+            if major>=65{bail!("Modern resource packs require min_format and max_format");}
+        }
+        (Some(min),Some(max))=>{
+            let lo=pack_bound(min,false)?;let hi=pack_bound(max,true)?;
+            if lo>hi{bail!("Reversed resource pack format range");}
+            if lo.0<65{
+                if legacy.is_none()||p.get("supported_formats").is_none_or(Value::is_null){bail!("Legacy-compatible modern ranges require pack_format and supported_formats");}
+            }else if p.contains_key("supported_formats"){bail!("Modern-only ranges must not declare supported_formats");}
+        }
+        _=>bail!("Both min_format and max_format are required"),
+    }
+    Ok(())
+}
 pub fn metadata(format:(u32,u32),name:&str)->Value {if format.0>=65 {json!({"pack":{"description":name,"min_format":[format.0,format.1],"max_format":[format.0,format.1]}})}else{json!({"pack":{"description":name,"pack_format":format.0}})}}
 // Keep the backup outside the temporary staging directory so a process crash
 // or a failed rollback cannot cause its automatic deletion.
@@ -474,7 +509,7 @@ impl Project {
     pub fn save_animation_pair(&self,n:&str,png:&[u8],meta:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::save(&self.dir,n,png,meta)}
     pub fn save(&self,n:&str,b:&[u8])->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;atomic(&joined(&self.pack(),n)?,b)}
     pub fn revert(&self,n:&str)->Result<()>{check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;if n=="pack.mcmeta"{bail!("Pack metadata cannot be removed");} let p=joined(&self.pack(),n)?;if p.is_file(){fs::remove_file(p)?;}Ok(())}
-    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;let p=&meta["pack"];if p.get("description").is_none() || !(p.get("pack_format").is_some() || (p.get("min_format").is_some()&&p.get("max_format").is_some())){bail!("Invalid pack metadata");} for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
+    pub fn export(&self,out:&Path)->Result<()> {check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;let names=self.overrides()?; if !names.contains("pack.mcmeta"){bail!("Missing pack.mcmeta");} let meta:Value=read_json(&self.pack().join("pack.mcmeta"))?;validate_pack_metadata(&meta).context("Invalid pack metadata")?; for n in &names{let path=joined(&self.pack(),n)?;if n.ends_with(".json")||n.ends_with(".mcmeta"){let _:Value=read_json(&path).with_context(||n.clone())?;} if n.ends_with(".png"){image::open(&path).with_context(||n.clone())?;} if n.starts_with("assets/")&&!n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource identifier: {n}");}}
         let parent=out.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")); if out.starts_with(self.pack())||parent.canonicalize().is_ok_and(|p|self.pack().canonicalize().is_ok_and(|pack|p.starts_with(pack))){bail!("Export outside the pack folder");}fs::create_dir_all(parent)?;let mut tmp=tempfile::NamedTempFile::new_in(parent)?;{let mut z=ZipWriter::new(tmp.as_file_mut());for n in names{z.start_file(&n,SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))?;io::copy(&mut fs::File::open(joined(&self.pack(),&n)?)?,&mut z)?;}z.finish()?;}tmp.as_file().sync_all()?;tmp.persist(out)?;Ok(())}
     pub fn import_zip(&self, path: &Path) -> Result<()> {
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
@@ -742,5 +777,38 @@ mod import_transaction_tests {
         assert!(p.revert("assets/a/test.json").is_err());
         assert!(p.export(&t.path().join("out.zip")).is_err());
         assert!(!p.pack().exists());
+    }
+}
+
+#[cfg(test)]
+mod modern_pack_metadata_tests{
+    use super::*;
+    #[test]fn modern_bounds_and_legacy_shorthand(){
+        for f in [(15,0),(46,0),(69,0),(97,1)]{validate_pack_metadata(&metadata(f,"test")).unwrap();}
+        for p in [
+            json!({"description":"x","min_format":97,"max_format":[97,1]}),
+            json!({"description":"x","min_format":[97,1],"max_format":[97]}),
+            json!({"description":"x","pack_format":46,"supported_formats":[46,97],"min_format":46,"max_format":[97,1]}),
+        ]{validate_pack_metadata(&json!({"pack":p})).unwrap();}
+        for p in [
+            json!({"description":null,"pack_format":15}),
+            json!({"description":"x","pack_format":"15"}),
+            json!({"description":"x","pack_format":97}),
+            json!({"description":"x","min_format":[97,2],"max_format":[97,1]}),
+            json!({"description":"x","min_format":[97,-1],"max_format":97}),
+            json!({"description":"x","min_format":[97,0,1],"max_format":97}),
+            json!({"description":"x","min_format":97}),
+            json!({"description":"x","min_format":46,"max_format":97}),
+            json!({"description":"x","min_format":97,"max_format":97,"supported_formats":[97,97]}),
+        ]{assert!(validate_pack_metadata(&json!({"pack":p.clone()})).is_err(),"{p}");}
+    }
+    #[test]fn invalid_modern_export_preserves_existing_zip(){
+        let t=tempfile::tempdir().unwrap();
+        let v=Vanilla::open(&t.path().join("cache"),"26.3").unwrap();
+        let p=Project::create(t.path().join("project"),"Modern".into(),v,(97,1)).unwrap();
+        let out=t.path().join("pack.zip");p.export(&out).unwrap();
+        let before=fs::read(&out).unwrap();
+        p.save("pack.mcmeta",br#"{"pack":{"description":"x","min_format":[97,2],"max_format":[97,1]}}"#).unwrap();
+        assert!(p.export(&out).is_err());assert_eq!(fs::read(&out).unwrap(),before);
     }
 }
