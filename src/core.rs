@@ -40,7 +40,7 @@ pub fn pbr_companion_name(source:&str,suffix:&str)->Result<String>{
     if last.is_empty()||last.ends_with("_n")||last.ends_with("_s")||!matches!(suffix,"n"|"s"){bail!("Expected a base texture and n/s companion suffix");}
     let name=format!("{stem}_{suffix}.png");safe_path(&name)?;Ok(name)
 }
-fn joined(base: &Path, name: &str) -> Result<PathBuf> {
+pub(crate) fn joined(base: &Path, name: &str) -> Result<PathBuf> {
     let relative = safe_path(name)?;
     let mut path = base.to_owned();
     if fs::symlink_metadata(&path).is_ok_and(|m| link_like(&m)) { bail!("Linked directory is not supported"); }
@@ -50,7 +50,7 @@ fn joined(base: &Path, name: &str) -> Result<PathBuf> {
     }
     Ok(path)
 }
-fn link_like(m: &fs::Metadata) -> bool {
+pub(crate) fn link_like(m: &fs::Metadata) -> bool {
     #[cfg(windows)] { use std::os::windows::fs::MetadataExt; m.file_type().is_symlink() || m.file_attributes() & 0x400 != 0 }
     #[cfg(not(windows))] { m.file_type().is_symlink() }
 }
