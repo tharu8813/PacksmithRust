@@ -10,7 +10,7 @@ pub(crate) struct Report{
     sampled_distinct_colors:usize,editor_steps:u32,input_steps:u32,clean_exit:bool,
 }
 #[derive(Default)]
-pub(crate) struct Evidence{report:Option<Report>,failure:Option<String>,trace:Option<std::fs::File>}
+pub(crate) struct Evidence{report:Option<Report>,failure:Option<String>,trace:Option<std::fs::File>,expected_input_steps:u32}
 pub(crate) type Shared=Arc<Mutex<Evidence>>;
 pub(crate) fn start_trace(shared:&Shared,path:&Path)->Result<()>{
     let file=std::fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("trace.txt"))?;
@@ -34,7 +34,11 @@ pub(crate) struct Smoke{
     started:Instant,frames:u32,requested:bool,shared:Shared,workflow:crate::native_editor_smoke::Workflow,input:Option<crate::native_input_smoke::Input>,capture_error:Option<String>,failed:bool,
 }
 impl Smoke{
-    pub(crate) fn new(shared:Shared,input:Option<crate::native_input_smoke::Input>)->Self{Self{started:Instant::now(),frames:0,requested:false,shared,workflow:Default::default(),input,capture_error:None,failed:false}}
+    pub(crate) fn new(shared:Shared,input:Option<crate::native_input_smoke::Input>)->Self{
+        // Bind report validation to the requested mode, not the observed count.
+        if let Ok(mut evidence)=shared.lock(){evidence.expected_input_steps=if input.is_some(){crate::native_input_smoke::STEPS}else{0};}
+        Self{started:Instant::now(),frames:0,requested:false,shared,workflow:Default::default(),input,capture_error:None,failed:false}
+    }
     pub(crate) fn input_active(&self)->bool{!self.failed&&self.workflow.completed()==crate::native_editor_smoke::STEPS&&self.input.as_ref().is_some_and(|i|i.active())}
     fn input_steps(&self)->u32{self.input.as_ref().map_or(0,|i|i.completed())}
     pub(crate) fn capture(&mut self,target:&str,response:&egui::Response){
@@ -123,7 +127,7 @@ pub(crate) fn finish(shared:&Shared,path:&Path)->Result<()>{
     if let Some(error)=&evidence.failure{bail!("{error}");}
     let report=evidence.report.as_ref().context("No valid native framebuffer readback")?;
     if report.editor_steps!=crate::native_editor_smoke::STEPS{bail!("Incomplete native editor workflow");}
-    if report.input_steps!=0&&report.input_steps!=crate::native_input_smoke::STEPS{bail!("Incomplete native input workflow");}
+    if report.input_steps!=evidence.expected_input_steps{bail!("Native input workflow mismatch: expected {}, observed {}",evidence.expected_input_steps,report.input_steps);}
     if !report.clean_exit{bail!("Native exit callback not observed");}
     let mut tmp=tempfile::NamedTempFile::new_in(path.parent().context("Missing report directory")?)?;
     tmp.write_all(&serde_json::to_vec_pretty(report)?)?;tmp.as_file().sync_all()?;
@@ -156,6 +160,24 @@ mod tests{
         assert_eq!(bytes.len(),4096);assert!(bytes.starts_with(b"native startup:"));
         assert!(write_failure(&path,&anyhow::anyhow!("new error")).is_err());
         assert_eq!(std::fs::read(dest).unwrap(),bytes);assert!(!path.exists());
+    }
+    #[test]fn report_requires_exact_requested_input_count(){
+        let t=tempfile::tempdir().unwrap();
+        let steps=crate::native_input_smoke::STEPS;
+        for expected in [0,steps]{
+            for observed in [0,1,steps-1,steps,steps+1]{
+                let path=t.path().join(format!("report-{expected}-{observed}.json"));
+                let shared=Shared::default();
+                {
+                    let mut evidence=shared.lock().unwrap();
+                    evidence.expected_input_steps=expected;
+                    evidence.report=Some(Report{schema_version:1,app_version:"test",frames:12,width:960,height:640,sampled_distinct_colors:20,editor_steps:crate::native_editor_smoke::STEPS,input_steps:observed,clean_exit:true});
+                }
+                let result=finish(&shared,&path);
+                assert_eq!(result.is_ok(),expected==observed);
+                assert_eq!(path.exists(),expected==observed);
+            }
+        }
     }
     #[test]fn no_report_without_readback_and_no_overwrite(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");let shared=Shared::default();
