@@ -1,6 +1,9 @@
 //! Read-only, conservative combined preflight. A plan is not authorization to write.
 use crate::{atlas_migration,json_migration,item_schema_migration,pack_format_migration};
-use anyhow::{bail,Result};
+use anyhow::{bail,Result,Context};
+use serde::{Deserialize,Serialize};
+use sha1::{Digest,Sha1};
+use std::{io::{Read,Write},path::Path};
 use eframe::egui::{self,Ui,Color32};
 use std::{collections::{BTreeMap,BTreeSet},sync::atomic::{AtomicBool,Ordering}};
 const MAX_PATHS:usize=200_000;
@@ -19,7 +22,7 @@ struct Row{path:String,status:Status,detail:String}
 struct Group{source:String,label:&'static str,outputs:Vec<Output>,required:bool}
 struct Inputs{overrides:BTreeSet<String>,source:BTreeSet<String>,target:BTreeSet<String>,changed:BTreeSet<String>,unknown:BTreeSet<String>,groups:Vec<Group>,metadata_ok:bool}
 #[derive(Default)]
-pub(crate) struct Plan{rows:Vec<Row>,counts:[usize;4],issues:Vec<String>,omitted:usize,outputs:usize,metadata_ok:bool,inputs:Option<Inputs>}
+pub(crate) struct Plan{rows:Vec<Row>,counts:[usize;4],issues:Vec<String>,omitted:usize,outputs:usize,metadata_ok:bool,inputs:Option<Inputs>,snapshot:Option<String>}
 fn note(p:&mut Plan,s:String){if p.issues.len()<MAX_ISSUES{p.issues.push(s.chars().take(1024).collect());}else{p.omitted+=1;}}
 fn add(p:&mut Plan,path:String,status:Status,detail:impl Into<String>){
     p.counts[status.index()]+=1;p.rows.push(Row{path,status,detail:detail.into()});
@@ -101,11 +104,73 @@ fn groups(outputs:&[Output])->Vec<Group>{
     }
     result
 }
-fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{
+const MAX_MAPS:usize=256;
+const PLAN_LIMIT:u64=256*1024;
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mapping{source:String,target:String}
+#[derive(Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Saved{version:u32,snapshot:String,excluded:BTreeSet<usize>,mappings:Vec<Mapping>}
+fn asset_identity(n:&str)->Option<(&str,&str,&str)>{
+    crate::core::safe_path(n).ok()?;
+    if !n.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){return None;}
+    let (ns,rest)=n.strip_prefix("assets/")?.split_once('/')?;
+    let (kind,tail)=rest.split_once('/')?;
+    let ext=if kind=="textures"&&tail.ends_with(".png"){"png"}else if kind=="sounds"&&tail.ends_with(".ogg"){"ogg"}else{return None;};
+    Some((ns,kind,ext))
+}
+fn validate_maps(input:&Inputs,maps:&[Mapping])->Result<Vec<Output>>{
+    if maps.len()>MAX_MAPS{bail!("Mapping limit exceeded");}
+    let mut seen=BTreeSet::new();let mut targets=BTreeSet::new();let mut out=vec![];
+    for m in maps{
+        let a=asset_identity(&m.source).context("Source must be a valid PNG/OGG asset path")?;
+        let b=asset_identity(&m.target).context("Target must be a valid PNG/OGG asset path")?;
+        if a!=b||m.source==m.target||!input.overrides.contains(&m.source)||!input.target.contains(&m.target)||input.overrides.contains(&m.target){
+            bail!("Mapping requires a saved source, same namespace/type, and unoccupied target vanilla path");
+        }
+        if input.overrides.contains(&format!("{}.mcmeta",m.source))||input.overrides.contains(&format!("{}.mcmeta",m.target))||input.source.contains(&format!("{}.mcmeta",m.source))||input.target.contains(&format!("{}.mcmeta",m.target)){
+            bail!("Metadata sidecar requires manual conversion");
+        }
+        if !seen.insert(&m.source)||!targets.insert(&m.target){bail!("Duplicate source or destination");}
+        out.push(Output{path:m.target.clone(),source:m.source.clone(),kind:"직접 복사 매핑"});
+    }
+    Ok(out)
+}
+impl Plan{
+    pub(crate) fn bind_snapshot(&mut self,source:&str,target:&str,stamp:Option<&str>){
+        let (Some(stamp),Some(input))=(stamp,self.inputs.as_ref())else{return;};
+        let mut h=Sha1::new();
+        let mut put=|s:&str|{h.update((s.len()as u64).to_le_bytes());h.update(s.as_bytes());};
+        put("packsmith-migration-plan-v1");put(source);put(target);put(stamp);
+        for n in &input.target{put("target");put(n);}
+        for g in &input.groups{put("group");put(&g.source);put(g.label);for o in &g.outputs{put(&o.path);put(o.kind);}}
+        self.snapshot=Some(format!("{:x}",h.finalize()));
+    }
+}
+fn save_plan(path:&Path,snapshot:&str,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<()>{
+    let b=serde_json::to_vec_pretty(&Saved{version:1,snapshot:snapshot.into(),excluded:excluded.clone(),mappings:mappings.to_vec()})?;
+    if b.len()as u64>PLAN_LIMIT{bail!("Plan size limit");}
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp=tempfile::NamedTempFile::new_in(parent)?;tmp.write_all(&b)?;tmp.as_file().sync_all()?;tmp.persist_noclobber(path)?;Ok(())
+}
+fn load_plan(path:&Path,snapshot:&str,input:&Inputs)->Result<(Saved,Plan)>{
+    let f=std::fs::File::open(path)?;let meta=f.metadata()?;
+    if !meta.is_file()||meta.len()>PLAN_LIMIT{bail!("Plan size limit");}
+    let mut b=vec![];f.take(PLAN_LIMIT+1).read_to_end(&mut b)?;
+    if b.len()as u64>PLAN_LIMIT{bail!("Plan size limit");}
+    let saved:Saved=serde_json::from_slice(&b)?;
+    if saved.version!=1||saved.snapshot!=snapshot{bail!("Plan snapshot differs; run comparison and review again");}
+    let p=evaluate_maps(input,&saved.excluded,&saved.mappings)?;Ok((saved,p))
+}
+fn evaluate_maps(input:&Inputs,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<Plan>{
     if excluded.iter().any(|&i|i>=input.groups.len()||input.groups[i].required){bail!("Invalid exclusion");}
-    let outputs:Vec<_>=input.groups.iter().enumerate().filter(|(i,_)|!excluded.contains(i)).flat_map(|(_,g)|g.outputs.iter().cloned()).collect();
+    let mut outputs:Vec<_>=input.groups.iter().enumerate().filter(|(i,_)|!excluded.contains(i)).flat_map(|(_,g)|g.outputs.iter().cloned()).collect();
+    outputs.extend(validate_maps(input,mappings)?);
     build(&input.overrides,&input.source,&input.target,&input.changed,&input.unknown,&outputs,input.metadata_ok,&AtomicBool::new(false))
 }
+#[cfg(test)]
+fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
 pub(crate) fn run(overrides:&BTreeSet<String>,source:&BTreeSet<String>,target:&BTreeSet<String>,changed:&BTreeSet<String>,unknown:&BTreeSet<String>,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,cancel:&AtomicBool)->Result<Plan>{
     let mut outputs=vec![];
     for (old,new) in atlas.planned(){outputs.push(Output{path:new.into(),source:old.into(),kind:"GUI PNG"});}
@@ -121,17 +186,35 @@ pub(crate) fn run(overrides:&BTreeSet<String>,source:&BTreeSet<String>,target:&B
         note(&mut p,format!("{kind}: {msg}"));
     }
     p.omitted=p.omitted.saturating_add(json.omitted()).saturating_add(items.omitted());
-    // Only source/target membership of saved paths is used by build.
-    p.inputs=Some(Inputs{overrides:overrides.clone(),source:overrides.intersection(source).cloned().collect(),target:overrides.intersection(target).cloned().collect(),changed:changed.clone(),unknown:unknown.clone(),groups:groups(&outputs),metadata_ok:metadata.available()});
+    // Full baseline membership supports explicit target mapping and sidecar guards.
+    p.inputs=Some(Inputs{overrides:overrides.clone(),source:source.clone(),target:target.clone(),changed:changed.clone(),unknown:unknown.clone(),groups:groups(&outputs),metadata_ok:metadata.available()});
     Ok(p)
 }
 #[derive(Default)]
-pub(crate) struct View{filter:Option<Status>,search:String,page:usize,excluded:BTreeSet<usize>,evaluated:Option<Plan>,dirty:bool,decision_search:String,decision_page:usize,error:Option<String>}
+pub(crate) struct View{filter:Option<Status>,search:String,page:usize,excluded:BTreeSet<usize>,evaluated:Option<Plan>,dirty:bool,decision_search:String,decision_page:usize,error:Option<String>,mappings:Vec<Mapping>,map_source:String,map_target:String,notice:Option<String>}
 impl View{
     pub(crate) fn show(&mut self,ui:&mut Ui,p:&Plan)->Option<String>{
         let mut open=None;
         ui.weak("저장된 전체 팩 목록 기준 · 선택 계획은 이 화면에서만 관리 · 개별 조각 ZIP 선택과 독립");
         if let Some(input)=&p.inputs{
+            ui.collapsing("직접 리소스 복사 매핑",|ui|{
+                ui.weak("저장 PNG/OGG → 같은 네임스페이스/유형의 대상 바닐라 경로. 원본 유지, 참조 변경 없음. 메타데이터가 있으면 제외.");
+                ui.label("원본 경로");ui.text_edit_singleline(&mut self.map_source);
+                ui.label("대상 경로");ui.text_edit_singleline(&mut self.map_target);
+                if ui.button("복사 매핑 추가").clicked(){
+                    let mut next=self.mappings.clone();next.push(Mapping{source:self.map_source.trim().into(),target:self.map_target.trim().into()});
+                    match validate_maps(input,&next){
+                        Ok(_)=>{self.mappings=next;self.dirty=true;self.map_source.clear();self.map_target.clear();self.error=None;},
+                        Err(e)=>self.error=Some(format!("{e:#}")),
+                    }
+                }
+                let mut remove=None;
+                egui::ScrollArea::vertical().id_salt("manual-mappings").max_height(200.).show(ui,|ui|{
+                    for(i,m)in self.mappings.iter().enumerate(){ui.horizontal_wrapped(|ui|{ui.label(format!("{} → {}",m.source,m.target));if ui.small_button("제외").clicked(){remove=Some(i);}});}
+                });
+                if let Some(i)=remove{self.mappings.remove(i);self.dirty=true;}
+                if let Some(e)=&self.error{ui.colored_label(Color32::LIGHT_RED,e);}
+            });
             ui.collapsing("변환안 선택 및 충돌 해결",|ui|{
                 ui.weak("제외하면 원본 유지 후보로 돌아갑니다. 원본 삭제/경로 변경은 하지 않습니다. 아이템 모델과 정의는 한 묶음입니다.");
                 ui.horizontal_wrapped(|ui|{
@@ -161,13 +244,32 @@ impl View{
                     }
                 });
                 if ui.add_enabled(self.dirty,egui::Button::new("선택 기준 재검사")).clicked(){
-                    match evaluate(input,&self.excluded){
+                    match evaluate_maps(input,&self.excluded,&self.mappings){
                         Ok(plan)=>{self.evaluated=Some(plan);self.dirty=false;self.page=0;self.error=None;},
                         Err(e)=>{self.error=Some(format!("{e:#}"));}
                     }
                 }
                 if let Some(e)=&self.error{ui.colored_label(Color32::LIGHT_RED,e);}
             });
+            ui.horizontal_wrapped(|ui|{
+                if let Some(snapshot)=p.snapshot.as_deref(){
+                    if ui.add_enabled(!self.dirty,egui::Button::new("선택 계획 새 파일 저장")).clicked(){
+                        if let Some(path)=rfd::FileDialog::new().set_file_name("migration-plan.json").add_filter("JSON",&["json"]).save_file(){
+                            self.notice=Some(match save_plan(&path,snapshot,&self.excluded,&self.mappings){Ok(())=>"계획 저장 완료".into(),Err(e)=>format!("저장 실패: {e:#}")});
+                        }
+                    }
+                    if ui.button("계획 불러오기").clicked(){
+                        if let Some(path)=rfd::FileDialog::new().add_filter("JSON",&["json"]).pick_file(){
+                            match load_plan(&path,snapshot,input){
+                                Ok((saved,plan))=>{self.excluded=saved.excluded;self.mappings=saved.mappings;self.evaluated=Some(plan);self.dirty=false;self.error=None;self.page=0;self.notice=Some("현재 비교 스냅샷과 일치하는 계획 불러옴".into());},
+                                Err(e)=>self.notice=Some(format!("불러오기 실패: {e:#}")),
+                            }
+                        }
+                    }
+                }else{ui.weak("원본 해시 검사 실패/한도 초과/변경 감지 · 계획 파일 저장 및 불러오기 비활성");}
+            });
+            ui.weak("계획은 현재 비교 스냅샷에 묶입니다. 디스크 변경 후 새 비교를 실행하세요.");
+            if let Some(n)=&self.notice{ui.label(n);}
         }
         if self.dirty{ui.colored_label(Color32::YELLOW,"선택 변경됨 · 재검사 필요 · 아래는 마지막 검사 결과");}
         let original=p;
@@ -242,6 +344,21 @@ mod tests{
         let p=evaluate(&input,&BTreeSet::from([0,1])).unwrap();assert!(p.rows.iter().any(|r|r.path==n&&r.status==Status::Review));
         assert!(evaluate(&input,&BTreeSet::from([2])).is_err());
         assert!(evaluate(&input,&BTreeSet::from([99])).is_err());
+    }
+    #[test]fn direct_mapping_and_saved_snapshot(){
+        let old="assets/minecraft/textures/blocks/a.png";let new="assets/minecraft/textures/block/a.png";
+        let input=Inputs{overrides:set(&["pack.mcmeta",old]),source:set(&[old]),target:set(&[new]),changed:BTreeSet::new(),unknown:BTreeSet::new(),groups:vec![],metadata_ok:true};
+        let maps=vec![Mapping{source:old.into(),target:new.into()}];
+        let p=evaluate_maps(&input,&BTreeSet::new(),&maps).unwrap();
+        assert!(p.rows.iter().any(|r|r.path==old&&r.status==Status::Review));
+        assert!(p.rows.iter().any(|r|r.path==new&&r.status==Status::Proposed));
+        let mut bad=maps.clone();bad.push(maps[0].clone());assert!(validate_maps(&input,&bad).is_err());
+        bad[0].target="../bad.png".into();assert!(validate_maps(&input,&bad).is_err());
+        let tmp=tempfile::tempdir().unwrap();let path=tmp.path().join("plan.json");
+        save_plan(&path,"stamp",&BTreeSet::new(),&maps).unwrap();
+        assert!(save_plan(&path,"stamp",&BTreeSet::new(),&maps).is_err());
+        assert!(load_plan(&path,"other",&input).is_err());
+        let (saved,_)=load_plan(&path,"stamp",&input).unwrap();assert_eq!(saved.mappings,maps);
     }
     #[test]fn foreign_override_conflict_blocks_source_and_destination(){
         let n="assets/minecraft/textures/a.png";let d="assets/minecraft/textures/b.png";

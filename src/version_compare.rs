@@ -125,6 +125,7 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     if target==p.meta.version{bail!("Choose a different target version");}
     let other=Vanilla::open(&p.vanilla.cache,target)?;
     if other.ready.files.is_empty(){bail!("Target vanilla cache is not prepared. Prepare the selected version in Packsmith first.");}
+    let stamp=p.migration_stamp(overrides,cancel).ok();
     let mut budget=BYTE_BUDGET;
     let (rows,counts)=compare(&p.vanilla.ready.files,&other.ready.files,overrides,
         |right,name|if right{other.compare_fingerprint(name,&mut budget,cancel)}else{p.vanilla.compare_fingerprint(name,&mut budget,cancel)},progress,cancel)?;
@@ -144,7 +145,9 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     let metadata=crate::pack_format_migration::run(p,other.ready.format,cancel)?;
     let changed=rows.iter().filter(|r|r.modified&&r.change==Change::Changed).map(|r|r.name.clone()).collect();
     let unknown=rows.iter().filter(|r|r.modified&&r.change==Change::Unknown).map(|r|r.name.clone()).collect();
-    let preflight=crate::migration_preflight::run(overrides,&p.vanilla.ready.files,&other.ready.files,&changed,&unknown,&atlas,&json,&item_schema,&metadata,cancel)?;
+    let stamp=stamp.filter(|old|p.migration_stamp(overrides,cancel).is_ok_and(|new|&new==old));
+    let mut preflight=crate::migration_preflight::run(overrides,&p.vanilla.ready.files,&other.ready.files,&changed,&unknown,&atlas,&json,&item_schema,&metadata,cancel)?;
+    preflight.bind_snapshot(&p.meta.version,&other.version,stamp.as_deref());
     Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames,atlas,json,item_schema,metadata,preflight})
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
