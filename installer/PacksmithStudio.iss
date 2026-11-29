@@ -84,6 +84,78 @@ begin
   end;
 end;
 
+{ Strict numeric version, three components or PE's four with zero revision.
+  Compare without lexical ordering or integer overflow. }
+function ParseStableVersion(Value: String; var Number: Int64): Boolean;
+var
+  Part: String;
+  P, I, J, N: Integer;
+begin
+  Result := False;
+  Number := 0;
+  for I := 1 to 4 do begin
+    P := Pos('.', Value);
+    if P > 0 then begin
+      Part := Copy(Value, 1, P - 1);
+      Delete(Value, 1, P);
+    end else begin
+      Part := Value;
+      Value := '';
+    end;
+    if (Length(Part) = 0) or (Length(Part) > 5) then Exit;
+    for J := 1 to Length(Part) do
+      if (Part[J] < '0') or (Part[J] > '9') then Exit;
+    N := StrToIntDef(Part, -1);
+    if (N < 0) or (N > 65535) then Exit;
+    if I = 4 then begin
+      Result := (N = 0) and (P = 0);
+      Exit;
+    end;
+    Number := Number * 65536 + N;
+    if P = 0 then begin
+      Result := I = 3;
+      Exit;
+    end;
+  end;
+end;
+
+function ValidateInstalledVersion(Dir: String): String;
+var
+  Installed, BinaryVersion: String;
+  Incoming, Existing: Int64;
+begin
+  Result := '';
+  if not ParseStableVersion('{#AppVersion}', Incoming) then begin
+    Result := 'Unsupported installer version.';
+    Exit;
+  end;
+  if not RegQueryStringValue(HKCU64,
+    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B047B07F-1F34-4B89-AFF0-1F0C3D9E2D60}_is1',
+    'DisplayVersion', Installed) then begin
+    Result := 'Cannot determine the registered installed version. Remove the previous installation first.';
+    Exit;
+  end;
+  if not ParseStableVersion(Installed, Existing) then begin
+    Result := 'Unrecognized installed version. Remove the previous installation first.';
+    Exit;
+  end;
+  if Existing > Incoming then begin
+    Result := 'Downgrade blocked: a newer version is already registered.';
+    Exit;
+  end;
+  if FileExists(AddBackslash(Dir) + 'PacksmithStudio.exe') then begin
+    if not GetVersionNumbersString(AddBackslash(Dir) + 'PacksmithStudio.exe', BinaryVersion) then begin
+      Result := 'Cannot read installed executable version. Remove the previous installation first.';
+      Exit;
+    end;
+    if not ParseStableVersion(BinaryVersion, Existing) then begin
+      Result := 'Unrecognized installed executable version. Remove the previous installation first.';
+      Exit;
+    end;
+    if Existing > Incoming then Result := 'Downgrade blocked: a newer executable is installed.';
+  end;
+end;
+
 function ValidateDestination: String;
 var
   Dir, DataDir, Previous, Raw: String;
@@ -115,6 +187,7 @@ begin
       Result := 'Uninstall the previous installation before choosing a different folder.';
       Exit;
     end;
+    Result := ValidateInstalledVersion(Dir);
   end else if DirExists(Dir) and not IsEmptyDirectory(Dir) then begin
     Result := 'Choose a new or empty installation folder. Existing unrelated files are not overwritten.';
     Exit;

@@ -14,10 +14,11 @@ pub(crate) struct Preferences{
     pub group_mode:bool,
     pub full_assets:bool,
     pub show_snapshots:bool,
+    pub auto_check_updates:bool,
     pub recent_projects:Vec<PathBuf>,
 }
 impl Default for Preferences{
-    fn default()->Self{Self{schema_version:1,window_size:[1440.,900.],maximized:false,grid:true,group_mode:true,full_assets:false,show_snapshots:false,recent_projects:vec![]}}
+    fn default()->Self{Self{schema_version:1,window_size:[1440.,900.],maximized:false,grid:true,group_mode:true,full_assets:false,show_snapshots:false,auto_check_updates:false,recent_projects:vec![]}}
 }
 impl Preferences{
     fn normalize(&mut self){
@@ -105,7 +106,7 @@ mod tests{
     #[test]fn round_trip_and_recent_order(){
         let t=tempfile::tempdir().unwrap();let a=t.path().join("a");let b=t.path().join("b");
         fs::create_dir(&a).unwrap();fs::create_dir(&b).unwrap();
-        let mut s=Store::load(t.path());s.prefs.grid=false;s.prefs.window_size=[1200.,800.];s.prefs.maximized=true;
+        let mut s=Store::load(t.path());s.prefs.grid=false;s.prefs.auto_check_updates=true;s.prefs.window_size=[1200.,800.];s.prefs.maximized=true;
         s.prefs.remember(&a);s.prefs.remember(&b);s.prefs.remember(&a);s.flush();
         assert!(s.warning.is_none());let next=Store::load(t.path());
         assert_eq!(next.prefs,s.prefs);assert_eq!(next.prefs.recent_projects,vec![a.canonicalize().unwrap(),b.canonicalize().unwrap()]);
@@ -120,7 +121,7 @@ mod tests{
     #[test]fn bounds_and_missing_fields(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("settings.json");
         fs::write(&path,br#"{"schema_version":1,"window_size":[1,99999],"recent_projects":["relative"]}"#).unwrap();
-        let s=Store::load(t.path());assert_eq!(s.prefs.window_size,[960.,4320.]);assert!(s.prefs.grid);assert!(s.prefs.recent_projects.is_empty());
+        let s=Store::load(t.path());assert_eq!(s.prefs.window_size,[960.,4320.]);assert!(s.prefs.grid);assert!(!s.prefs.auto_check_updates);assert!(s.prefs.recent_projects.is_empty());
         fs::File::create(&path).unwrap().set_len(MAX_BYTES+1).unwrap();assert!(Store::load(t.path()).read_only);
     }
 }

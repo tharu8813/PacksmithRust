@@ -46,6 +46,19 @@ try {
     [IO.File]::WriteAllText($keep,"do not delete")
     Invoke-Setup
     if ([IO.File]::ReadAllText($keep) -ne "do not delete") { throw "Reinstall damaged extra file" }
+    # Simulate newer registration (not a real cross-version binary upgrade).
+    $originalVersion = (Get-ItemProperty -LiteralPath $reg -Name DisplayVersion).DisplayVersion
+    $originalHash = (Get-FileHash -LiteralPath (Join-Path $dir "PacksmithStudio.exe") -Algorithm SHA256).Hash
+    try {
+        Set-ItemProperty -LiteralPath $reg -Name DisplayVersion -Value "65535.65535.65535"
+        $arguments = @("/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/TASKS=",('/DIR="' + $dir + '"'))
+        $attempt = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+        if ($attempt.ExitCode -eq 0) { throw "Downgrade was not blocked" }
+        if ((Get-FileHash -LiteralPath (Join-Path $dir "PacksmithStudio.exe") -Algorithm SHA256).Hash -ne $originalHash) { throw "Rejected downgrade altered executable" }
+        if ([IO.File]::ReadAllText($keep) -ne "do not delete") { throw "Rejected downgrade altered user file" }
+    } finally {
+        Set-ItemProperty -LiteralPath $reg -Name DisplayVersion -Value $originalVersion
+    }
     Invoke-Uninstall
     if ((Test-Path -LiteralPath (Join-Path $dir "PacksmithStudio.exe")) -or (Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $shortcut)) { throw "Uninstall left application registration or binary" }
     if ([IO.File]::ReadAllText($sentinel) -ne "preserve user data" -or [IO.File]::ReadAllText($keep) -ne "do not delete") { throw "Uninstall damaged user files" }

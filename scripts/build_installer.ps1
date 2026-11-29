@@ -7,7 +7,12 @@ $metadata = cargo metadata --no-deps --format-version 1 --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
 $package = ($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq "packsmith-studio" }
 $version = $package.version
-if ($version -notmatch '^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$') { throw "Unexpected version" }
+if ($version -notmatch '^(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})$') {
+    throw "Installer requires a stable numeric version"
+}
+foreach ($component in $version.Split('.')) {
+    if ([int]$component -gt 65535) { throw "Installer version components must be at most 65535" }
+}
 $base = "PacksmithStudio-$version-windows-x64"
 $zip = Join-Path $dist "$base.zip"
 $expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim().Split(' ')[0]
