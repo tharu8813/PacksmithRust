@@ -16,6 +16,9 @@ struct File{path:String,bytes:Vec<u8>,edits:Vec<Edit>}
 #[derive(Default)]
 pub(crate) struct Draft{files:Vec<File>,issues:Vec<String>,checked:usize,omitted:usize}
 impl Draft{
+    pub(crate) fn combined_bytes(&self,path:&str)->Result<&[u8]>{
+        self.files.iter().find(|f|f.path==path).map(|f|f.bytes.as_slice()).ok_or_else(||anyhow::anyhow!("Missing selected JSON output"))
+    }
     pub(crate) fn planned(&self)->impl Iterator<Item=&str>{self.files.iter().map(|f|f.path.as_str())}
     pub(crate) fn diagnostics(&self)->impl Iterator<Item=&str>{self.issues.iter().map(String::as_str)}
     pub(crate) fn omitted(&self)->usize{self.omitted}
