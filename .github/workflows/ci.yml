@@ -9,13 +9,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --all-targets
-      - run: cargo test
-      - run: cargo build --release
+      - run: cargo check --all-targets --locked
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Verify executable metadata and package preview
+        shell: pwsh
+        run: ./scripts/package_windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: PacksmithStudio-Windows
-          path: target/release/packsmith-studio.exe
+          path: |
+            dist/PacksmithStudio.exe
+            dist/PacksmithStudio-*-windows-*.zip
+            dist/PacksmithStudio-*-windows-*.zip.sha256
+          if-no-files-found: error
   gl-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
