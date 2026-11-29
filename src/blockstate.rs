@@ -188,7 +188,7 @@ pub fn resolve_selection(root:&Value,selection:&Selection)->anyhow::Result<Plan>
     plan(&selection.source,&analyze(root),&selection.state,selection.seed)
 }
 pub fn show(ui:&mut egui::Ui,project:&std::path::Path,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>,composite:&mut Option<Request>){
-    egui::CollapsingHeader::new("블록 상태 분석").default_open(true).show(ui,|ui|{
+    crate::ui_kit::section(ui,"블록 상태 분석","⬛","블록 상태 분석",true,|ui|{
         let a=analyze(root);
         ui.weak("현재 JSON 기준 · 게임 레지스트리가 아닌 파일에서 추론한 상태입니다.");
         let id=ui.id().with((project,name,"state_filters"));

@@ -112,7 +112,7 @@ impl Pixel{
     }
     pub(super) fn filters_ui(&mut self,ui:&mut Ui)->bool{
         let mut state=std::mem::take(&mut self.filters);let mut changed=false;
-        egui::CollapsingHeader::new("이미지 필터").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"이미지 필터","🔍","이미지 필터",false,|ui|{
             let Some(source)=self.effect_source()else{state.invalidate();return;};
             let q=source.region;
             ui.weak(format!("활성 레이어 · {} × {} px · 영역 경계 픽셀 반복",q.w,q.h));

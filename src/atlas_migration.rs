@@ -106,7 +106,7 @@ impl View{
     pub(crate) fn show(&mut self,ui:&mut Ui,d:&Draft){
         ui.weak("저장된 레거시 HUD/화로 수정본 분할 스냅샷 · 배경/원본 유지 · 전체 팩이 아닌 PNG 조각 ZIP");
         ui.label(format!("변환 가능 {}개 · 제외/진단 {}개",d.sprites.len(),d.issues.len()));
-        if !d.issues.is_empty(){ui.collapsing("변환 제외 사유",|ui|{for issue in &d.issues{ui.weak(issue);}});}
+        if !d.issues.is_empty(){crate::ui_kit::section(ui,"변환 제외 사유","▷","변환 제외 사유",false,|ui|{for issue in &d.issues{ui.weak(issue);}});}
         if d.sprites.is_empty(){return;}
         self.included.retain(|&i|i<d.sprites.len());
         ui.horizontal_wrapped(|ui|{
@@ -114,7 +114,7 @@ impl View{
             if ui.button("선택 해제").clicked(){self.included.clear();self.confirmed=false;}
             ui.label(format!("내보낼 PNG {}개",self.included.len()));
         });
-        ui.collapsing("내보낼 리소스 선택",|ui|{
+        crate::ui_kit::section(ui,"내보낼 리소스 선택","▷","내보낼 리소스 선택",false,|ui|{
             for (i,s) in d.sprites.iter().enumerate(){
                 let mut yes=self.included.contains(&i);
                 if ui.checkbox(&mut yes,&s.target).changed(){if yes{self.included.insert(i);}else{self.included.remove(&i);}self.confirmed=false;}

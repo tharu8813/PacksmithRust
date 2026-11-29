@@ -127,7 +127,7 @@ impl Pixel{
     pub(super) fn palette_ui(&mut self,ui:&mut Ui,palette:&mut Palette,project:&Project)->bool{
         palette.ensure(project);
         let mut changed=false;
-        egui::CollapsingHeader::new("색상 팔레트").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"색상 팔레트","🎨","색상 팔레트",false,|ui|{
             if self.color_edit.synced!=Some(self.color){
                 self.color_edit.hex=format_hex(self.color);self.color_edit.synced=Some(self.color);
             }

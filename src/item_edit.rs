@@ -176,7 +176,7 @@ fn node_ui(ui:&mut egui::Ui,node:&mut Value,selected:&str,search:&mut String,ent
     if node.get("tints").is_some()||node.get("transformation").is_some(){ui.weak("추가 색상/변환 속성은 유지됩니다.");}
 }
 pub fn show(ui:&mut egui::Ui,project:&Path,name:&str,root:&mut Value,entries:&[Entry]){
-    egui::CollapsingHeader::new("아이템 모델 구조 편집기").default_open(true).show(ui,|ui|{
+    crate::ui_kit::section(ui,"아이템 모델 구조 편집기","🔷","아이템 모델 구조 편집기",true,|ui|{
         let id=ui.id().with((project,name,"item_draft"));
         let mut draft=ui.ctx().data_mut(|d|d.get_temp::<Draft>(id));
         let mut load_error=None;

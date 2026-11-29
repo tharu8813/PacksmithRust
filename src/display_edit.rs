@@ -79,7 +79,7 @@ fn remove(root:&mut Value,c:Context)->Result<()>{
     d.remove(c.key());Ok(())
 }
 pub fn show(ui:&mut egui::Ui,project:&Path,name:&str,root:&mut Value,resolved:Option<&Resolved>){
-    egui::CollapsingHeader::new("표시 환경 / Display Transform").default_open(false).show(ui,|ui|{
+    crate::ui_kit::section(ui,"표시 환경 / Display Transform","👁","표시 환경 / Display Transform",false,|ui|{
         if !root.is_object()||root.get("display").is_some_and(|v|!v.is_object()){ui.colored_label(Color32::YELLOW,"display 객체를 전체 JSON에서 먼저 수정하세요.");return;}
         let id=ui.id().with((project,name,"display_edit_context"));
         let mut c=ui.ctx().data_mut(|d|d.get_temp::<Context>(id)).unwrap_or_default();

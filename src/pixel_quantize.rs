@@ -96,7 +96,7 @@ impl Quantize{fn invalidate(&mut self){self.key=None;self.result=None;self.color
 impl Pixel{
     pub(super) fn quantize_ui(&mut self,ui:&mut Ui,palette:&Palette)->bool{
         let mut state=std::mem::take(&mut self.quantize);let mut changed=false;
-        egui::CollapsingHeader::new("색상 양자화 / 디더링").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"색상 양자화 / 디더링","▦","색상 양자화 / 디더링",false,|ui|{
             let Some(source)=self.effect_source()else{state.invalidate();return;};let q=source.region;let area=q.w as u64*q.h as u64;
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut state.params.project,false,"자동 팔레트");

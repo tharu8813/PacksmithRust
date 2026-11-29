@@ -89,7 +89,7 @@ impl Lab{
     pub(super) fn invalidate(&mut self){self.clear_output();self.mask.reset();self.mask_enabled=false;self.normal_mask.reset();self.normal_mask_enabled=false;self.store_overwrite=false;self.store_replace=false;self.store_notice=None;self.companions=Default::default();}
     pub(super) fn clear_output(&mut self){self.output=None;self.texture=None;self.preview_key=None;self.notice=None;self.material_view.clear();}
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage,selection:Option<Region>,saved:Option<&[u8]>,open_names:&[&str],grid:FrameSize,valid:bool,publish_meta:Option<&serde_json::Value>)->bool{
-        egui::CollapsingHeader::new("LabPBR 1.3 재질 맵").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"LabPBR 1.3 재질 맵","◆","LabPBR 1.3 재질 맵",false,|ui|{
             let before=self.params;
             let p=&mut self.params;
             ui.horizontal_wrapped(|ui|{

@@ -628,6 +628,97 @@ pub fn dialog_title(ui: &mut Ui, icon: &str, color: Color32, title: &str) {
     ui.add_space(8.0);
 }
 
+// ─── Editor building blocks ────────────────────────────────────────────
+
+/// Animated on/off switch.
+pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
+    let (rect, mut response) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    let value = *on;
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), value, ""));
+    if ui.is_rect_visible(rect) {
+        let t = ease(ui, response.id, value);
+        let h = ease(ui, response.id.with("h"), response.hovered());
+        let p = ui.painter();
+        p.rect(rect, CornerRadius::same(255), RAISED.lerp_to_gamma(ACCENT_DEEP, t), Stroke::new(1.0_f32, BORDER.lerp_to_gamma(ACCENT, t * 0.8 + h * 0.2)), StrokeKind::Inside);
+        let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
+        p.circle_filled(Pos2::new(x, rect.center().y), 6.0 + h, MUTED.lerp_to_gamma(ACCENT, t));
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Square icon toggle for tool palettes.
+pub fn tool_button(ui: &mut Ui, icon: &str, tooltip: &str, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, tooltip));
+    if ui.is_rect_visible(rect) {
+        let h = ease(ui, response.id.with("h"), response.enabled() && response.hovered());
+        let s = ease(ui, response.id.with("s"), selected);
+        let p = ui.painter();
+        p.rect(rect, CornerRadius::same(8), HOVER.gamma_multiply(0.7 * h * (1.0 - s)), Stroke::NONE, StrokeKind::Inside);
+        if s > 0.01 {
+            p.rect(rect.shrink(1.0 - s), CornerRadius::same(8), ACCENT.gamma_multiply(0.16 * s), Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7 * s)), StrokeKind::Inside);
+        }
+        let color = MUTED.lerp_to_gamma(TEXT, h).lerp_to_gamma(ACCENT, s);
+        p.text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(15.0 + h), color);
+    }
+    response.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Thin vertical divider for toolbars.
+pub fn divider(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(9.0, 22.0), Sense::hover());
+    ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(1.0_f32, BORDER));
+}
+
+pub fn toolbar_frame() -> egui::Frame {
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::symmetric(8, 5))
+}
+
+/// Background for an inspector column inside an editor.
+pub fn inspector_frame() -> egui::Frame {
+    egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10))
+}
+
+/// Collapsible card with an animated chevron and body.
+pub fn section<R>(ui: &mut Ui, id: impl std::hash::Hash, icon: &str, title: &str, default_open: bool, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    let id = ui.make_persistent_id(id);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, default_open);
+    let mut out = None;
+    egui::Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(egui::Margin { left: 10, right: 10, top: 4, bottom: 6 })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+            if response.clicked() {
+                state.toggle(ui);
+            }
+            let open = state.openness(ui.ctx());
+            let h = ease(ui, response.id.with("h"), response.hovered());
+            let p = ui.painter();
+            let c = Pos2::new(rect.left() + 7.0, rect.center().y);
+            let angle = std::f32::consts::FRAC_PI_2 * open;
+            let rot = |v: Vec2| Vec2::new(v.x * angle.cos() - v.y * angle.sin(), v.x * angle.sin() + v.y * angle.cos());
+            let pts = [c + rot(Vec2::new(-2.5, -4.0)), c + rot(Vec2::new(3.0, 0.0)), c + rot(Vec2::new(-2.5, 4.0))];
+            p.add(egui::Shape::convex_polygon(pts.to_vec(), MUTED.lerp_to_gamma(ACCENT, h.max(open * 0.5)), Stroke::NONE));
+            p.text(Pos2::new(rect.left() + 26.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), ACCENT.gamma_multiply(0.6 + 0.4 * h));
+            p.text(Pos2::new(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), SOFT.lerp_to_gamma(TEXT, h));
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, title));
+            out = state.show_body_unindented(ui, |ui| {
+                ui.add_space(2.0);
+                add(ui)
+            }).map(|r| r.inner);
+        });
+    ui.add_space(4.0);
+    out
+}
+
 // ─── Toasts ────────────────────────────────────────────────────────────────
 
 const TOAST_LIFE: f32 = 3.6;

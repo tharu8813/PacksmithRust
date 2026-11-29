@@ -113,7 +113,7 @@ impl Player{
     pub fn show(&mut self,ui:&mut egui::Ui,project:&Project,name:&str,image:&RgbaImage,open:Option<&Value>){
         let source=(project.dir.clone(),name.to_owned());
         if self.source.as_ref()!=Some(&source){self.clear();self.source=Some(source);}
-        let response=egui::CollapsingHeader::new("애니메이션 재생 미리보기").default_open(false).show(ui,|ui|{
+        let response=crate::ui_kit::section(ui,"애니메이션 재생 미리보기","▶","애니메이션 재생 미리보기",false,|ui|{
             if ui.small_button("저장된 메타데이터 다시 읽기").clicked(){self.local=None;self.parsed=None;}
             let meta=if let Some(v)=open{Ok(Some(v.clone()))}else{
                 if self.local.is_none(){self.local=Some(load(project,&format!("{name}.mcmeta")).map_err(|e|format!("{e:#}")));}
@@ -165,7 +165,7 @@ impl Player{
             if a.interpolate{ui.weak("보간 사용 · 미리보기 RGBA 선형 혼합");}
             if self.playing{ui.ctx().request_repaint_after(Duration::from_millis(50));}
         });
-        if response.body_returned.is_none(){if self.playing{if let Some(Ok(Some(a)))=self.parsed.clone(){self.pause(&a);}else{self.playing=false;self.started=None;}}}
+        if response.is_none(){if self.playing{if let Some(Ok(Some(a)))=self.parsed.clone(){self.pause(&a);}else{self.playing=false;self.started=None;}}}
     }
 }
 #[cfg(test)]

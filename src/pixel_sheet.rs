@@ -82,7 +82,7 @@ impl Sheet{
 impl Pixel{
     pub(crate) fn sheet_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,open:Option<&Value>)->bool{
         let mut s=std::mem::take(&mut self.sheet);let mut changed=false;
-        egui::CollapsingHeader::new("애니메이션 원본 프레임 편집").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"애니메이션 원본 프레임 편집","🎞","애니메이션 원본 프레임 편집",false,|ui|{
             let key=(project.dir.clone(),name.to_owned());
             if s.source.as_ref()!=Some(&key){s=Sheet::default();s.source=Some(key);}
             if ui.small_button("저장된 설정 다시 읽기").clicked(){s.local=None;s.invalidate();}
@@ -173,7 +173,7 @@ struct Thumbnails{
 }
 impl Thumbnails{
     fn show(&mut self,ui:&mut Ui,im:&RgbaImage,g:Grid,a:&Animation,revision:u64,src:&mut u32,dst:&mut u32){
-        egui::CollapsingHeader::new("프레임 썸네일 탐색").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"프레임 썸네일 탐색","🖼","프레임 썸네일 탐색",false,|ui|{
             let count=g.count();let pages=count.div_ceil(THUMB_PAGE);
             self.page=self.page.min(pages.saturating_sub(1));
             ui.horizontal_wrapped(|ui|{
@@ -413,7 +413,7 @@ fn export_batch(project:&Path,path:&Path,image:&RgbaImage,g:Grid,a:&Animation,or
 }
 impl Pixel{
     fn batch_export_ui(&self,ui:&mut Ui,project:&Project,name:&str,g:Grid,a:&Animation,state:&mut BatchExport){
-        ui.collapsing("프레임 일괄 내보내기 (ZIP)",|ui|{
+        crate::ui_kit::section(ui,"프레임 일괄 내보내기 (ZIP)","⬆","프레임 일괄 내보내기 (ZIP)",false,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.selectable_value(&mut state.order,ExportOrder::Slots,"원본 슬롯 순서");
                 ui.selectable_value(&mut state.order,ExportOrder::Playback,"실제 재생 순서");

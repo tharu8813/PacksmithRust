@@ -230,7 +230,7 @@ impl View{
     }
     fn show_delta(&self,ui:&mut Ui){
         let Some(before)=&self.baseline else{return;};
-        ui.collapsing("테스트 팩 갱신 전후 로그 비교",|ui|{
+        crate::ui_kit::section(ui,"테스트 팩 갱신 전후 로그 비교","▷","테스트 팩 갱신 전후 로그 비교",false,|ui|{
             let Some(after)=&self.review else{ui.weak("갱신 전 검사 결과 보존됨 · 게임을 다시 실행하고 새 로그를 검사하세요.");return;};
             let rows=compare_logs(before,after);
             let new=rows.iter().filter(|r|r.before==0).count();

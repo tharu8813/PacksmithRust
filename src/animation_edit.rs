@@ -69,7 +69,7 @@ impl Timeline{
         Ok((dims,ui.ctx().load_texture("animation-timeline-atlas",ci,TextureOptions::NEAREST)))
     }
     pub fn show(&mut self,ui:&mut egui::Ui,project:&Project,name:&str,root:&mut Value,open:Option<&RgbaImage>){
-        egui::CollapsingHeader::new("애니메이션 타임라인 편집기").default_open(true).show(ui,|ui|{
+        crate::ui_kit::section(ui,"애니메이션 타임라인 편집기","🎞","애니메이션 타임라인 편집기",true,|ui|{
             let Some(png)=name.strip_suffix(".mcmeta")else{return;};
             let key=(project.dir.clone(),name.to_owned(),open.is_some());
             if self.key.as_ref()!=Some(&key){self.clear();self.key=Some(key);}

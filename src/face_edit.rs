@@ -62,7 +62,7 @@ impl Panel{
         }
         if self.confirm.as_ref().is_some_and(|(e,mask)|e!=element||*mask!=self.mask){self.confirm=None;}
         if !enabled{self.confirm=None;}
-        ui.collapsing("면 관리 / 일괄 편집",|ui|{
+        crate::ui_kit::section(ui,"면 관리 / 일괄 편집","□","면 관리 / 일괄 편집",false,|ui|{
             if !enabled{ui.weak("미리보기 갱신 또는 다른 편집 초안을 완료한 후 사용하세요.");}
             ui.add_enabled_ui(enabled,|ui|{
                 ui.horizontal_wrapped(|ui|{

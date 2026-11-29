@@ -793,7 +793,7 @@ impl View{
         let mut open=None;
         ui.weak("저장된 전체 팩 목록 기준 · 선택 계획은 이 화면에서만 관리 · 개별 조각 ZIP 선택과 독립");
         if let Some(input)=&p.inputs{
-            ui.collapsing("직접 리소스 복사 매핑",|ui|{
+            crate::ui_kit::section(ui,"직접 리소스 복사 매핑","▷","직접 리소스 복사 매핑",false,|ui|{
                 ui.weak("저장 PNG/OGG → 같은 네임스페이스/유형의 대상 바닐라 경로. 원본 유지, 참조 변경 없음. 메타데이터가 있으면 제외.");
                 ui.label("원본 경로");ui.text_edit_singleline(&mut self.map_source);
                 ui.label("대상 경로");ui.text_edit_singleline(&mut self.map_target);
@@ -811,7 +811,7 @@ impl View{
                 if let Some(i)=remove{self.mappings.remove(i);self.dirty=true;}
                 if let Some(e)=&self.error{ui.colored_label(Color32::LIGHT_RED,e);}
             });
-            ui.collapsing("변환안 선택 및 충돌 해결",|ui|{
+            crate::ui_kit::section(ui,"변환안 선택 및 충돌 해결","▷","변환안 선택 및 충돌 해결",false,|ui|{
                 ui.weak("제외하면 원본 유지 후보로 돌아갑니다. 원본 삭제/경로 변경은 하지 않습니다. 아이템 모델과 정의는 한 묶음입니다.");
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("모든 변환안 선택").clicked(){self.excluded.clear();self.dirty=true;}
@@ -875,11 +875,11 @@ impl View{
         ui.horizontal_wrapped(|ui|{for s in Status::ALL{ui.label(format!("{} {}",s.label(),p.counts[s.index()]));}});
         if !p.metadata_ok||p.counts[Status::Blocked.index()]>0{ui.colored_label(Color32::LIGHT_RED,"차단 항목 존재 · 전체 변환 실행 금지");}
         else{ui.colored_label(Color32::YELLOW,"사전 검토용 계획 · 게임 호환성 또는 실행 준비 완료를 보장하지 않음");}
-        ui.collapsing("현재 계획 진단 및 충돌",|ui|{
+        crate::ui_kit::section(ui,"현재 계획 진단 및 충돌","▷","현재 계획 진단 및 충돌",false,|ui|{
             egui::ScrollArea::vertical().id_salt("preflight-issues").max_height(220.).show(ui,|ui|{for n in &p.issues{ui.weak(n);}});
         });
         if self.evaluated.is_some(){
-            ui.collapsing("초기 변환기 진단 (제외한 후보 포함)",|ui|{
+            crate::ui_kit::section(ui,"초기 변환기 진단 (제외한 후보 포함)","▷","초기 변환기 진단 (제외한 후보 포함)",false,|ui|{
                 egui::ScrollArea::vertical().id_salt("preflight-original-issues").max_height(200.).show(ui,|ui|{
                     for n in &original.issues{ui.weak(n);}
                     if original.omitted>0{ui.weak(format!("생략된 초기 진단 {}개",original.omitted));}

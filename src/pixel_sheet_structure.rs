@@ -141,7 +141,7 @@ pub(super) struct BatchControl{assembly:Assembly,selected:usize,confirm:bool,not
 impl Pixel{
     fn batch_ui(&mut self,ui:&mut Ui,clean:bool)->Option<Action>{
         let mut action=None;
-        egui::CollapsingHeader::new("여러 PNG로 시트 구성").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"여러 PNG로 시트 구성","▤","여러 PNG로 시트 구성",false,|ui|{
             let mut b=std::mem::take(&mut self.batch);
             if ui.button("PNG 여러 개 선택").clicked(){
                 if let Some(paths)=rfd::FileDialog::new().add_filter("PNG",&["png"]).pick_files(){
@@ -285,7 +285,7 @@ impl Pixel{
     }
     pub(crate) fn structural_ui(&mut self,ui:&mut Ui,project:&Path,name:&str,root:Option<&Value>,clean:bool)->Option<Action>{
         let mut result=None;
-        egui::CollapsingHeader::new("프레임 슬롯 추가 / 삭제").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"프레임 슬롯 추가 / 삭제","✚","프레임 슬롯 추가 / 삭제",false,|ui|{
             let Some(root)=root else{ui.weak(".mcmeta 탭을 먼저 여세요.");return;};
             let a=match Animation::parse(root,self.image.width(),self.image.height()){
                 Ok(Some(a))=>a,Ok(None)=>{ui.weak("animation 설정이 없습니다.");return;},Err(e)=>{ui.colored_label(Color32::YELLOW,e.to_string());return;}

@@ -125,21 +125,6 @@ fn constrained(k:Kind,a:Point,b:Point,d:Point)->Point{
     ((a.0 as i64+sx*n)as u32,(a.1 as i64+sy*n)as u32)
 }
 impl Pixel{
-    pub(super) fn shape_toolbar(&mut self,ui:&mut Ui){
-        ui.horizontal_wrapped(|ui|{
-            for (tool,label) in [(Tool::Line,"직선"),(Tool::Rectangle,"사각형"),(Tool::RectangleFilled,"채운 사각형"),(Tool::Ellipse,"타원"),(Tool::EllipseFilled,"채운 타원")]{
-                if ui.selectable_value(&mut self.tool,tool,label).changed(){
-                    self.shape=None;self.last=None;self.selection.cancel_gesture();
-                }
-            }
-            if is_shape(self.tool){
-                if matches!(self.tool,Tool::Line|Tool::Rectangle|Tool::Ellipse){
-                    ui.add(egui::Slider::new(&mut self.outline_width,1..=16).text("윤곽 두께"));
-                }
-                ui.weak("Shift 비율/각도 고정 · 드래그 후 적용 · Esc 취소");
-            }
-        });
-    }
     fn shape_commit(&mut self,g:Gesture)->bool{
         if !self.stack.editable()||g.active!=self.stack.active||g.revision!=self.stack.revision||g.clip!=self.selection.region{return false;}
         let spans=thick_raster(g.kind,g.start,g.end,self.stack.dims(),g.clip,g.width);

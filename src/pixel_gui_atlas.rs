@@ -136,7 +136,7 @@ impl Atlas{
 impl Pixel{
     pub fn gui_atlas_ui(&mut self,ui:&mut Ui,name:&str){
         let Some(tail)=gui_tail(name)else{return;};
-        ui.collapsing("GUI / HUD 아틀라스 검사 및 화면 배치",|ui|{
+        crate::ui_kit::section(ui,"GUI / HUD 아틀라스 검사 및 화면 배치","🖥","GUI / HUD 아틀라스 검사 및 화면 배치",false,|ui|{
             let dims=self.image.dimensions();
             if dims.0==0||dims.1==0{return;}
             if self.refresh||self.tex.is_none(){
