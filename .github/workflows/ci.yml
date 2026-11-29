@@ -90,7 +90,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare virtual desktop and software OpenGL
-        run: sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgl1 libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth xdotool libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgl1 libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libwayland-dev libasound2-dev libudev-dev pkg-config
       - name: Verify X11 and OpenGL dynamic libraries before build
         shell: bash
         run: |
@@ -105,7 +105,7 @@ jobs:
         shell: bash
         run: |
           report="$RUNNER_TEMP/packsmith-native-smoke.json"
-          timeout 60s xvfb-run -a -s "-screen 0 1600x1000x24" ./target/debug/packsmith-studio --native-smoke "$report" || {
+          timeout 60s xvfb-run -a -s "-screen 0 1600x1000x24" python3 scripts/native_input_smoke.py ./target/debug/packsmith-studio "$report" || {
             if [ -f "${report%.json}.error.txt" ]; then cat "${report%.json}.error.txt"; fi
             exit 1
           }
@@ -117,6 +117,7 @@ jobs:
           assert r["frames"] >= 3 and r["width"] >= 320 and r["height"] >= 240
           assert r["sampled_distinct_colors"] >= 8
           assert r["editor_steps"] == 10, "Incomplete editor workflow"
+          assert r["input_steps"] == 8, "Incomplete X11 input workflow"
           print(r)
           PY
       - uses: actions/upload-artifact@v4
