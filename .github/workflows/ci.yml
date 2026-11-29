@@ -12,6 +12,9 @@ jobs:
       - run: cargo check --all-targets --locked
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Test dependency notice collection
+        shell: pwsh
+        run: ./scripts/test_dependency_notices.ps1
       - name: Verify executable metadata and package preview
         shell: pwsh
         run: ./scripts/package_windows.ps1
