@@ -130,13 +130,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #109, Windows and Mesa GL CI passed): bounded layered sound-event audit, file/event references, iterative cycle diagnostics and incomplete offline documents. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #110, Windows and Mesa GL CI passed): bounded shader import and legacy vertex/fragment stage dependency audit, offline target traversal, cycle warnings and final ZIP diagnostics. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #111, Windows and Mesa GL CI passed): direct staged target-version project generation sharing the ZIP conversion and audits, explicit new folder name, no-clobber reservation, manifest-last publication. See docs/MIGRATION_PREFLIGHT.md.
-- Source implemented (CI pending): actual output-byte diff, path/byte accounting guard, paginated searchable results and explicit bounded JSON review report with audit counters. See docs/MIGRATION_PREFLIGHT.md.
+- Merged (PR #112, Windows and Mesa GL CI passed): actual output-byte diff, path/byte accounting guard, paginated searchable results and explicit bounded JSON review report with audit counters. See docs/MIGRATION_PREFLIGHT.md.
+- Source implemented (CI pending): independent manual game test directory, exact staged pack, launcher instructions and bounded local game log review. Actual Minecraft runs remain planned. See docs/MIGRATION_PREFLIGHT.md.
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict resolution, safe publication and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #111)
+## Initial regression tests (Windows CI passed through PR #112)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

@@ -210,16 +210,18 @@ fn write_entry<W:Write+std::io::Seek>(zip:&mut zip::ZipWriter<W>,name:&str,bytes
 pub(crate) enum Destination{
     Zip(std::path::PathBuf),
     Project{parent:std::path::PathBuf,name:String},
+    GameTest{parent:std::path::PathBuf,name:String},
 }
 impl Destination{
     pub(crate) fn is_project(&self)->bool{matches!(self,Self::Project{..})}
+    pub(crate) fn is_game_test(&self)->bool{matches!(self,Self::GameTest{..})}
     pub(crate) fn valid_name(name:&str)->bool{
         !name.is_empty()&&name.trim()==name&&name.len()<=120&&!name.contains('/')&&crate::core::safe_path(name).is_ok()
     }
     fn path(&self)->Result<std::path::PathBuf>{
         match self{
             Self::Zip(path)=>Ok(path.clone()),
-            Self::Project{parent,name}=>{
+            Self::Project{parent,name}|Self::GameTest{parent,name}=>{
                 if !Self::valid_name(name){bail!("Invalid new project folder name");}
                 Ok(parent.join(name))
             }
@@ -503,21 +505,21 @@ impl ReferenceAudit{
     }
 }
 pub(crate) struct ExportSummary{
-    pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit,
-    pub diff:crate::migration_output_diff::Diff,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,target_version:String,source_stamp:String,
+    pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub game_test:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit,
+    pub diff:crate::migration_output_diff::Diff,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,pub target_version:String,source_stamp:String,
 }
 impl ExportSummary{
     pub(crate) fn save_report(&self,p:&crate::core::Project,path:&Path)->Result<()>{
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
         if parent.starts_with(p.dir.canonicalize()?){bail!("Choose a report outside the original project");}
-        if self.project&&parent.starts_with(&self.path){bail!("Choose a report outside the generated project");}
+        if (self.project||self.game_test)&&parent.starts_with(&self.path){bail!("Choose a report outside the generated project");}
         let destination=parent.join(path.file_name().context("Missing report filename")?);
         let a=&self.audit;let s=&self.sound;let sh=&self.shader;
         let sample=self.diff.sample();
         let report=serde_json::json!({
             "schema_version":1,"scope":"creation_snapshot_of_saved_pack_output_bytes_not_live_or_game_validation",
             "source_version":self.source_version,"target_version":self.target_version,"source_fingerprint_sha1":self.source_stamp,
-            "output_kind":if self.project{"project"}else{"zip"},"output_name":self.path.file_name().map(|x|x.to_string_lossy()),
+            "output_kind":if self.game_test{"game_test"}else if self.project{"project"}else{"zip"},"output_name":self.path.file_name().map(|x|x.to_string_lossy()),
             "counts":{"added":self.diff.counts[0],"changed":self.diff.counts[1],"unchanged":self.diff.counts[2],"removed":0},
             "before_bytes":self.diff.before_bytes,"after_bytes":self.diff.after_bytes,
             "rows":sample,"omitted_rows":self.diff.len().saturating_sub(sample.len()),
@@ -533,7 +535,7 @@ impl ExportSummary{
 }
 pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,output:Destination,cancel:&AtomicBool)->Result<ExportSummary>{
     let path=output.path()?;
-    let project_output=output.is_project();
+    let project_output=output.is_project();let game_test=output.is_game_test();
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
     let project=p.dir.canonicalize()?;
     if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
@@ -542,7 +544,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
     let vanilla=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
     if vanilla.ready.files!=request.target{bail!("Target vanilla catalog changed; compare again");}
-    if project_output{
+    if project_output||game_test{
         let format=vanilla.ready.format.context("Target resource pack format unavailable")?;
         let meta:serde_json::Value=serde_json::from_slice(metadata.combined_bytes()?)?;
         let expected=crate::core::metadata(format,"");
@@ -559,7 +561,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     let mut shader=crate::migration_shader_audit::Audit::default();
     let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
     for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
-    let mut stage=Stage::new(&parent,project_output)?;
+    let mut stage=Stage::new(&parent,project_output||game_test)?;
     let mut hash=Sha1::new();let mut total=0u64;let mut read=0u64;let mut count=0usize;
     {
         let mut sink=stage.sink();
@@ -626,8 +628,13 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         bail!("Saved pack changed during export; compare again");
     }
     let name=match &output{Destination::Project{name,..}=>Some(name.as_str()),_=>None};
-    stage.publish(&destination,target_version,name,cancel)?;
-    Ok(ExportSummary{files:count,path:destination,project:project_output,audit,sound,shader,diff,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
+    if game_test{
+        match stage{
+            Stage::Project(dir)=>crate::migration_game_test::publish(&dir,&destination,target_version,cancel)?,
+            Stage::Zip(_)=>bail!("Expected staged game test pack"),
+        }
+    }else{stage.publish(&destination,target_version,name,cancel)?;}
+    Ok(ExportSummary{files:count,path:destination,project:project_output,game_test,audit,sound,shader,diff,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -943,17 +950,19 @@ mod tests{
         std::fs::write(folder.join("ready.json"),serde_json::to_vec(&ready).unwrap()).unwrap();
         let flag=AtomicBool::new(false);let names=p.migration_export_names(&flag).unwrap();let stamp=p.migration_stamp(&names,&flag).unwrap();
         let metadata=pack_format_migration::run(&p,Some((34,0)),&flag).unwrap();
-        for project in [false,true]{
+        for kind in 0..3{
+            let project=kind==1;let game=kind==2;
             let request=ExportRequest{names:names.clone(),outputs:vec![output("pack.mcmeta","pack.mcmeta","팩 메타데이터"),output(new,old,"직접 복사 매핑")],stamp:stamp.clone(),target:ready.files.clone(),review_count:1,review_rows:vec![ReviewRow{path:old.into(),detail:"review".into()}]};
-            let destination=if project{Destination::Project{parent:t.path().to_owned(),name:"converted".into()}}else{Destination::Zip(t.path().join("converted.zip"))};
+            let destination=if game{Destination::GameTest{parent:t.path().to_owned(),name:"game-test".into()}}else if project{Destination::Project{parent:t.path().to_owned(),name:"converted".into()}}else{Destination::Zip(t.path().join("converted.zip"))};
             let summary=export_combined(&p,target,request,&Default::default(),&Default::default(),&Default::default(),&metadata,destination,&flag).unwrap();
             assert_eq!(summary.diff.counts,[1,1,1]);assert_eq!(summary.files,3);
-            if project{assert_eq!(std::fs::read(summary.path.join("pack").join(new)).unwrap(),b"exact copied bytes");}
+            if game{assert!(summary.game_test);assert_eq!(std::fs::read(summary.path.join("resourcepacks").join(crate::migration_game_test::PACK_NAME).join(new)).unwrap(),b"exact copied bytes");}
+            else if project{assert_eq!(std::fs::read(summary.path.join("pack").join(new)).unwrap(),b"exact copied bytes");}
             else{
                 let mut z=zip::ZipArchive::new(std::fs::File::open(&summary.path).unwrap()).unwrap();let mut bytes=Vec::new();
                 z.by_name(new).unwrap().read_to_end(&mut bytes).unwrap();assert_eq!(bytes,b"exact copied bytes");
             }
-            let report=t.path().join(if project{"project.json"}else{"zip.json"});
+            let report=t.path().join(if game{"game.json"}else if project{"project.json"}else{"zip.json"});
             summary.save_report(&p,&report).unwrap();assert!(summary.save_report(&p,&report).is_err());
             let data:serde_json::Value=serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
             assert_eq!(data["counts"]["added"],1);assert_eq!(data["manual_review"]["count"],1);assert_eq!(data["target_version"],target);
