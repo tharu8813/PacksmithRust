@@ -753,6 +753,23 @@ pub fn section<R>(ui: &mut Ui, id: impl std::hash::Hash, icon: &str, title: &str
 // ─── Toasts ────────────────────────────────────────────────────────────────
 
 const TOAST_LIFE: f32 = 3.6;
+const TOAST_ENTER: f32 = 0.32;
+const TOAST_EXIT: f32 = 0.4;
+
+// Animate the short transitions smoothly, then update only the visible
+// lifetime bar at 10 Hz. Never sleep past a transition or the expiration.
+fn toast_repaint_delay(age: f32) -> Option<Duration> {
+    if age >= TOAST_LIFE { return None; }
+    let boundary = TOAST_LIFE - TOAST_EXIT;
+    let seconds = if age < TOAST_ENTER {
+        0.016_f32.min(TOAST_ENTER - age)
+    } else if age < boundary {
+        0.1_f32.min(boundary - age)
+    } else {
+        0.016_f32.min(TOAST_LIFE - age)
+    };
+    Some(Duration::from_secs_f32(seconds.max(0.001)))
+}
 struct Toast {
     id: u64,
     text: String,
@@ -790,10 +807,19 @@ impl Toasts {
             return;
         }
         let mut offset = 44.0;
+        let mut repaint: Option<Duration> = None;
         for toast in self.items.iter().rev() {
             let age = toast.born.elapsed().as_secs_f32();
-            let enter = easing::back_out((age / 0.32).clamp(0.0, 1.0));
-            let exit = easing::cubic_out(((TOAST_LIFE - age) / 0.4).clamp(0.0, 1.0));
+            if let Some(delay) = toast_repaint_delay(age) {
+                repaint = Some(repaint.map_or(delay, |previous| previous.min(delay)));
+            } else {
+                // The item may expire between retain() and this iteration.
+                // Schedule one cleanup frame rather than leaving it visible.
+                repaint = Some(Duration::ZERO);
+                continue;
+            }
+            let enter = easing::back_out((age / TOAST_ENTER).clamp(0.0, 1.0));
+            let exit = easing::cubic_out(((TOAST_LIFE - age) / TOAST_EXIT).clamp(0.0, 1.0));
             let alpha = (age / 0.2).clamp(0.0, 1.0).min(exit);
             let y = ctx.animate_value_with_time(Id::new(("toast_y", toast.id)), offset, 0.2);
             let slide = (1.0 - enter) * 60.0 + (1.0 - exit) * 30.0;
@@ -823,7 +849,9 @@ impl Toasts {
             });
             offset += response.response.rect.height() + 10.0;
         }
-        ctx.request_repaint();
+        if let Some(delay) = repaint {
+            ctx.request_repaint_after(delay);
+        }
     }
 }
 
@@ -859,6 +887,20 @@ mod tests {
         assert_eq!(compact(9_999), "9999");
         assert_eq!(compact(12_345), "12.3k");
     }
+    #[test]
+    fn toast_repaint_is_bounded_by_animation_phase_and_expiration() {
+        let fast = Duration::from_millis(17);
+        assert!(toast_repaint_delay(0.0).unwrap() <= fast);
+        assert!(toast_repaint_delay(TOAST_ENTER - 0.002).unwrap() <= Duration::from_millis(3));
+        let steady = toast_repaint_delay(1.0).unwrap();
+        assert!(steady >= Duration::from_millis(99) && steady <= Duration::from_millis(101));
+        assert!(toast_repaint_delay(TOAST_LIFE - TOAST_EXIT - 0.002).unwrap() <= Duration::from_millis(3));
+        assert!(toast_repaint_delay(TOAST_LIFE - 0.1).unwrap() <= fast);
+        assert!(toast_repaint_delay(TOAST_LIFE - 0.002).unwrap() <= Duration::from_millis(3));
+        assert_eq!(toast_repaint_delay(TOAST_LIFE), None);
+        assert_eq!(toast_repaint_delay(TOAST_LIFE + 1.0), None);
+    }
+
     #[test]
     fn status_changes_become_toasts_once() {
         let mut t = Toasts::new("ready");

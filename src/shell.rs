@@ -299,12 +299,10 @@ impl App {
                 let label = available.as_ref().map(|v| format!("v{v}")).unwrap_or_else(|| "업데이트".into());
                 let response = ui.add(Action::ghost(&label).icon("⬆").small()).on_hover_text("Packsmith Studio 업데이트 확인");
                 if available.is_some() {
-                    let t = ui.input(|i| i.time) as f32;
+                    // Keep the update visible without driving an idle repaint loop.
                     let c = response.rect.right_top() + Vec2::new(-5.0, 5.0);
-                    let k = (t * 1.4).fract();
-                    ui.painter().circle_filled(c, 3.0 + 5.0 * k, ACCENT.gamma_multiply(0.4 * (1.0 - k)));
+                    ui.painter().circle_filled(c, 6.0, ACCENT.gamma_multiply(0.18));
                     ui.painter().circle_filled(c, 3.0, ACCENT);
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
                 }
                 if response.clicked() {
                     self.show_updates = true;
@@ -507,10 +505,12 @@ impl App {
     }
 
     fn welcome_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let t = ui_kit::appear(ctx, Id::new("welcome"), 1.2);
-        let time = ui.input(|i| i.time) as f32;
+        // All decorative motion is tied to the finite entrance transition.
+        // The last recent-project tile starts at 0.85s and needs 0.45s.
+        let t = ui_kit::appear(ctx, Id::new("welcome"), WELCOME_DURATION);
+        let time = t * WELCOME_DURATION;
         let area = ui.available_rect_before_wrap();
-        // Slow drifting glows behind the hero.
+        // Entrance glows settle to a stable composition.
         {
             let p = ui.painter().with_clip_rect(area);
             for (i, color) in [ACCENT, VIOLET].into_iter().enumerate() {
@@ -522,15 +522,14 @@ impl App {
                 }
             }
         }
-        ctx.request_repaint_after(std::time::Duration::from_millis(33));
-        let stage = |delay: f32| ((t * 1.2 - delay) / 0.45).clamp(0.0, 1.0);
+        let stage = |delay: f32| welcome_stage(t, delay);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space((area.height() * 0.10).clamp(20.0, 90.0));
                 // Floating logo
                 let s0 = easing::back_out(stage(0.0)).max(0.0);
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(112.0), Sense::hover());
-                let bob = (time * 1.5).sin() * 4.0;
+                let bob = (time * 1.5).sin() * 4.0 * (1.0 - t);
                 let c = rect.center() + Vec2::new(0.0, bob);
                 let pulse = 0.5 + 0.5 * (time * 1.2).sin();
                 ui.painter().circle_filled(c, 50.0 + 4.0 * pulse, ACCENT.gamma_multiply(0.06 * s0));
@@ -1279,6 +1278,12 @@ fn status_message_width(width: f32) -> f32 {
     (width * 0.43).clamp(8.0, 680.0)
 }
 
+const WELCOME_DURATION: f32 = 1.35;
+
+fn welcome_stage(progress: f32, delay: f32) -> f32 {
+    ((progress.clamp(0.0, 1.0) * WELCOME_DURATION - delay) / 0.45).clamp(0.0, 1.0)
+}
+
 fn welcome_tile_layout(width: f32) -> (f32, f32, bool) {
     let row = width.clamp(0.0, 616.0);
     let stacked = row < 496.0;
@@ -1310,6 +1315,18 @@ mod shell_navigation_tests {
         assert_eq!(sidebar_width(1280.0), 224.0);
         assert!(status_message_width(900.0) < 400.0);
         assert_eq!(status_message_width(4000.0), 680.0);
+    }
+
+    #[test]
+    fn welcome_entrance_finishes_all_staggered_elements() {
+        assert_eq!(welcome_stage(0.0, 0.0), 0.0);
+        assert_eq!(welcome_stage(0.25, 0.7), 0.0);
+        assert!(welcome_stage(0.5, 0.3) > 0.0);
+        for i in 0..6 {
+            assert_eq!(welcome_stage(1.0, 0.55 + i as f32 * 0.06), 1.0);
+        }
+        assert_eq!(welcome_stage(1.0, 0.7), 1.0);
+        assert_eq!(welcome_stage(2.0, 0.85), 1.0);
     }
 
     #[test]
@@ -1372,12 +1389,10 @@ fn step(ui: &mut egui::Ui, n: usize, title: &str, done: bool, add: impl FnOnce(&
 fn empty_state(ui: &mut egui::Ui, icon: &str, title: &str, hint: &str) {
     ui.add_space(48.0);
     ui.vertical_centered(|ui| {
-        let t = ui.input(|i| i.time) as f32;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-        let c = rect.center() + Vec2::new(0.0, (t * 1.8).sin() * 3.0);
+        let c = rect.center();
         ui.painter().circle_filled(c, 30.0, HOVER);
         ui.painter().text(c, Align2::CENTER_CENTER, icon, FontId::proportional(24.0), MUTED);
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
         ui.add_space(6.0);
         ui.label(RichText::new(title).size(15.0).strong().color(SOFT));
         ui.label(RichText::new(hint).color(FAINT));
