@@ -432,7 +432,7 @@ pub fn tab(ui: &mut Ui, icon: &str, label: &str, dirty: bool, active: bool, clos
     paint_focus(ui, &response, 8);
     if let Some(c) = &close_response {
         let name = if dirty { format!("{label} 닫기 (저장하지 않은 변경 사항 있음)") } else { format!("{label} 닫기") };
-        c.widget_info(|| WidgetInfo::labeled(WidgetType::Button, c.enabled(), name));
+        c.widget_info(|| WidgetInfo::labeled(WidgetType::Button, c.enabled(), name.as_str()));
         paint_focus(ui, c, 5);
         c.clone().on_hover_text(if dirty { "닫기 · 저장하지 않은 변경 사항 있음" } else { "닫기" });
     }
