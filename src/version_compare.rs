@@ -238,7 +238,9 @@ impl Panel{
                 ui.weak("최종 출력 JSON 및 로컬 대상 바닐라 간접 참조 검사 · 부모 모델 순환 확인 · 게임 검증 아님 · 결과는 마지막 ZIP에만 해당");
                 ui.label(format!("JSON {}개 · 참조 {}개 · 누락 {}개 · 읽기 실패 {}개 · 미검사 {}개 · 일부 검사 {}개",a.checked,a.edges,a.missing,a.invalid,a.skipped,a.truncated));
                 ui.label(format!("대상 바닐라 읽기 {}개 · 읽기 실패 {}개 · 간접 검사 생략 {}건 · 부모 모델 순환 {}개",a.vanilla_checked,a.vanilla_unreadable,a.deferred,a.parent_cycles));
-                if a.missing+a.invalid+a.skipped+a.truncated+a.vanilla_unreadable+a.deferred+a.parent_cycles>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
+                ui.label(format!("텍스처 별칭 검사 모델 {}개 · 미정의 {}건 · 순환 {}건 · 불완전 {}개",a.alias_contexts,a.alias_missing,a.alias_cycles,a.alias_incomplete));
+                ui.weak("미정의 별칭은 부모 템플릿의 의도된 키일 수 있습니다. 실제 사용 모델에서 확인하세요.");
+                if a.missing+a.invalid+a.skipped+a.truncated+a.vanilla_unreadable+a.deferred+a.parent_cycles+a.alias_missing+a.alias_cycles+a.alias_incomplete>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
                 ui.collapsing("마지막 ZIP 참조 검사 상세",|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
                     if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
