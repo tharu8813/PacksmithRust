@@ -211,6 +211,12 @@ impl Panel{
                 let summary=Arc::new(summary);
                 if summary.game_test{
                     let mut session=GameReviewSession::new(summary.path.clone(),summary.target_version.clone());
+                    if summary.backup.is_some(){
+                        if let Some(mut previous)=self.game_review.take().filter(|s|s.root==summary.path&&s.target==summary.target_version){
+                            previous.view.after_pack_refresh();
+                            session.view=previous.view;
+                        }
+                    }
                     session.previous=Some(summary.clone());
                     self.game_review=Some(session);
                 }
