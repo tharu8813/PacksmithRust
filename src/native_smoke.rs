@@ -59,6 +59,16 @@ pub(crate) fn report_path()->Result<Option<PathBuf>>{
     if std::fs::symlink_metadata(&path).is_ok(){bail!("Smoke report already exists");}
     Ok(Some(path))
 }
+// Only explicit smoke mode writes raw startup errors to its selected output directory.
+// Never include these errors in normal user's automatic diagnostic reports.
+pub(crate) fn write_failure(path:&Path,error:&anyhow::Error)->Result<()>{
+    let dest=path.with_extension("error.txt");
+    let mut tmp=tempfile::NamedTempFile::new_in(path.parent().context("Missing failure directory")?)?;
+    let message=format!("{error:#}");
+    let bounded:String=message.chars().take(4096).collect();
+    tmp.write_all(bounded.as_bytes())?;tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(&dest)?;Ok(())
+}
 pub(crate) fn finish(shared:&Shared,path:&Path)->Result<()>{
     let mut report=shared.lock().map_err(|_|anyhow::anyhow!("Smoke report lock poisoned"))?;
     let report=report.as_mut().context("No valid native framebuffer readback")?;
@@ -77,6 +87,16 @@ mod tests{
         for (i,p) in colorful.pixels.iter_mut().enumerate(){*p=egui::Color32::from_rgb((i%251)as u8,10,20);}
         assert!(inspect(&colorful).is_ok());
         assert!(inspect(&egui::ColorImage::new([1,1],egui::Color32::WHITE)).is_err());
+    }
+    #[test]fn failure_detail_is_bounded_and_never_overwritten(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");
+        let error=anyhow::anyhow!("native startup: {}", "x".repeat(5000));
+        write_failure(&path,&error).unwrap();
+        let dest=path.with_extension("error.txt");
+        let bytes=std::fs::read(&dest).unwrap();
+        assert_eq!(bytes.len(),4096);assert!(bytes.starts_with(b"native startup:"));
+        assert!(write_failure(&path,&anyhow::anyhow!("new error")).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(),bytes);assert!(!path.exists());
     }
     #[test]fn no_report_without_readback_and_no_overwrite(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");let shared=Shared::default();
