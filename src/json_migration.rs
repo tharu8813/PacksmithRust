@@ -144,7 +144,7 @@ impl View{
     pub(crate) fn show(&mut self,ui:&mut Ui,d:&Draft){
         ui.weak("저장된 JSON 기준 · 유일 해시 후보만 참조 변환 제안 · 파일 이동 없음 · 실제 게임 규격 변환 아님");
         ui.label(format!("검사 {}개 · 변환안 {}개 · 진단 {}개 (생략 {})",d.checked,d.files.len(),d.issues.len(),d.omitted));
-        if !d.issues.is_empty(){ui.collapsing("수동 검토 필요",|ui|{egui::ScrollArea::vertical().id_salt("json-migration-issues").max_height(220.).show(ui,|ui|{for s in &d.issues{ui.colored_label(Color32::YELLOW,s);}});});}
+        if !d.issues.is_empty(){crate::ui_kit::section(ui,"수동 검토 필요","▷","수동 검토 필요",false,|ui|{egui::ScrollArea::vertical().id_salt("json-migration-issues").max_height(220.).show(ui,|ui|{for s in &d.issues{ui.colored_label(Color32::YELLOW,s);}});});}
         if d.files.is_empty(){return;}
         self.index=self.index.min(d.files.len()-1);
         ui.horizontal_wrapped(|ui|{

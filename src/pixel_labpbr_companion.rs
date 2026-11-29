@@ -11,7 +11,7 @@ impl Companions{
     pub(super) fn show(&mut self,ui:&mut Ui,project:&Project,source:&str,im:&RgbaImage,saved:Option<&[u8]>,open:&[&str],suffix:&str,draft:Option<&RgbaImage>,publish_meta:Option<&serde_json::Value>)->bool{
         let mut created=false;
         if pbr_companion_name(source,"n").is_err(){return false;}
-        egui::CollapsingHeader::new("프로젝트 PBR 관련 파일").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"프로젝트 PBR 관련 파일","📄","프로젝트 PBR 관련 파일",false,|ui|{
             ui.weak("이름 규칙으로 연결한 후보입니다. 실제 셰이더 호환 여부는 확인하지 않습니다.");
             for kind in ["n","s"]{
                 let name=pbr_companion_name(source,kind).expect("validated base texture");

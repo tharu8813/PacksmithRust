@@ -157,7 +157,7 @@ impl View{
     pub(crate) fn show(&mut self,ui:&mut Ui,d:&Draft){
         ui.weak("레거시 정적 아이템 모델 → 최신 단순 아이템 정의 · 원본 모델 바이트 유지 · 전체 팩/의존성 변환 아님");
         ui.label(format!("검사 {}개 · 변환 가능 {}쌍 · 진단 {}개 (생략 {})",d.checked,d.pairs.len(),d.issues.len(),d.omitted));
-        if !d.issues.is_empty(){ui.collapsing("수동 검토",|ui|{egui::ScrollArea::vertical().id_salt("schema-issues").max_height(220.).show(ui,|ui|{for s in &d.issues{ui.colored_label(Color32::YELLOW,s);}});});}
+        if !d.issues.is_empty(){crate::ui_kit::section(ui,"수동 검토","▷","수동 검토",false,|ui|{egui::ScrollArea::vertical().id_salt("schema-issues").max_height(220.).show(ui,|ui|{for s in &d.issues{ui.colored_label(Color32::YELLOW,s);}});});}
         if d.pairs.is_empty(){return;}
         self.index=self.index.min(d.pairs.len()-1);
         ui.horizontal_wrapped(|ui|{

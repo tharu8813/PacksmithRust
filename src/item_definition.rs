@@ -256,7 +256,7 @@ pub fn resolve_selection(root:&Value,selection:&Selection)->Result<Plan>{
     Ok(plan)
 }
 pub fn show(ui:&mut egui::Ui,project:&Path,name:&str,root:&Value,entries:&[Entry],go:&mut Option<String>,preview:&mut Option<String>,request:&mut Option<Request>){
-    egui::CollapsingHeader::new("아이템 모델 정의 분석").default_open(true).show(ui,|ui|{
+    crate::ui_kit::section(ui,"아이템 모델 정의 분석","🔷","아이템 모델 정의 분석",true,|ui|{
         ui.weak("1.21.4+ 기본 분기 형식 · 수동 테스트 값 · 게임 상태 시뮬레이션 아님");
         let node=match definition(root){Ok(n)=>n,Err(e)=>{ui.colored_label(Color32::YELLOW,format!("분석 실패: {e:#}"));return;}};
         let id=ui.id().with((project,name,"item_inputs"));

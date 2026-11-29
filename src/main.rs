@@ -1,15 +1,14 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
-mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;mod blockstate;mod state_preview;mod variants_edit;mod multipart_edit;mod state_live;mod item_definition;mod generated_item;mod display_edit;mod item_edit;mod item_preview;mod item_live;mod item_tint;mod animation;mod animated_texture;mod animation_edit;mod sound_preview;mod sound_events;mod sound_event_preview;mod hud_preview;mod container_preview;mod gui_scaling;mod gui_workspace;mod gui_live;mod gui_texture_pool;mod gui_compat;mod version_compare;mod atlas_migration;mod json_migration;mod item_schema_migration;mod pack_format_migration;mod migration_preflight;mod migration_sound_audit;mod migration_shader_audit;mod migration_output_diff;mod migration_game_test;mod brand_icon;mod user_settings;mod diagnostics;mod update_check;
+mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;mod blockstate;mod state_preview;mod variants_edit;mod multipart_edit;mod state_live;mod item_definition;mod generated_item;mod display_edit;mod item_edit;mod item_preview;mod item_live;mod item_tint;mod animation;mod animated_texture;mod animation_edit;mod sound_preview;mod sound_events;mod sound_event_preview;mod hud_preview;mod container_preview;mod gui_scaling;mod gui_workspace;mod gui_live;mod gui_texture_pool;mod gui_compat;mod version_compare;mod atlas_migration;mod json_migration;mod item_schema_migration;mod pack_format_migration;mod migration_preflight;mod migration_sound_audit;mod migration_shader_audit;mod migration_output_diff;mod migration_game_test;mod brand_icon;mod user_settings;mod diagnostics;mod update_check;mod ui_kit;mod shell;
 #[cfg(test)] mod project_integration;
 #[cfg(test)] mod mojang_live_integration;
 mod native_smoke;mod native_editor_smoke;mod native_input_smoke;
 use anyhow::{Result,Context,bail};
-use eframe::egui::{self,Color32,RichText,Vec2,TextureHandle};
+use eframe::egui::{self,Color32,RichText,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
-use std::{path::PathBuf,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},time::{Duration,Instant},io::Cursor};
+use std::{path::PathBuf,sync::{Arc,atomic::AtomicBool,mpsc},time::{Duration,Instant},io::Cursor};
 use serde_json::Value;
-const ACCENT:Color32=Color32::from_rgb(97,218,178);
-const MUTED:Color32=Color32::from_rgb(140,157,175);
+use ui_kit::{ACCENT,Action};
 const PAGE:usize=72;
 const APP_VERSION:&str=env!("CARGO_PKG_VERSION");
  // Read modifiers recorded with the key event, not the end-of-frame state.
@@ -115,7 +114,7 @@ fn run(report_path:Option<PathBuf>)->Result<()> {
     if let Some(path)=report_path{native_smoke::finish(&shared,&path)?;native_smoke::stage(&shared,"report_written");}
     Ok(())
 }
-fn configure(ctx:&egui::Context){let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::dark();style.visuals.panel_fill=Color32::from_rgb(21,27,36);style.visuals.window_fill=Color32::from_rgb(28,36,47);style.visuals.extreme_bg_color=Color32::from_rgb(15,20,28);style.visuals.selection.bg_fill=Color32::from_rgb(40,89,83);style.visuals.widgets.inactive.bg_fill=Color32::from_rgb(38,49,64);style.visuals.widgets.hovered.bg_fill=Color32::from_rgb(49,67,83);style.spacing.item_spacing=Vec2::new(8.0,8.0);style.spacing.button_padding=Vec2::new(10.0,6.0);ctx.set_style(style);let paths=[r"C:\Windows\Fonts\malgun.ttf","/usr/share/fonts/truetype/nanum/NanumGothic.ttf","/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"];for p in paths{if let Ok(bytes)=std::fs::read(p){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("korean".into(),egui::FontData::from_owned(bytes).into());for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("korean".into());}ctx.set_fonts(fonts);break;}}}
+fn configure(ctx:&egui::Context){ui_kit::apply(ctx);}
 struct NewProject{dir:Option<PathBuf>,name:String,version:String,full:bool,version_filter:String,show_snapshots:bool}
 impl Default for NewProject{fn default()->Self{Self{dir:None,name:"My Resource Pack".into(),version:String::new(),full:false,version_filter:String::new(),show_snapshots:false}}}
 struct Pending{label:String,rx:mpsc::Receiver<Message>,cancel:Arc<AtomicBool>}
@@ -145,8 +144,8 @@ fn persist_dirty_documents(p:&Project,docs:&mut [Doc])->(usize,Result<()>){
     }
     (saved,Ok(()))
 }
-struct App{native_smoke:Option<native_smoke::Smoke>,settings:user_settings::Store,diagnostic_view:diagnostics::View,show_diagnostics:bool,update_panel:update_check::Panel,show_updates:bool,import_recovery:Option<(PathBuf,core::ImportRecovery)>,error_visible:bool,cache:PathBuf,project:Option<Project>,versions:Vec<Version>,new:NewProject,show_new:bool,pending:Option<Pending>,prepared:Option<Vanilla>,manual_format: (u32,u32),status:String,error:Option<String>,entries:Vec<Entry>,refs:Vec<String>,category:Category,search:String,kind:String,namespace:String,page:usize,grid:bool,thumbs:thumbnails::Thumbnails,groups:Vec<groups::Group>,group_mode:bool,selected_group:Option<groups::Key>,reference_graph:Option<(String,references::Graph)>,resolved_model:Option<(String,model_resolver::Resolved,mesh::Mesh)>,preview:viewport::Preview,state_view:viewport::Preview,state_snapshot:Option<(blockstate::Plan,mesh::Mesh)>,state_live:state_live::Live,item_view:viewport::Preview,item_snapshot:Option<(item_definition::Plan,mesh::Mesh)>,item_live:item_live::Live,animation:animation::Player,timeline:animation_edit::Timeline,event_player:sound_event_preview::Player,hud:hud_preview::Preview,container:container_preview::Preview,gui_scaling:gui_scaling::Preview,gui_workspace:gui_workspace::Workspace,gui_compat:gui_compat::Audit,version_compare:version_compare::Panel,pixel_clipboard:pixel::Clipboard,pixel_palette:pixel::Palette,live:live_preview::Live,docs:Vec<Doc>,active:Option<usize>,recent:Vec<String>,compiler:Option<PathBuf>,confirm_close:Option<usize>,confirm_revert:Option<usize>,show_add:bool,add_type:usize,add_namespace:String,add_id:String}
-impl App{fn new(ctx:&egui::Context,settings:user_settings::Store,cache:PathBuf)->Self{configure(ctx);let grid=settings.prefs.grid;let group_mode=settings.prefs.group_mode;let new=NewProject{full:settings.prefs.full_assets,show_snapshots:settings.prefs.show_snapshots,..Default::default()};Self{native_smoke:None,settings,diagnostic_view:Default::default(),show_diagnostics:false,update_panel:Default::default(),show_updates:false,import_recovery:None,error_visible:false,cache,project:None,versions:vec![],new,show_new:false,pending:None,prepared:None,manual_format:(0,0),status:"프로젝트를 생성하거나 열어 주세요.".into(),error:None,entries:vec![],refs:vec![],category:Category::All,search:String::new(),kind:"ALL".into(),namespace:"ALL".into(),page:0,grid,thumbs:thumbnails::Thumbnails::new(ctx.clone()),groups:vec![],group_mode,selected_group:None,reference_graph:None,resolved_model:None,preview:viewport::Preview::default(),state_view:viewport::Preview::default(),state_snapshot:None,state_live:state_live::Live::default(),item_view:viewport::Preview::default(),item_snapshot:None,item_live:item_live::Live::default(),animation:animation::Player::default(),timeline:animation_edit::Timeline::default(),event_player:Default::default(),hud:Default::default(),container:Default::default(),gui_scaling:Default::default(),gui_workspace:Default::default(),gui_compat:Default::default(),version_compare:Default::default(),pixel_clipboard:Default::default(),pixel_palette:Default::default(),live:live_preview::Live::default(),docs:vec![],active:None,recent:vec![],compiler:None,confirm_close:None,confirm_revert:None,show_add:false,add_type:0,add_namespace:"minecraft".into(),add_id:String::new()}}
+struct App{native_smoke:Option<native_smoke::Smoke>,settings:user_settings::Store,diagnostic_view:diagnostics::View,show_diagnostics:bool,update_panel:update_check::Panel,show_updates:bool,import_recovery:Option<(PathBuf,core::ImportRecovery)>,error_visible:bool,cache:PathBuf,project:Option<Project>,versions:Vec<Version>,new:NewProject,show_new:bool,pending:Option<Pending>,prepared:Option<Vanilla>,manual_format: (u32,u32),status:String,error:Option<String>,entries:Vec<Entry>,refs:Vec<String>,category:Category,search:String,kind:String,namespace:String,page:usize,grid:bool,thumbs:thumbnails::Thumbnails,groups:Vec<groups::Group>,group_mode:bool,selected_group:Option<groups::Key>,reference_graph:Option<(String,references::Graph)>,resolved_model:Option<(String,model_resolver::Resolved,mesh::Mesh)>,preview:viewport::Preview,state_view:viewport::Preview,state_snapshot:Option<(blockstate::Plan,mesh::Mesh)>,state_live:state_live::Live,item_view:viewport::Preview,item_snapshot:Option<(item_definition::Plan,mesh::Mesh)>,item_live:item_live::Live,animation:animation::Player,timeline:animation_edit::Timeline,event_player:sound_event_preview::Player,hud:hud_preview::Preview,container:container_preview::Preview,gui_scaling:gui_scaling::Preview,gui_workspace:gui_workspace::Workspace,gui_compat:gui_compat::Audit,version_compare:version_compare::Panel,pixel_clipboard:pixel::Clipboard,pixel_palette:pixel::Palette,live:live_preview::Live,docs:Vec<Doc>,active:Option<usize>,recent:Vec<String>,compiler:Option<PathBuf>,confirm_close:Option<usize>,confirm_revert:Option<usize>,show_add:bool,add_type:usize,add_namespace:String,add_id:String,toasts:ui_kit::Toasts,brand:TextureHandle,inspector_open:bool}
+impl App{fn new(ctx:&egui::Context,settings:user_settings::Store,cache:PathBuf)->Self{configure(ctx);let grid=settings.prefs.grid;let group_mode=settings.prefs.group_mode;let new=NewProject{full:settings.prefs.full_assets,show_snapshots:settings.prefs.show_snapshots,..Default::default()};Self{native_smoke:None,settings,diagnostic_view:Default::default(),show_diagnostics:false,update_panel:Default::default(),show_updates:false,import_recovery:None,error_visible:false,cache,project:None,versions:vec![],new,show_new:false,pending:None,prepared:None,manual_format:(0,0),status:"프로젝트를 생성하거나 열어 주세요.".into(),error:None,entries:vec![],refs:vec![],category:Category::All,search:String::new(),kind:"ALL".into(),namespace:"ALL".into(),page:0,grid,thumbs:thumbnails::Thumbnails::new(ctx.clone()),groups:vec![],group_mode,selected_group:None,reference_graph:None,resolved_model:None,preview:viewport::Preview::default(),state_view:viewport::Preview::default(),state_snapshot:None,state_live:state_live::Live::default(),item_view:viewport::Preview::default(),item_snapshot:None,item_live:item_live::Live::default(),animation:animation::Player::default(),timeline:animation_edit::Timeline::default(),event_player:Default::default(),hud:Default::default(),container:Default::default(),gui_scaling:Default::default(),gui_workspace:Default::default(),gui_compat:Default::default(),version_compare:Default::default(),pixel_clipboard:Default::default(),pixel_palette:Default::default(),live:live_preview::Live::default(),docs:vec![],active:None,recent:vec![],compiler:None,confirm_close:None,confirm_revert:None,show_add:false,add_type:0,add_namespace:"minecraft".into(),add_id:String::new(),toasts:ui_kit::Toasts::new("프로젝트를 생성하거나 열어 주세요."),inspector_open:true,brand:ctx.load_texture("brand",egui::ColorImage::from_rgba_unmultiplied([64,64],&brand_icon::rgba(64)),egui::TextureOptions::LINEAR)}}
 fn open_project_path(&mut self,dir:PathBuf)->Result<()>{
     if !self.project_switch_ok(){return Ok(());}
     if let Some(state)=core::inspect_import_recovery(&dir)?{
@@ -155,72 +154,6 @@ fn open_project_path(&mut self,dir:PathBuf)->Result<()>{
     }
     let project=Project::open(dir,&self.cache)?;
     self.set_project(project)
-}
-fn import_recovery_ui(&mut self,ctx:&egui::Context){
-    let Some((dir,state))=self.import_recovery.clone()else{return;};
-    let mut restore=false;let mut cancel=false;
-    egui::Window::new("ZIP 가져오기 복구").collapsible(false).resizable(true).default_width(520.).show(ctx,|ui|{
-        ui.label("이전에 중단된 ZIP 가져오기 작업의 백업이 발견되었습니다.");
-        ui.label(dir.display().to_string());
-        match state{
-            core::ImportRecovery::MissingPack=>{
-                ui.label("현재 pack 폴더가 없으며, 백업의 경로와 메타데이터 검사를 통과했습니다.");
-                ui.weak("복원하면 .packsmith-import-backup 폴더를 pack으로 이동합니다. 다른 프로그램에서 이 프로젝트를 사용하지 않는지 확인하고, 필요하면 별도 복사본을 만드세요.");
-                let response=ui.button("백업을 pack으로 복원 후 열기");
-                if let Some(smoke)=&mut self.native_smoke{smoke.capture("import-recovery-restore",&response);}
-                if response.clicked(){restore=true;}
-            }
-            core::ImportRecovery::BothPresent=>{
-                ui.label("pack과 백업이 모두 존재합니다. 어느 쪽도 덮어쓰거나 삭제하지 않습니다.");
-                ui.weak("Packsmith를 닫고 두 폴더를 별도 위치에 복사한 후 내용을 비교하세요. 선택한 pack이 정상인지 확인한 뒤 백업 폴더를 안전한 위치로 이동하고 다시 여세요.");
-            }
-        }
-        let response=ui.button("취소 / 닫기");
-        if let Some(smoke)=&mut self.native_smoke{smoke.capture("import-recovery-cancel",&response);}
-        if response.clicked(){cancel=true;}
-    });
-    if cancel{self.import_recovery=None;}
-    if restore{
-        self.import_recovery=None;
-        if self.project_switch_ok(){
-            let result=core::restore_import_backup(&dir)
-                .and_then(|()|Project::open(dir,&self.cache))
-                .and_then(|p|self.set_project(p));
-            self.report(result);
-        }
-    }
-}
-fn settings_menu(&mut self,ui:&mut egui::Ui){
-    ui.menu_button("최근 프로젝트",|ui|{
-        let paths=self.settings.prefs.recent_projects.clone();
-        if paths.is_empty(){ui.weak("최근 프로젝트 없음");}
-        let mut open=None;let mut remove=None;
-        for path in paths{
-            ui.horizontal(|ui|{
-                let name=path.file_name().and_then(|n|n.to_str()).unwrap_or("프로젝트");
-                if ui.button(name).on_hover_text(path.display().to_string()).clicked(){open=Some(path.clone());}
-                if ui.small_button("삭제").on_hover_text("최근 목록에서만 제거").clicked(){remove=Some(path);}
-            });
-        }
-        if let Some(path)=remove{self.settings.prefs.recent_projects.retain(|p|p!=&path);}
-        if ui.button("최근 목록 비우기").clicked(){self.settings.prefs.recent_projects.clear();}
-        if let Some(path)=open{
-            if self.project_switch_ok(){let r=self.open_project_path(path);self.report(r);}
-            ui.close_menu();
-        }
-    });
-    ui.menu_button("설정",|ui|{
-        if ui.checkbox(&mut self.grid,"리소스 카드 보기").changed(){self.page=0;}
-        if ui.checkbox(&mut self.group_mode,"리소스 그룹 보기").changed(){self.page=0;self.selected_group=None;}
-        ui.checkbox(&mut self.new.full,"외부 에셋 전체 다운로드");
-        ui.checkbox(&mut self.new.show_snapshots,"스냅샷 버전 표시");
-        ui.checkbox(&mut self.settings.prefs.auto_check_updates,"실행 시 업데이트 자동 확인").on_hover_text("선택한 경우 실행당 한 번 GitHub에 최신 릴리스를 요청합니다. 자동 다운로드/설치는 하지 않습니다.");
-        if ui.button("보기 및 다운로드 기본값 복원").clicked(){
-            let defaults=user_settings::Preferences::default();
-            self.grid=defaults.grid;self.group_mode=defaults.group_mode;self.new.full=defaults.full_assets;self.new.show_snapshots=defaults.show_snapshots;self.page=0;self.selected_group=None;
-        }
-        ui.weak("설정은 이 PC에만 저장됩니다. 최근 목록 삭제는 프로젝트를 삭제하지 않습니다.");
-    });
 }
 fn sync_settings(&mut self){
     self.settings.prefs.grid=self.grid;self.settings.prefs.group_mode=self.group_mode;self.settings.prefs.full_assets=self.new.full;self.settings.prefs.show_snapshots=self.new.show_snapshots;
@@ -313,106 +246,11 @@ fn apply_sheet_structure(&mut self,i:usize,request:pixel::SheetRequest)->Result<
 fn request_close(&mut self,i:usize){if self.docs.get(i).is_some_and(Doc::dirty){self.confirm_close=Some(i);}else{self.close(i);}}
 fn close(&mut self,i:usize){if i>=self.docs.len(){return;}let removed=self.docs.remove(i);if self.event_player.owns(&removed.name){self.event_player.stop();}if removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.animation.clear();self.timeline.clear();self.gui_scaling.clear();}if self.item_live.source()==Some(removed.name.as_str()){self.clear_item_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.item_live.invalidate();}if self.state_live.source()==Some(removed.name.as_str()){self.clear_state_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.state_live.invalidate();}if self.live.root.as_deref()==Some(removed.name.as_str()){self.live.clear();self.preview.clear();self.resolved_model=None;}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.live.invalidate();}self.active=match self.active{Some(a)if a==i=>if self.docs.is_empty(){None}else{Some(i.min(self.docs.len()-1))},Some(a)if a>i=>Some(a-1),x=>x};}
 fn thumb(&mut self,_ctx:&egui::Context,e:&Entry)->Option<TextureHandle>{if e.kind!="PNG"{return None;}if let Some(t)=self.thumbs.cached(&e.name){return t;}if let Some(path)=self.project.as_ref().and_then(|p|p.local(&e.name)){self.thumbs.request(&e.name,path);}None}
-fn catalog_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context){ui.heading(self.category.label());if self.category==Category::Pack{let mut open=None;if let Some(p)=&self.project{ui.collapsing("마인크래프트 버전 리소스 비교",|ui|{open=self.version_compare.show(ui,p,&self.entries,&self.versions);});}if let Some(n)=open{self.open_resource(n,ctx);}}if self.category==Category::Gui{let mut open=None;if let Some(p)=&self.project{ui.collapsing("통합 HUD 미리보기",|ui|{open=self.hud.show(ui,p,&self.entries,&self.docs);});ui.collapsing("인벤토리 / 컨테이너 미리보기",|ui|{if let Some(n)=self.container.show(ui,p,&self.entries,&self.docs){open=Some(n);}});ui.collapsing("GUI 배치 작업 공간",|ui|{if let Some(n)=self.gui_workspace.show(ui,p,&self.entries,&self.docs){open=Some(n);}});ui.collapsing("GUI 버전 호환성 검사",|ui|{if let Some(n)=self.gui_compat.show(ui,p,&self.entries){open=Some(n);}});}if let Some(n)=open{self.open_resource(n,ctx);}}ui.label(RichText::new("리소스 이름이나 ID로 검색하고 바로 편집하세요.").color(MUTED));let mut reset=false;ui.horizontal_wrapped(|ui|{let response=ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("이름 / ID 검색").desired_width(280.0));if let Some(smoke)=&mut self.native_smoke{smoke.capture("search",&response);}reset|=response.changed();let kinds=["ALL","PNG","JSON","GLSL","OGG","FILE"];egui::ComboBox::from_id_salt("kind").selected_text(&self.kind).show_ui(ui,|ui|{for k in kinds{reset|=ui.selectable_value(&mut self.kind,k.into(),k).changed();}});let ns:std::collections::BTreeSet<_>=self.entries.iter().map(|e|e.namespace.clone()).collect();egui::ComboBox::from_id_salt("namespace").selected_text(&self.namespace).show_ui(ui,|ui|{reset|=ui.selectable_value(&mut self.namespace,"ALL".into(),"전체 네임스페이스").changed();for n in ns{reset|=ui.selectable_value(&mut self.namespace,n.clone(),n).changed();}});ui.selectable_value(&mut self.grid,true,"카드");ui.selectable_value(&mut self.grid,false,"목록");if ui.button("+ 리소스").clicked(){self.show_add=true;}});if matches!(self.category,Category::Block|Category::Item){ui.horizontal(|ui|{reset|=ui.selectable_value(&mut self.group_mode,true,"블록 / 아이템 단위").changed();reset|=ui.selectable_value(&mut self.group_mode,false,"개별 파일").changed();});}if reset{self.page=0;self.selected_group=None;}if self.group_mode&&matches!(self.category,Category::Block|Category::Item){self.group_ui(ui,ctx);return;}let q=self.search.to_lowercase();let found:Vec<_>=self.entries.iter().filter(|e|match self.category{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),x=>e.category==x}).filter(|e|(self.kind=="ALL"||self.kind==e.kind)&&(self.namespace=="ALL"||self.namespace==e.namespace)&&(q.is_empty()||e.name.to_lowercase().contains(&q)||e.title.to_lowercase().contains(&q))).cloned().collect();let max_page=found.len().saturating_sub(1)/PAGE;self.page=self.page.min(max_page);ui.horizontal(|ui|{ui.label(format!("{}개 리소스",found.len()));if ui.add_enabled(self.page>0,egui::Button::new("‹ 이전")).clicked(){self.page-=1;}ui.label(format!("{} / {}",self.page+1,max_page+1));if ui.add_enabled(self.page<max_page,egui::Button::new("다음 ›")).clicked(){self.page+=1;}});ui.separator();let slice:Vec<_>=found.into_iter().skip(self.page*PAGE).take(PAGE).collect();let mut open=None;egui::ScrollArea::vertical().id_salt(("catalog",self.page)).show(ui,|ui|{if slice.is_empty(){ui.label("일치하는 리소스가 없습니다.");}if self.grid{let columns=((ui.available_width()/196.0) as usize).clamp(1,7);for row in slice.chunks(columns){ui.horizontal_top(|ui|{for e in row{ui.group(|ui|{ui.set_width(172.0);ui.vertical_centered(|ui|{if let Some(t)=self.thumb(ctx,e){if ui.add(egui::Image::new((t.id(),t.size_vec2()*(60.0/t.size_vec2().x.max(t.size_vec2().y)))).sense(egui::Sense::click())).clicked(){open=Some(e.name.clone());}}else{ui.add_sized([110.0,60.0],egui::Label::new(RichText::new(e.kind).size(19.0).color(ACCENT)));}let response=ui.button(RichText::new(&e.title).strong()).on_hover_text(&e.name);if e.name=="assets/smoke/shaders/core/test.fsh"{if let Some(smoke)=&mut self.native_smoke{smoke.capture("shader-resource",&response);}}if response.clicked(){open=Some(e.name.clone());}ui.label(RichText::new(format!("{} · {}",e.kind,if e.modified{"수정됨"}else{"원본"})).small().color(if e.modified{ACCENT}else{MUTED}));});});}});}}else{for e in slice{ui.horizontal(|ui|{let response=ui.button(&e.title).on_hover_text(&e.name);if e.name=="assets/smoke/shaders/core/test.fsh"{if let Some(smoke)=&mut self.native_smoke{smoke.capture("shader-resource",&response);}}if response.clicked(){open=Some(e.name.clone());}ui.label(e.kind);ui.weak(&e.name);if e.modified{ui.colored_label(ACCENT,"수정됨");}});ui.separator();}}});if let Some(n)=open{self.open_resource(n,ctx);}}
 
-fn group_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-    let category = self.category;
-    let mut open = None;
-    if let Some(key) = self.selected_group.clone() {
-        if let Some(group) = self.groups.iter().find(|g| g.key == key).cloned() {
-            if ui.button("‹ 카탈로그로 돌아가기").clicked() {
-                self.selected_group = None;
-                return;
-            }
-            ui.heading(&group.title);
-            ui.weak(format!("{}:{}", group.key.namespace, group.key.id));
-            ui.label("같은 리소스 ID의 텍스처, 모델, 정의 파일을 편집합니다.");
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("group_detail").show(ui, |ui| {
-                for member in &group.members {
-                    ui.push_id(&member.entry.name, |ui| {
-                        ui.group(|ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(t) = self.thumb(ctx, &member.entry) {
-                                    let size = t.size_vec2();
-                                    ui.add(egui::Image::new((t.id(), size * (48.0 / size.x.max(size.y)))));
-                                }
-                                ui.vertical(|ui| {
-                                    ui.strong(member.role.label());
-                                    ui.weak(&member.entry.name);
-                                    if member.entry.modified { ui.colored_label(ACCENT, "수정됨"); }
-                                });
-                                if ui.button("편집").clicked() { open = Some(member.entry.name.clone()); }
-                            });
-                        });
-                    });
-                }
-            });
-            if let Some(name) = open { self.open_resource(name, ctx); }
-            return;
-        }
-        self.selected_group = None;
-    }
-    let q = self.search.to_lowercase();
-    let found: Vec<_> = self.groups.iter().filter(|g|
-        g.key.category() == category &&
-        (self.namespace == "ALL" || self.namespace == g.key.namespace) &&
-        g.matches(&q, &self.kind)
-    ).collect();
-    let max_page = found.len().saturating_sub(1) / PAGE;
-    self.page = self.page.min(max_page);
-    ui.horizontal(|ui| {
-        ui.label(format!("{}개 그룹", found.len()));
-        if ui.add_enabled(self.page > 0, egui::Button::new("‹ 이전")).clicked() { self.page -= 1; }
-        ui.label(format!("{} / {}", self.page + 1, max_page + 1));
-        if ui.add_enabled(self.page < max_page, egui::Button::new("다음 ›")).clicked() { self.page += 1; }
-    });
-    let slice: Vec<_> = found.into_iter().skip(self.page * PAGE).take(PAGE).cloned().collect();
-    ui.separator();
-    let mut selected = None;
-    egui::ScrollArea::vertical().id_salt(("groups", self.page)).show(ui, |ui| {
-        if slice.is_empty() { ui.label("일치하는 블록 또는 아이템이 없습니다."); }
-        let columns = if self.grid { ((ui.available_width() / 210.0) as usize).clamp(1, 7) } else { 1 };
-        for row in slice.chunks(columns) {
-            ui.horizontal_top(|ui| {
-                for group in row {
-                    ui.push_id((&group.key.namespace, &group.key.id), |ui| {
-                        ui.group(|ui| {
-                            ui.set_width(if self.grid { 185.0 } else { ui.available_width() });
-                            ui.vertical_centered(|ui| {
-                                if self.grid {
-                                    let image = group.members.iter().find(|m| m.role == groups::Role::Texture)
-                                        .and_then(|m| self.thumb(ctx, &m.entry));
-                                    if let Some(t) = image {
-                                        let size = t.size_vec2();
-                                        if ui.add(egui::Image::new((t.id(), size * (64.0 / size.x.max(size.y)))).sense(egui::Sense::click())).clicked() {
-                                            selected = Some(group.key.clone());
-                                        }
-                                    } else {
-                                        ui.add_sized([64.0, 64.0], egui::Label::new("◇"));
-                                    }
-                                }
-                                if ui.button(RichText::new(&group.title).strong()).clicked() {
-                                    selected = Some(group.key.clone());
-                                }
-                                ui.weak(format!("{}:{}", group.key.namespace, group.key.id));
-                                ui.label(format!("{}개 파일 · {}개 수정", group.members.len(), group.members.iter().filter(|m| m.entry.modified).count()));
-                            });
-                        });
-                    });
-                }
-            });
-        }
-    });
-    if let Some(key) = selected { self.selected_group = Some(key); }
-}
-
-fn new_ui(&mut self,ctx:&egui::Context){if !self.show_new{return;}let mut open=true;let busy=self.pending.is_some();egui::Window::new("새 리소스팩 프로젝트").open(&mut open).default_width(520.0).show(ctx,|ui|{ui.add_enabled_ui(!busy,|ui|{ui.label("프로젝트 이름");ui.text_edit_singleline(&mut self.new.name);if ui.button("빈 프로젝트 폴더 선택").clicked(){if let Some(p)=rfd::FileDialog::new().pick_folder(){self.new.dir=Some(p);}}ui.label(self.new.dir.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"선택되지 않음".into()));ui.separator();if ui.button("공식 버전 목록 갱신").clicked(){self.start_versions(ctx);}ui.checkbox(&mut self.new.show_snapshots,"스냅샷 및 이전 실험 버전 표시");ui.add(egui::TextEdit::singleline(&mut self.new.version_filter).hint_text("버전 검색"));let old=self.new.version.clone();egui::ComboBox::from_id_salt("versions").selected_text(if old.is_empty(){"버전 선택"}else{&old}).height(350.0).show_ui(ui,|ui|{for v in self.versions.iter().filter(|v|(self.new.show_snapshots||v.kind=="release")&&v.id.contains(&self.new.version_filter)){ui.selectable_value(&mut self.new.version,v.id.clone(),format!("{} · {}",v.id,v.kind));}});if old!=self.new.version{self.prepared=None;}ui.checkbox(&mut self.new.full,"외부 리소스도 모두 다운로드 (사운드 등)");ui.weak("선택하지 않으면 필요한 외부 리소스를 열 때 다운로드합니다.");if ui.add_enabled(!self.new.version.is_empty(),egui::Button::new("원본 리소스 준비")).clicked(){self.prepare(ctx,false);}if let Some(v)=&self.prepared{ui.colored_label(ACCENT,format!("{} · {}개 리소스",v.version,v.ready.files.len()));if v.ready.format.is_none(){ui.colored_label(Color32::YELLOW,"팩 형식을 자동 판별하지 못했습니다. 직접 지정하세요.");}ui.horizontal(|ui|{ui.label("팩 형식 major / minor");ui.add(egui::DragValue::new(&mut self.manual_format.0));ui.add(egui::DragValue::new(&mut self.manual_format.1));});if ui.add_enabled(self.new.dir.is_some()&&self.manual_format.0>0,egui::Button::new("프로젝트 생성")).clicked(){let r=Project::create(self.new.dir.clone().unwrap(),self.new.name.clone(),v.clone(),self.manual_format).and_then(|p|self.set_project(p));if r.is_ok(){self.show_new=false;}self.report(r);}}});});if !open&&!busy{self.show_new=false;}}
-fn add_ui(&mut self,ctx:&egui::Context){if !self.show_add{return;}let mut open=true;let mut created=None;egui::Window::new("리소스 생성").open(&mut open).show(ctx,|ui|{let choices=[("블록 텍스처","textures/block","png"),("아이템 텍스처","textures/item","png"),("블록 모델","models/block","json"),("아이템 모델","models/item","json"),("블록 상태","blockstates","json"),("아이템 정의","items","json"),("Vertex Shader","shaders/core","vsh"),("Fragment Shader","shaders/core","fsh"),("Shader Include","shaders/include","glsl"),("언어","lang","json"),("폰트","font","json")];egui::ComboBox::from_id_salt("new_type").selected_text(choices[self.add_type].0).show_ui(ui,|ui|{for (i,c) in choices.iter().enumerate(){ui.selectable_value(&mut self.add_type,i,c.0);}});ui.label("네임스페이스");ui.text_edit_singleline(&mut self.add_namespace);ui.label("리소스 ID (확장자 제외)");ui.text_edit_singleline(&mut self.add_id);let (_,folder,ext)=choices[self.add_type];let name=format!("assets/{}/{}/{}.{}",self.add_namespace,folder,self.add_id,ext);ui.weak(&name);if ui.add_enabled(!self.add_id.is_empty()&&!self.add_namespace.is_empty(),egui::Button::new("생성")).clicked(){let r=(||->Result<()>{if !self.add_namespace.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b))||!self.add_id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b)){bail!("Invalid resource ID");}core::safe_path(&name)?;let p=self.project.as_ref().context("No project")?;if self.entries.iter().any(|e|e.name==name){bail!("Resource already exists");}let b=match ext{"png"=>{let mut c=Cursor::new(vec![]);image::DynamicImage::ImageRgba8(image::RgbaImage::new(16,16)).write_to(&mut c,image::ImageFormat::Png)?;c.into_inner()},"vsh"=>b"#version 150\nin vec3 Position;\nvoid main() {\n    gl_Position = vec4(Position, 1.0);\n}\n".to_vec(),"fsh"=>b"#version 150\nout vec4 fragColor;\nvoid main() {\n    fragColor = vec4(1.0);\n}\n".to_vec(),"glsl"=>b"// Shared shader functions\n".to_vec(),_=>b"{}\n".to_vec()};p.save(&name,&b)?;created=Some(name.clone());Ok(())})();self.report(r);}});if let Some(n)=created{self.show_add=false;let r=self.refresh();self.report(r);self.open_resource(n,ctx);}else if !open{self.show_add=false;}}
 
 fn reference_ui(&self, ui: &mut egui::Ui, _index: usize, name: &str, value: &Value,
     go: &mut Option<String>, request: &mut Option<(String, Value)>) {
-    ui.collapsing("JSON 참조 리소스", |ui| {
+    crate::ui_kit::section(ui,"JSON 참조 리소스","🔗","JSON 참조 리소스",false,|ui|{
         let links = references::direct(name, value);
         ui.weak("현재 속성값 기준 · 기본 네임스페이스 minecraft");
         if links.is_empty() { ui.label("지원하는 직접 파일 참조가 없습니다."); }
@@ -548,7 +386,7 @@ fn tick_preview(&mut self,ctx:&egui::Context){
 }
 
 fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, request:&mut Option<String>){
-    ui.collapsing("모델 상속 / 최종 텍스처",|ui|{
+    crate::ui_kit::section(ui,"모델 상속 / 최종 텍스처","🔷","모델 상속 / 최종 텍스처",false,|ui|{
         if ui.button("모델 분석 / 3D 작업 공간 열기").clicked(){*request=Some(name.into());}
         if let Some((root,m,baked))=&self.resolved_model {
             if root!=name{return;}
@@ -589,19 +427,28 @@ fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, requ
     });
 }
 
-fn editor_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,i:usize){let n=self.docs[i].name.clone();ui.heading(n.rsplit('/').next().unwrap_or(&n));ui.weak(&n);let mut save=false;let mut save_pair=false;let mut structural_request=None;let mut pbr_created=false;let mut close=false;let mut go=None;let mut compile_req=None;let mut graph_req=None;let mut model_req=None;let mut state_model_req=None;let mut state_preview_req=None;let mut item_preview_req=None;let mut create_animation=None;let mut create_gui=None;let mut choose_compiler=false;let mut replace=false;let mut changed=false;ui.horizontal_wrapped(|ui|{save=ui.button("저장  Ctrl+S").clicked();
+fn editor_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,i:usize){let n=self.docs[i].name.clone();self.editor_header(ui,i);let mut save=false;let mut save_pair=false;let mut structural_request=None;let mut pbr_created=false;let mut close=false;let mut go=None;let mut compile_req=None;let mut graph_req=None;let mut model_req=None;let mut state_model_req=None;let mut state_preview_req=None;let mut item_preview_req=None;let mut create_animation=None;let mut create_gui=None;let mut choose_compiler=false;let mut replace=false;let mut changed=false;let is_json=matches!(&self.docs[i].content,Content::Json{..});ui_kit::toolbar_frame().show(ui,|ui|{ui.horizontal_wrapped(|ui|{save=ui.add(Action::primary("저장").icon("💾")).on_hover_text("Ctrl+S").clicked();
     let companion=if n.ends_with(".png"){Some(format!("{n}.mcmeta"))}else if n.ends_with(".png.mcmeta"){n.strip_suffix(".mcmeta").map(str::to_owned)}else{None};
     if companion.as_ref().is_some_and(|name|self.docs.iter().any(|d|&d.name==name)){
-        save_pair=ui.button("PNG + mcmeta 함께 저장").on_hover_text("두 탭을 검증하고 복구 저널을 사용해 저장").clicked();
+        save_pair=ui.add(Action::secondary("PNG + mcmeta 함께 저장").icon("🎞")).on_hover_text("두 탭을 검증하고 복구 저널을 사용해 저장").clicked();
     }
-    let response=ui.button("탭 닫기");if let Some(smoke)=&mut self.native_smoke{smoke.capture("close",&response);}close=response.clicked();if ui.button("원본 복원 / 수정본 삭제").clicked(){self.confirm_revert=Some(i);}if ui.add_enabled(!matches!(&self.docs[i].content,Content::Sound{preview,..} if preview.draft_dirty()),egui::Button::new("외부 파일로 교체")).clicked(){replace=true;}});
+    let response=ui.add(Action::ghost("탭 닫기").icon("✖"));if let Some(smoke)=&mut self.native_smoke{smoke.capture("close",&response);}close=response.clicked();if ui.add_enabled(!matches!(&self.docs[i].content,Content::Sound{preview,..} if preview.draft_dirty()),Action::secondary("외부 파일로 교체").icon("⬇")).clicked(){replace=true;}if ui.add(Action::danger("원본 복원 / 수정본 삭제").icon("⟲")).clicked(){self.confirm_revert=Some(i);}if is_json{ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.toggle_value(&mut self.inspector_open,"◐ 인스펙터").on_hover_text("참조 · 관련 리소스 · 모델 분석 패널");});}});});ui.add_space(4.0);
 if replace{if let Some(path)=rfd::FileDialog::new().pick_file(){let r=(||->Result<()>{let bytes=std::fs::read(path)?;let mut d=Doc::new(n.clone(),bytes)?;d.saved=self.docs[i].saved.clone();d.saved_pixel=self.docs[i].saved_pixel.clone();d.saved_json=self.docs[i].saved_json.clone();if let Content::Pixel(pixel)=&mut d.content{pixel.mark_replaced();}self.docs[i]=d;changed=true;Ok(())})();self.report(r);}}
-if let Some(e)=self.entries.iter().find(|e|e.name==n){let related:Vec<_>=self.entries.iter().filter(|x|x.namespace==e.namespace&&x.name!=n&&(x.group==e.group||x.group.starts_with(&format!("{}_",e.group))||e.group.starts_with(&format!("{}_",x.group)))).take(16).collect();if !related.is_empty(){ui.horizontal_wrapped(|ui|{ui.weak("관련 리소스");for r in related{if ui.small_button(format!("{} · {}",r.kind,r.group)).on_hover_text(&r.name).clicked(){go=Some(r.name.clone());}}});}}
+let related_names:Vec<(String,String)>=self.entries.iter().find(|e|e.name==n).map(|e|self.entries.iter().filter(|x|x.namespace==e.namespace&&x.name!=n&&(x.group==e.group||x.group.starts_with(&format!("{}_",e.group))||e.group.starts_with(&format!("{}_",x.group)))).take(16).map(|r|(r.name.clone(),format!("{} · {}",r.kind,r.group))).collect()).unwrap_or_default();
+if is_json{
+    egui::SidePanel::right(egui::Id::new(("inspector",&n))).resizable(true).default_width(360.).min_width(260.).max_width(620.).frame(ui_kit::inspector_frame()).show_animated_inside(ui,self.inspector_open,|ui|{
+        egui::ScrollArea::vertical().id_salt((&n,"inspector")).auto_shrink([false,false]).show(ui,|ui|{
+            ui_kit::section_label(ui,"인스펙터");
+            if !related_names.is_empty(){ui_kit::section(ui,"related","🔗","관련 리소스",true,|ui|{ui.horizontal_wrapped(|ui|{for (name,label) in &related_names{if ui.small_button(label).on_hover_text(name).clicked(){go=Some(name.clone());}}});});}
 if let Content::Json{value,..}=&self.docs[i].content { if references::supported(&n) { self.reference_ui(ui,i,&n,value,&mut go,&mut graph_req); } }
 if blockstate::supported(&n){if let Content::Json{value,..}=&self.docs[i].content{if let Some(p)=&self.project{blockstate::show(ui,&p.dir,&n,value,&self.entries,&mut go,&mut state_model_req,&mut state_preview_req);}}}
 if item_definition::supported(&n){if let (Some(p),Content::Json{value,..})=(&self.project,&self.docs[i].content){item_definition::show(ui,&p.dir,&n,value,&self.entries,&mut go,&mut state_model_req,&mut item_preview_req);}}
 if model_resolver::supported(&n)&&matches!(&self.docs[i].content,Content::Json{..}){self.model_ui(ui,&n,&mut go,&mut model_req);}
-ui.separator();let p=self.project.as_ref().unwrap();
+
+        });
+    });
+}else if !related_names.is_empty(){ui.horizontal_wrapped(|ui|{ui.label(RichText::new("관련 리소스").size(11.5).color(ui_kit::MUTED));for (name,label) in &related_names{if ui.small_button(label).on_hover_text(name).clicked(){go=Some(name.clone());}}});}
+egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui,|ui|{let p=self.project.as_ref().unwrap();
 if n.ends_with(".png"){
     let meta_name=format!("{n}.mcmeta");
     let open_meta=self.docs.iter().find(|d|d.name==meta_name).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None});
@@ -625,30 +472,39 @@ let (earlier,tail)=self.docs.split_at_mut(i);
 let (doc,later)=tail.split_first_mut().unwrap();
 let source_image=n.strip_suffix(".png.mcmeta").and_then(|_|n.strip_suffix(".mcmeta")).and_then(|name|earlier.iter().chain(later.iter()).find(|d|d.name==name)).and_then(|d|match &d.content{Content::Pixel(pixel)=>Some(&pixel.image),_=>None});
 match &mut doc.content{
-Content::Json{value,undo,redo}=>{ui.horizontal(|ui|{ui.colored_label(ACCENT,"속성 편집기");if ui.add_enabled(!undo.is_empty(),egui::Button::new("실행 취소")).clicked(){if let Some(v)=undo.pop(){redo.push(std::mem::replace(value,v));changed=true;}}if ui.add_enabled(!redo.is_empty(),egui::Button::new("다시 실행")).clicked(){if let Some(v)=redo.pop(){undo.push(std::mem::replace(value,v));changed=true;}}});if changed&&sound_events::supported(&n){self.event_player.stop();}let before=value.clone();egui::ScrollArea::vertical().id_salt((&n,"form")).show(ui,|ui|{ui.push_id(&n,|ui|{if blockstate::supported(&n){if value.get("multipart").is_none(){variants_edit::show(ui,&n,value,&self.entries);}if value.get("variants").is_none(){multipart_edit::show(ui,&p.dir,&n,value,&self.entries);}ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else if sound_events::supported(&n){let mut event_selection=None;sound_events::show(ui,&n,value,&self.entries,&mut go,&mut event_selection);ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});if let Some(key)=event_selection{self.event_player.show(ui,p,&n,&key,value);}else{self.event_player.stop();}}else if n.ends_with(".png.mcmeta"){if gui_scaling::supported(&n){self.gui_scaling.show(ui,&n,value,source_image);}if !gui_scaling::supported(&n)||value.get("animation").is_some(){self.timeline.show(ui,p,&n,value,source_image);}ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else if item_definition::supported(&n){item_edit::show(ui,&p.dir,&n,value,&self.entries);ui.collapsing("전체 JSON 속성",|ui|{forms::edit(ui,value,&self.refs,0);});}else{if model_resolver::supported(&n){let resolved=self.resolved_model.as_ref().filter(|(name,_,_)|name==&n&&self.live.status().is_none()).map(|(_,r,_)|r);display_edit::show(ui,&p.dir,&n,value,resolved);}forms::edit(ui,value,&self.refs,0);}});});if *value!=before{if sound_events::supported(&n){self.event_player.stop();}changed=true;undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();}},
+Content::Json{value,undo,redo}=>{ui.horizontal(|ui|{ui.label(RichText::new("✏  속성 편집기").strong().color(ACCENT));ui_kit::divider(ui);if ui.add_enabled(!undo.is_empty(),Action::ghost("실행 취소").icon("⟲").small()).clicked(){if let Some(v)=undo.pop(){redo.push(std::mem::replace(value,v));changed=true;}}if ui.add_enabled(!redo.is_empty(),Action::ghost("다시 실행").icon("⟳").small()).clicked(){if let Some(v)=redo.pop(){undo.push(std::mem::replace(value,v));changed=true;}}});if changed&&sound_events::supported(&n){self.event_player.stop();}let before=value.clone();egui::ScrollArea::vertical().id_salt((&n,"form")).show(ui,|ui|{ui.push_id(&n,|ui|{if blockstate::supported(&n){if value.get("multipart").is_none(){variants_edit::show(ui,&n,value,&self.entries);}if value.get("variants").is_none(){multipart_edit::show(ui,&p.dir,&n,value,&self.entries);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if sound_events::supported(&n){let mut event_selection=None;sound_events::show(ui,&n,value,&self.entries,&mut go,&mut event_selection);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});if let Some(key)=event_selection{self.event_player.show(ui,p,&n,&key,value);}else{self.event_player.stop();}}else if n.ends_with(".png.mcmeta"){if gui_scaling::supported(&n){self.gui_scaling.show(ui,&n,value,source_image);}if !gui_scaling::supported(&n)||value.get("animation").is_some(){self.timeline.show(ui,p,&n,value,source_image);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if item_definition::supported(&n){item_edit::show(ui,&p.dir,&n,value,&self.entries);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else{if model_resolver::supported(&n){let resolved=self.resolved_model.as_ref().filter(|(name,_,_)|name==&n&&self.live.status().is_none()).map(|(_,r,_)|r);display_edit::show(ui,&p.dir,&n,value,resolved);}forms::edit(ui,value,&self.refs,0);}});});if *value!=before{if sound_events::supported(&n){self.event_player.stop();}changed=true;undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();}},
 Content::Pixel(pixel)=>{
     let meta_name=format!("{n}.mcmeta");
     let companion=earlier.iter().chain(later.iter()).find(|d|d.name==meta_name);
     let meta=companion.and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None});
-    if meta.is_some()||self.entries.iter().any(|e|e.name==meta_name){
-        changed|=pixel.sheet_ui(ui,p,&n,meta);
-        structural_request=pixel.structural_ui(ui,&p.dir,&n,meta,png_clean&&!changed&&companion.is_some_and(|d|!d.dirty()));
-    }
-    pixel.gui_atlas_ui(ui,&n);
-    changed|=pixel.ui(ui,&mut self.pixel_clipboard,&mut self.pixel_palette,p);
-    let saved=if png_clean&&!changed&&structural_request.is_none()&&!replace{Some(doc.saved.as_slice())}else{None};
-    let open_names:Vec<&str>=earlier.iter().chain(later.iter()).map(|d|d.name.as_str()).collect();
     let has_meta=companion.is_some()||self.entries.iter().any(|e|e.name==meta_name);
-    pbr_created=pixel.pbr_ui(ui,p,&n,saved,&open_names,meta,has_meta);
+    egui::SidePanel::right(egui::Id::new(("pixel_side",&n))).resizable(true).default_width(330.).min_width(260.).max_width(560.).frame(ui_kit::inspector_frame()).show_inside(ui,|ui|{
+        egui::ScrollArea::vertical().id_salt((&n,"pixel_side")).auto_shrink([false,false]).show(ui,|ui|{
+            ui_kit::section_label(ui,"픽셀 도구");
+            if meta.is_some()||self.entries.iter().any(|e|e.name==meta_name){
+                changed|=pixel.sheet_ui(ui,p,&n,meta);
+                structural_request=pixel.structural_ui(ui,&p.dir,&n,meta,png_clean&&!changed&&companion.is_some_and(|d|!d.dirty()));
+            }
+            pixel.gui_atlas_ui(ui,&n);
+            changed|=pixel.panels_ui(ui,&mut self.pixel_clipboard,&mut self.pixel_palette,p);
+            let saved=if png_clean&&!changed&&structural_request.is_none()&&!replace{Some(doc.saved.as_slice())}else{None};
+            let open_names:Vec<&str>=earlier.iter().chain(later.iter()).map(|d|d.name.as_str()).collect();
+            pbr_created=pixel.pbr_ui(ui,p,&n,saved,&open_names,meta,has_meta);
+        });
+    });
+    changed|=pixel.toolbar_ui(ui);
+    ui.add_space(4.0);
+    changed|=pixel.canvas_ui(ui,&mut self.pixel_clipboard,&mut self.pixel_palette);
 },
 Content::Sound{bytes,preview}=>{
     preview.show(ui,bytes,p,&n);
     if ui.button("현재 저장된/교체된 OGG 내보내기 (PCM 초안 제외)").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name(n.rsplit('/').next().unwrap_or("sound.ogg")).save_file(){if let Err(e)=core::atomic(&path,bytes){self.error=Some(e.to_string());}}}
 },
 Content::Binary(b)=>{ui.label(format!("{} bytes",b.len()));ui.weak("이 리소스는 파일 교체 및 내보내기를 지원합니다.");if ui.button("원본/현재 파일 내보내기").clicked(){if let Some(path)=rfd::FileDialog::new().set_file_name(n.rsplit('/').next().unwrap_or("resource")).save_file(){if let Err(e)=core::atomic(&path,b){self.error=Some(e.to_string());}}}},
-Content::Shader{code,diagnostics,last_check,check_dirty,completion,compiled}=>{ui.horizontal_wrapped(|ui|{ui.colored_label(ACCENT,"GLSL WORKBENCH");if ui.button("자동완성  Ctrl+Space").clicked(){*completion=!*completion;}if ui.button("기본 검사").clicked(){*diagnostics=shader::analyze(p,&n,code);*compiled=false;*check_dirty=false;}if ui.button("컴파일러 지정").clicked(){choose_compiler=true;}if ui.add_enabled(self.compiler.is_some()&&self.pending.is_none(),egui::Button::new("컴파일 검사 F5")).clicked()||(self.compiler.is_some()&&self.pending.is_none()&&ctx.input(|i|i.key_pressed(egui::Key::F5))){compile_req=Some((n.clone(),code.clone()));}});if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::Space)){*completion=!*completion;}let mut output=None;egui::ScrollArea::vertical().id_salt((&n,"shader")).max_height((ui.available_height()-180.0).max(180.0)).show(ui,|ui|{let mut layouter=|ui:&egui::Ui,buf:&str,width:f32|ui.fonts(|f|f.layout_job(shader::layout(buf,width)));let o=egui::TextEdit::multiline(code).id(egui::Id::new((&n,"code"))).code_editor().desired_width(f32::INFINITY).desired_rows(16).layouter(&mut layouter).show(ui);output=Some(o);});if let Some(mut o)=output{if let Some(smoke)=&mut self.native_smoke{smoke.capture("shader-text",&o.response);}if o.response.changed(){*last_check=Instant::now();*check_dirty=true;*compiled=false;*completion=true;}let cursor=o.cursor_range.map(|c|c.primary.ccursor.index).unwrap_or_else(||code.chars().count());let byte=code.char_indices().nth(cursor).map(|(i,_)|i).unwrap_or(code.len());let left=code[..byte].rfind(|c:char|!(c.is_ascii_alphanumeric()||c=='_')).map(|i|i+code[i..].chars().next().unwrap().len_utf8()).unwrap_or(0);let prefix=code[left..byte].to_owned();let line=code[..byte].bytes().filter(|b|*b==b'\n').count()+1;ui.weak(format!("Ln {line} · GLSL"));if *completion&&!prefix.is_empty(){let choices=shader::suggestions(p,&n,code,&prefix);if !choices.is_empty(){let mut selected=None;ui.group(|ui|{ui.horizontal_wrapped(|ui|{ui.weak("완성 후보");for candidate in choices.iter().take(12){if ui.small_button(candidate).clicked(){selected=Some(candidate.clone());}}});});if let Some(s)=selected{let right=code[byte..].find(|c:char|!(c.is_ascii_alphanumeric()||c=='_')).map(|i|byte+i).unwrap_or(code.len());code.replace_range(left..right,&s);let index=code[..left+s.len()].chars().count();o.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(index))));o.state.store(ctx,o.response.id);o.response.request_focus();*completion=false;*last_check=Instant::now();*check_dirty=true;*compiled=false;}}}}
-if *check_dirty{if last_check.elapsed()>=Duration::from_millis(350){*diagnostics=shader::analyze(p,&n,code);*check_dirty=false;}else{ctx.request_repaint_after(Duration::from_millis(100));}}ui.separator();ui.label(RichText::new(format!("{} · {}개 진단",if *compiled{"컴파일러 검사"}else{"기본 구문 검사 (컴파일 검증 아님)"},diagnostics.len())).strong());egui::ScrollArea::vertical().id_salt((&n,"diag")).max_height(130.0).show(ui,|ui|{for d in diagnostics.iter(){if ui.button(RichText::new(format!("{}:{}  {}",d.file.rsplit('/').next().unwrap_or(&d.file),d.line,d.message)).color(Color32::LIGHT_RED)).clicked(){if d.file!=n{go=Some(d.file.clone());}else{let id=egui::Id::new((&n,"code"));if let Some(mut state)=egui::TextEdit::load_state(ctx,id){let offset=code.split_inclusive('\n').take(d.line.saturating_sub(1)).map(|x|x.chars().count()).sum();state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(offset))));state.store(ctx,id);ctx.memory_mut(|m|m.request_focus(id));}}}}});if self.compiler.is_none(){ui.weak("정밀 검사는 glslangValidator.exe / glslang.exe를 연결하세요.");}}
+Content::Shader{code,diagnostics,last_check,check_dirty,completion,compiled}=>{ui_kit::toolbar_frame().show(ui,|ui|{ui.horizontal_wrapped(|ui|{ui_kit::pill(ui,"✨ GLSL WORKBENCH",ui_kit::INFO);ui_kit::divider(ui);if ui.add(egui::Button::new("자동완성").selected(*completion)).on_hover_text("Ctrl+Space").clicked(){*completion=!*completion;}if ui.add(Action::ghost("기본 검사").icon("✔").small()).clicked(){*diagnostics=shader::analyze(p,&n,code);*compiled=false;*check_dirty=false;}if ui.add(Action::ghost(if self.compiler.is_some(){"컴파일러 변경"}else{"컴파일러 지정"}).icon("🔧").small()).on_hover_text(self.compiler.as_ref().map(|c|c.display().to_string()).unwrap_or_else(||"glslangValidator.exe / glslang.exe".into())).clicked(){choose_compiler=true;}if ui.add_enabled(self.compiler.is_some()&&self.pending.is_none(),Action::primary("컴파일 검사").icon("▶").small()).on_hover_text("F5").clicked()||(self.compiler.is_some()&&self.pending.is_none()&&ctx.input(|i|i.key_pressed(egui::Key::F5))){compile_req=Some((n.clone(),code.clone()));}});});if ctx.input(|i|i.modifiers.ctrl&&i.key_pressed(egui::Key::Space)){*completion=!*completion;}let mut output=None;egui::Frame::new().fill(ui_kit::CANVAS).stroke(egui::Stroke::new(1.0_f32,ui_kit::BORDER)).corner_radius(10).inner_margin(6).show(ui,|ui|{egui::ScrollArea::vertical().id_salt((&n,"shader")).max_height((ui.available_height()-190.0).max(180.0)).show(ui,|ui|{let mut layouter=|ui:&egui::Ui,buf:&str,width:f32|ui.fonts(|f|f.layout_job(shader::layout(buf,width)));let o=egui::TextEdit::multiline(code).id(egui::Id::new((&n,"code"))).code_editor().frame(false).desired_width(f32::INFINITY).desired_rows(16).layouter(&mut layouter).show(ui);output=Some(o);});});if let Some(mut o)=output{if let Some(smoke)=&mut self.native_smoke{smoke.capture("shader-text",&o.response);}if o.response.changed(){*last_check=Instant::now();*check_dirty=true;*compiled=false;*completion=true;}let cursor=o.cursor_range.map(|c|c.primary.ccursor.index).unwrap_or_else(||code.chars().count());let byte=code.char_indices().nth(cursor).map(|(i,_)|i).unwrap_or(code.len());let left=code[..byte].rfind(|c:char|!(c.is_ascii_alphanumeric()||c=='_')).map(|i|i+code[i..].chars().next().unwrap().len_utf8()).unwrap_or(0);let prefix=code[left..byte].to_owned();let line=code[..byte].bytes().filter(|b|*b==b'\n').count()+1;ui.horizontal(|ui|{ui_kit::pill(ui,&format!("Ln {line}"),ui_kit::MUTED);ui_kit::pill(ui,"GLSL",ui_kit::INFO);});if *completion&&!prefix.is_empty(){let choices=shader::suggestions(p,&n,code,&prefix);if !choices.is_empty(){let mut selected=None;ui.group(|ui|{ui.horizontal_wrapped(|ui|{ui.weak("완성 후보");for candidate in choices.iter().take(12){if ui.small_button(candidate).clicked(){selected=Some(candidate.clone());}}});});if let Some(s)=selected{let right=code[byte..].find(|c:char|!(c.is_ascii_alphanumeric()||c=='_')).map(|i|byte+i).unwrap_or(code.len());code.replace_range(left..right,&s);let index=code[..left+s.len()].chars().count();o.state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(index))));o.state.store(ctx,o.response.id);o.response.request_focus();*completion=false;*last_check=Instant::now();*check_dirty=true;*compiled=false;}}}}
+if *check_dirty{if last_check.elapsed()>=Duration::from_millis(350){*diagnostics=shader::analyze(p,&n,code);*check_dirty=false;}else{ctx.request_repaint_after(Duration::from_millis(100));}}ui.add_space(4.0);ui.horizontal(|ui|{ui.label(RichText::new(if *compiled{"컴파일러 검사"}else{"기본 구문 검사 (컴파일 검증 아님)"}).strong().color(ui_kit::TEXT));if diagnostics.is_empty(){ui_kit::pill(ui,"✔ 문제 없음",ACCENT);}else{ui_kit::pill(ui,&format!("{}개 진단",diagnostics.len()),ui_kit::DANGER);}});egui::ScrollArea::vertical().id_salt((&n,"diag")).max_height(130.0).show(ui,|ui|{for d in diagnostics.iter(){if ui.add(egui::Button::new(RichText::new(format!("✖  {}:{}  {}",d.file.rsplit('/').next().unwrap_or(&d.file),d.line,d.message)).color(ui_kit::DANGER)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked(){if d.file!=n{go=Some(d.file.clone());}else{let id=egui::Id::new((&n,"code"));if let Some(mut state)=egui::TextEdit::load_state(ctx,id){let offset=code.split_inclusive('\n').take(d.line.saturating_sub(1)).map(|x|x.chars().count()).sum();state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(offset))));state.store(ctx,id);ctx.memory_mut(|m|m.request_focus(id));}}}}});if self.compiler.is_none(){ui.weak("정밀 검사는 glslangValidator.exe / glslang.exe를 연결하세요.");}}
 }
+});
 if pbr_created{let r=self.refresh();self.report(r);self.status="PBR 관련 텍스처 저장 완료".into();}
 if changed{self.docs[i].revision=gui_live::revision();}
 if changed&&n.ends_with(".png"){self.animation.invalidate_image();self.timeline.clear();}
@@ -674,11 +530,11 @@ if let Some(request)=item_preview_req{
 if let Some(n)=state_model_req{self.open_model_workbench(n,ctx);}else if let Some(n)=model_req{if self.docs.iter().any(|d|d.name==n){self.request_preview(n);}}else if let Some((n,value))=graph_req{if let Some(p)=self.project.clone(){let known=self.entries.iter().map(|e|e.name.clone()).collect();self.pending=Some(job("리소스 참조 분석",ctx,move|c,_|{let g=references::scan(&p,&n,&value,&known,&c)?;Ok(Outcome::ReferenceGraph(n,g))}));}}if let Some((n,src))=compile_req{if let (Some(p),Some(c))=(self.project.clone(),self.compiler.clone()){self.pending=Some(job("GLSL 컴파일 검사",ctx,move|_,_|{let d=shader::compile(&p,&n,&src,&c)?;Ok(Outcome::Compiler(n,d))}));}}
 }
 }
-impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.is_some()||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(100));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&self.project.is_some()&&ctx.input(|i|save_all_shortcut_pressed(&i.events)){let r=self.save_all();self.report(r);}else if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
-egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(RichText::new("PACKSMITH").size(22.0).strong().color(ACCENT));ui.label(RichText::new(format!("STUDIO / v{APP_VERSION}")).size(12.0).color(MUTED));ui.separator();ui.add_enabled_ui(!blocked,|ui|{ui.horizontal_wrapped(|ui|{if ui.button("새 프로젝트").clicked()&&self.project_switch_ok(){self.new=NewProject{full:self.new.full,show_snapshots:self.new.show_snapshots,..Default::default()};self.prepared=None;self.show_new=true;if self.versions.is_empty(){self.start_versions(ctx);}else{self.new.version=self.versions.iter().find(|v|v.kind=="release").map(|v|v.id.clone()).unwrap_or_default();}}if ui.button("프로젝트 열기").clicked()&&self.project_switch_ok(){if let Some(dir)=rfd::FileDialog::new().pick_folder(){let r=self.open_project_path(dir);self.report(r);}}self.settings_menu(ui);if ui.button("진단 / 오류 기록").clicked(){self.show_diagnostics=true;}let update_label=self.update_panel.available_version().map(|v|format!("업데이트 · v{v}")).unwrap_or_else(||"업데이트".into());if ui.button(update_label).clicked(){self.show_updates=true;}if let Some(p)=self.project.clone(){if ui.add_enabled(self.docs.iter().any(Doc::dirty),egui::Button::new("모든 탭 저장")).on_hover_text("Ctrl+Shift+S · 편집 탭만 저장 (GUI 작업 공간은 별도 저장)").clicked(){let r=self.save_all();self.report(r);}if ui.button("ZIP 가져오기").clicked()&&self.project_switch_ok(){if let Some(path)=rfd::FileDialog::new().add_filter("Resource Pack",&["zip"]).pick_file(){let p=p.clone();self.pending=Some(job("ZIP 가져오기",ctx,move|_,_|{p.import_zip(&path)?;Ok(Outcome::Imported)}));}}if ui.button("ZIP 내보내기").clicked()&&self.project_switch_ok(){if let Some(path)=rfd::FileDialog::new().set_file_name("resourcepack.zip").add_filter("Resource Pack",&["zip"]).save_file(){let p=p.clone();self.pending=Some(job("ZIP 내보내기",ctx,move|_,_|{p.export(&path)?;Ok(Outcome::Exported)}));}}ui.checkbox(&mut self.new.full,"외부 에셋 전체");if ui.button("현재 버전 캐시 갱신").clicked(){self.new.version=p.meta.version.clone();if self.versions.iter().any(|v|v.id==self.new.version){self.prepare(ctx,true);}else{self.start_versions(ctx);self.status="목록 갱신 후 다시 캐시 갱신을 누르세요.".into();}}}});});});});
-egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{if let Some(p)=&self.pending{ui.spinner();ui.label(&p.label);if !["ZIP 가져오기","ZIP 내보내기","GLSL 컴파일 검사"].contains(&p.label.as_str())&&ui.button("취소 요청").clicked(){p.cancel.store(true,Ordering::Relaxed);}}else{ui.colored_label(ACCENT,"●");ui.label(&self.status);}ui.separator();ui.label(format!("{} resources · {} tabs",self.entries.len(),self.docs.len()));if let Some(w)=&self.settings.warning{ui.colored_label(Color32::YELLOW,w).on_hover_text("settings.json 파일을 백업 또는 이름 변경한 뒤 재시작하면 기본 설정으로 다시 저장할 수 있습니다.");}});});
-egui::SidePanel::left("navigation").resizable(false).default_width(188.0).show(ctx,|ui|{ui.heading("WORKSPACE");ui.weak(self.project.as_ref().map(|p|p.meta.name.as_str()).unwrap_or("프로젝트 없음"));ui.separator();ui.add_enabled_ui(!blocked&&self.project.is_some(),|ui|{egui::ScrollArea::vertical().show(ui,|ui|{for c in Category::ALL{let count=self.entries.iter().filter(|e|match c{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),_=>e.category==c}).count();if ui.selectable_label(self.active.is_none()&&self.category==c,format!("{}  ({count})",c.label())).clicked(){self.category=c;self.active=None;self.page=0;self.selected_group=None;}}});});});
-egui::CentralPanel::default().show(ctx,|ui|{ui.add_enabled_ui(editor_enabled,|ui|{if self.project.is_none(){ui.add_space(70.0);ui.vertical_centered(|ui|{ui.label(RichText::new("Packsmith Studio").size(38.0).strong().color(ACCENT));ui.label(format!("Minecraft Java Edition · Resource Workbench · v{APP_VERSION}"));ui.add_space(24.0);ui.label("버전별 바닐라 리소스를 다운로드하고, 원본을 보존하면서 편집하세요.");if ui.button("새 작업 시작").clicked(){self.show_new=true;self.start_versions(ctx);}});return;}let mut active=self.active;egui::ScrollArea::horizontal().id_salt("tabs").show(ui,|ui|{ui.horizontal(|ui|{let response=ui.selectable_label(active.is_none(),"라이브러리");if let Some(smoke)=&mut self.native_smoke{smoke.capture("library",&response);}if response.clicked(){active=None;}for (i,d) in self.docs.iter().enumerate(){let name=d.name.rsplit('/').next().unwrap_or(&d.name);if ui.selectable_label(active==Some(i),format!("{}{}",if d.dirty(){"● "}else{""},name)).on_hover_text(&d.name).clicked(){active=Some(i);}}});});self.active=active;ui.separator();if let Some(i)=self.active{self.editor_ui(ui,ctx,i);}else{self.catalog_ui(ui,ctx);}});});self.new_ui(ctx);self.add_ui(ctx);self.tick_preview(ctx);
+impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.is_some()||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(16));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&self.project.is_some()&&ctx.input(|i|save_all_shortcut_pressed(&i.events)){let r=self.save_all();self.report(r);}else if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
+self.header_ui(ctx,blocked);
+self.status_ui(ctx);
+self.sidebar_ui(ctx,blocked);
+self.central_ui(ctx,editor_enabled);self.new_ui(ctx);self.add_ui(ctx);self.tick_preview(ctx);
 
 if let Some((name,resolved,baked))=&self.resolved_model{
     let root_value=self.docs.iter().find(|d|d.name==*name).and_then(|doc|match &doc.content{
@@ -772,11 +628,8 @@ if self.state_view.open{
     }
     if !self.state_view.open{self.clear_state_preview();}
 }
-if let Some(i)=self.confirm_close{egui::Window::new("저장하지 않은 변경 사항").collapsible(false).show(ctx,|ui|{ui.label("편집한 파일을 저장하시겠습니까?");if matches!(&self.docs[i].content,Content::Pixel(p) if p.has_editable_layers()){ui.weak("저장하면 합성 PNG와 편집용 레이어가 함께 보존됩니다.");}ui.horizontal(|ui|{if ui.button("저장 후 닫기").clicked(){let r=self.save(i);if r.is_ok(){self.close(i);self.confirm_close=None;}self.report(r);}if ui.button("버리고 닫기").clicked(){self.close(i);self.confirm_close=None;}let response=ui.button("취소");if let Some(smoke)=&mut self.native_smoke{smoke.capture("cancel",&response);}if response.clicked(){self.confirm_close=None;}});});}
-if let Some(revert_index)=self.confirm_revert{egui::Window::new("수정본 삭제 확인").collapsible(false).show(ctx,|ui|{ui.label("저장된 수정본과 현재 편집 내용을 삭제합니다. 원본 캐시는 변경하지 않습니다. PNG 버전별 레이어 백업은 프로젝트 폴더에 남습니다.");ui.horizontal(|ui|{if ui.button("삭제 / 복원").clicked(){if let Some(p)=self.project.as_ref(){let i=revert_index;let n=self.docs[i].name.clone();let r=p.revert(&n);if r.is_ok(){self.close(i);let r=self.refresh();self.report(r);}else{self.report(r);}}self.confirm_revert=None;}if ui.button("취소").clicked(){self.confirm_revert=None;}});});}
-self.import_recovery_ui(ctx);
 if self.error.is_some()&&!self.error_visible{diagnostics::event("error","ui_error_dialog");}self.error_visible=self.error.is_some();
-if let Some(e)=self.error.clone(){egui::Window::new("오류 / 안내").collapsible(false).default_width(480.0).show(ctx,|ui|{ui.label(e);if ui.button("확인").clicked(){self.error=None;}});}
+self.dialogs_ui(ctx);
 if !self.active.and_then(|i|self.docs.get(i)).is_some_and(|d|self.event_player.owns(&d.name)){self.event_player.stop();}
 for (index,doc) in self.docs.iter_mut().enumerate(){
     if Some(index)!=self.active{if let Content::Sound{preview,..}=&mut doc.content{preview.stop_playback();}}
@@ -787,6 +640,7 @@ if self.show_diagnostics{
 if self.show_updates{
     egui::Window::new("Packsmith Studio 업데이트").default_width(520.).open(&mut self.show_updates).show(ctx,|ui|self.update_panel.show(ui,&self.cache,self.project.as_ref().map(|p|p.dir.as_path())));
 }
+self.toasts.observe_status(&self.status);self.toasts.show(ctx);
 self.sync_settings();self.settings.prefs.observe_window(ctx);self.settings.tick(ctx);if let Some(smoke)=&mut self.native_smoke{smoke.tick(ctx);}
 }
 fn on_exit(&mut self,gl:Option<&eframe::glow::Context>){self.sync_settings();self.settings.flush();self.event_player.stop();self.state_live.clear();self.item_live.clear();self.live.clear();if let Some(gl)=gl{self.preview.destroy_gpu(gl);self.state_view.destroy_gpu(gl);self.item_view.destroy_gpu(gl);}if let Some(smoke)=&self.native_smoke{smoke.exited();}}

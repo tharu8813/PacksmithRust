@@ -93,7 +93,7 @@ impl Pixel{
     pub(super) fn effects_ui(&mut self,ui:&mut Ui)->bool{
         let mut state=std::mem::take(&mut self.effects);
         let mut changed=false;
-        egui::CollapsingHeader::new("이미지 보정 / 효과").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"이미지 보정 / 효과","✨","이미지 보정 / 효과",false,|ui|{
             let Some(source)=self.effect_source()else{ui.colored_label(Color32::YELLOW,"잘못된 선택 영역");return;};
             ui.weak(format!("활성 레이어 · {} × {} px · {}",source.region.w,source.region.h,if self.selection.region.is_some(){"선택 영역"}else{"전체 영역"}));
             ui.weak("적용 전까지 픽셀 변경 없음 · 레이어 자체 색상 기준 (합성 미리보기 아님)");

@@ -121,7 +121,7 @@ impl Preview{
     pub fn clear(&mut self){*self=Self::default();}
     pub fn show(&mut self,ui:&mut Ui,name:&str,root:&mut Value,source:Option<&RgbaImage>){
         if self.owner.as_deref()!=Some(name){self.clear();self.owner=Some(name.to_owned());}
-        ui.collapsing("GUI 스프라이트 스케일링 편집기",|ui|{
+        crate::ui_kit::section(ui,"GUI 스프라이트 스케일링 편집기","🖥","GUI 스프라이트 스케일링 편집기",false,|ui|{
             let parsed=parse(root);
             if let Err(e)=&parsed{ui.colored_label(Color32::YELLOW,format!("메타데이터 오류: {e:#} · 전체 JSON 속성에서 수정"));self.draft=None;self.texture=None;return;}
             let current=parsed.unwrap();

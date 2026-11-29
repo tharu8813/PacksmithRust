@@ -66,7 +66,7 @@ fn load(path:&Path)->Result<Saved>{
 }
 impl Lab{
     pub(super) fn store_ui(&mut self,ui:&mut Ui,project:&Project,name:&str,im:&RgbaImage){
-        egui::CollapsingHeader::new("프로젝트 재질 설정 저장 / 복원").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"프로젝트 재질 설정 저장 / 복원","📦","프로젝트 재질 설정 저장 / 복원",false,|ui|{
             ui.weak("현재 합성 픽셀과 정확히 일치하는 버전의 두 마스크 및 재질 설정을 프로젝트 전용 폴더에 저장합니다. 리소스팩 ZIP에는 포함되지 않습니다.");
             ui.weak("원본 텍스처도 저장해야 다음 실행에서 같은 버전을 복원할 수 있습니다. 실행 취소 이력과 생성된 PNG는 저장하지 않습니다.");
             ui.checkbox(&mut self.store_overwrite,"기존 동일 버전 설정 덮어쓰기 허용");

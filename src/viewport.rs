@@ -227,7 +227,7 @@ impl Preview{
                 ui.add(egui::Slider::new(&mut self.pbr_light.intensity,0..=300).text("광원 %"));
                 ui.add(egui::Slider::new(&mut self.pbr_light.ambient,0..=100).text("환경광 %"));
             });
-            ui.collapsing("환경 반사 및 추가 재질 효과",|ui|{
+            crate::ui_kit::section(ui,"환경 반사 및 추가 재질 효과","▷","환경 반사 및 추가 재질 효과",false,|ui|{
                 use crate::depth_preview::Environment;
                 let light=&mut self.pbr_light;
                 ui.horizontal_wrapped(|ui|{
@@ -417,7 +417,7 @@ impl Preview{
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
-                ui.collapsing("모델 및 진단",|ui|{
+                crate::ui_kit::section(ui,"모델 및 진단","🔷","모델 및 진단",false,|ui|{
                     egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{
                         for part in &plan.parts{ui.label(format!("{} · X {}° Y {}° · UV lock {}",part.path,part.x,part.y,part.uvlock));}
                         for issue in mesh.issues.iter().chain(&self.prepared.issues){ui.colored_label(Color32::YELLOW,issue);}
@@ -447,7 +447,7 @@ impl Preview{
                     self.viewport_ui(ui,mesh,false,enabled);
                 });
                 if let Some(error)=self.depth.error(){ui.colored_label(Color32::YELLOW,error);}
-                ui.collapsing("모델 및 진단",|ui|{
+                crate::ui_kit::section(ui,"모델 및 진단","🔷","모델 및 진단",false,|ui|{
                     egui::ScrollArea::vertical().max_height(140.).show(ui,|ui|{
                         for path in &plan.paths{ui.label(path);}
                         for issue in mesh.issues.iter().chain(&self.prepared.issues){ui.colored_label(Color32::YELLOW,issue);}
@@ -632,7 +632,7 @@ impl Preview{
                         ui.selectable_value(&mut self.move_axis,Some(axis),label);
                     }
                 });}
-                ui.collapsing("회전 설정",|ui|{
+                crate::ui_kit::section(ui,"회전 설정","▷","회전 설정",false,|ui|{
                     let mut enabled=draft.rotation.is_some();
                     if ui.checkbox(&mut enabled,"요소 회전 사용").changed(){
                         if enabled{draft.enable_rotation();}else{draft.rotation=None;}
@@ -676,7 +676,7 @@ impl Preview{
             self.uv=Draft::new(index,element,preferred).ok();
         }
         let transform_dirty=self.draft.as_ref().is_some_and(|d|!d.command().is_ok_and(|c|c.expected==c.replacement));
-        egui::CollapsingHeader::new("면 / UV 편집기").default_open(true).show(ui,|ui|{
+        crate::ui_kit::section(ui,"면 / UV 편집기","□","면 / UV 편집기",true,|ui|{
             if transform_dirty{ui.weak("변환 초안을 먼저 적용하거나 초기화하세요.");}
             ui.add_enabled_ui(enabled&&!transform_dirty,|ui|{
                 let mut face=self.uv.as_ref().map(|d|d.face.clone()).unwrap_or_else(||preferred.into());

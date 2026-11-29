@@ -888,7 +888,7 @@ impl Preview{
                     ui.checkbox(&mut self.confirm_checkpoint,"수동 복구본 덮어쓰기 허용");
                 });
                 if ui.checkbox(&mut self.auto_checkpoint.enabled,"이 탭 자동 체크포인트 (5초 후, 기존 자동 복구본 교체)").changed(){self.auto_checkpoint.reset();}
-                ui.collapsing("복구본 정리",|ui|{
+                crate::ui_kit::section(ui,"복구본 정리","▷","복구본 정리",false,|ui|{
                     ui.checkbox(&mut self.confirm_delete_checkpoint,"현재 원본에 연결된 복구본 삭제 확인");
                     ui.horizontal_wrapped(|ui|{
                         if ui.add_enabled(self.confirm_delete_checkpoint,egui::Button::new("수동 복구본 삭제")).clicked(){action=Some(RecoveryAction::DeleteManual);}

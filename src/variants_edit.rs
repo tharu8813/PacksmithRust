@@ -142,7 +142,7 @@ pub(crate) fn choice_ui(ui:&mut egui::Ui,c:&mut Value,search:&mut String,entries
 }
 pub fn show(ui:&mut egui::Ui,name:&str,root:&mut Value,entries:&[Entry]){
     if root.get("multipart").is_some(){ui.weak("Multipart 전용 편집기는 개발 예정입니다.");return;}
-    egui::CollapsingHeader::new("Variants 상태 편집기").default_open(true).show(ui,|ui|{
+    crate::ui_kit::section(ui,"Variants 상태 편집기","⬛","Variants 상태 편집기",true,|ui|{
         let map=match variants(root){Ok(m)=>m,Err(e)=>{ui.colored_label(Color32::YELLOW,e.to_string());return;}};
         let id=ui.id().with((name,"variant_draft"));
         let mut draft=ui.ctx().data_mut(|d|d.get_temp::<Draft>(id));

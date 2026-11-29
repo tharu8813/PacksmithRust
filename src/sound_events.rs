@@ -167,7 +167,7 @@ pub fn show(ui:&mut Ui,file:&str,value:&mut Value,entries:&[Entry],go:&mut Optio
     let mut rename=None;let mut remove=false;
     ui.push_id(&selected,|ui|{
         ui.separator();ui.heading(format!("{ns}:{selected}"));
-        ui.collapsing("이벤트 이름 변경 / 삭제",|ui|{
+        crate::ui_kit::section(ui,"이벤트 이름 변경 / 삭제","▷","이벤트 이름 변경 / 삭제",false,|ui|{
             ui.weak("다른 이벤트나 게임 코드의 참조는 자동 변경하지 않습니다.");
             let name=text_temp(ui,"rename",&selected);
             if ui.add_enabled(valid_path(&name)&&!root.contains_key(&name),egui::Button::new("이름 변경")).clicked(){rename=Some(name);}

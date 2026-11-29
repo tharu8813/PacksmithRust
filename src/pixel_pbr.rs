@@ -92,7 +92,7 @@ impl Pixel{
         let grid=layout.as_ref().ok().copied().flatten();
         let valid=layout.is_ok();
         let publish_meta=if grid.is_some()&&meta.is_none(){s.local_meta.as_ref().and_then(|r|r.as_ref().ok()).and_then(|v|v.as_ref()).cloned()}else{None};
-        egui::CollapsingHeader::new("PBR 텍스처 생성 (기본 맵)").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"PBR 텍스처 생성 (기본 맵)","◆","PBR 텍스처 생성 (기본 맵)",false,|ui|{
             let s=&mut self.pbr;
             let before=s.params;
             ui.horizontal_wrapped(|ui|{

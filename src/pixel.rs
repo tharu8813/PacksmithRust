@@ -1,4 +1,5 @@
-use eframe::egui::{self,Color32,TextureHandle,TextureOptions,Vec2,Ui};
+use eframe::egui::{self,Color32,RichText,TextureHandle,TextureOptions,Vec2,Ui};
+use crate::ui_kit::{self,Action};
 use image::{Rgba,RgbaImage};
 use std::{collections::VecDeque,sync::Arc};
 #[path="layer_store.rs"]
@@ -95,13 +96,13 @@ fn trim(history:&mut Vec<Stack>){
 #[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick,Select,Move,Line,Rectangle,RectangleFilled,Ellipse,EllipseFilled}
 pub struct Pixel{
     pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
-    tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,
+    tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,hover:Option<(u32,u32)>,
     undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,filters:pixel_filters::Filters,quantize:pixel_quantize::Quantize,sheet:pixel_sheet::Sheet,structural_history:pixel_sheet_structure::History,batch:pixel_sheet_structure::BatchControl,pbr:pixel_pbr::Pbr,gui_atlas:pixel_gui_atlas::Atlas,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default(),pbr:Default::default(),gui_atlas:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,hover:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default(),pbr:Default::default(),gui_atlas:Default::default()}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;self.pbr.invalidate();}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -122,7 +123,7 @@ impl Pixel{
     }
     fn layer_ui(&mut self,ui:&mut Ui)->bool{
         let mut changed=false;
-        egui::CollapsingHeader::new("레이어").default_open(true).show(ui,|ui|{
+        ui_kit::section(ui,"pixel_layers","☰","레이어",true,|ui|{
             ui.weak("위쪽 레이어가 앞에 표시됩니다. 저장하면 합성 PNG와 프로젝트 전용 레이어 데이터가 함께 저장됩니다.");
             let active=self.stack.active;
             egui::ScrollArea::vertical().id_salt("pixel_layer_list").max_height(144.).show(ui,|ui|{
@@ -205,27 +206,64 @@ impl Pixel{
         }
         self.width=nw;self.height=nh;self.last=None;self.selection.clear();true
     }
+    /// Whole editor in one column (kept for callers without a side panel).
+    #[allow(dead_code)]
     pub fn ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette,project:&crate::core::Project)->bool{
+        let mut changed=self.toolbar_ui(ui);
+        changed|=self.panels_ui(ui,clipboard,palette,project);
+        changed|=self.canvas_ui(ui,clipboard,palette);
+        changed
+    }
+    /// Tool palette, colour, zoom, history and canvas-wide operations.
+    pub fn toolbar_ui(&mut self,ui:&mut Ui)->bool{
         let mut changed=false;
-        ui.horizontal_wrapped(|ui|{
-            for(tool,name)in[(Tool::Pen,"연필"),(Tool::Eraser,"지우개"),(Tool::Fill,"채우기"),(Tool::Pick,"스포이드"),(Tool::Select,"영역 선택"),(Tool::Move,"영역 이동")]{
-                if ui.selectable_value(&mut self.tool,tool,name).changed(){self.last=None;self.selection.cancel_gesture();self.shape=None;}
-            }
-            ui.separator();ui.color_edit_button_srgba_unmultiplied(&mut self.color);
-            ui.add(egui::Slider::new(&mut self.brush,1..=16).text("브러시"));
-            ui.add(egui::Slider::new(&mut self.zoom,0.25..=40.).logarithmic(true).text("배율"));ui.checkbox(&mut self.grid,"격자");
+        ui_kit::toolbar_frame().show(ui,|ui|{
+            ui.horizontal_wrapped(|ui|{
+                ui.spacing_mut().item_spacing.x=3.0;
+                let tools=[(Tool::Pen,"✏","연필 (B)"),(Tool::Eraser,"⬜","지우개 (E)"),(Tool::Fill,"💦","채우기 (G)"),(Tool::Pick,"💧","스포이드 (I)"),(Tool::Select,"🔲","영역 선택 (M)"),(Tool::Move,"✋","영역 이동 (V)")];
+                for (tool,icon,name) in tools{
+                    if ui_kit::tool_button(ui,icon,name,self.tool==tool).clicked()&&self.tool!=tool{self.tool=tool;self.last=None;self.selection.cancel_gesture();self.shape=None;}
+                }
+                ui_kit::divider(ui);
+                let shapes=[(Tool::Line,"📏","직선 (L)"),(Tool::Rectangle,"□","사각형 (R)"),(Tool::RectangleFilled,"■","채운 사각형"),(Tool::Ellipse,"○","타원 (O)"),(Tool::EllipseFilled,"●","채운 타원")];
+                for (tool,icon,name) in shapes{
+                    if ui_kit::tool_button(ui,icon,name,self.tool==tool).clicked()&&self.tool!=tool{self.tool=tool;self.shape=None;self.last=None;self.selection.cancel_gesture();}
+                }
+                ui_kit::divider(ui);
+                ui.color_edit_button_srgba_unmultiplied(&mut self.color).on_hover_text("그리기 색상");
+                ui.add(egui::DragValue::new(&mut self.brush).range(1..=16).prefix("브러시 ").suffix(" px"));
+                if pixel_shapes::is_shape(self.tool)&&matches!(self.tool,Tool::Line|Tool::Rectangle|Tool::Ellipse){
+                    ui.add(egui::DragValue::new(&mut self.outline_width).range(1..=16).prefix("윤곽 ").suffix(" px"));
+                }
+                ui_kit::divider(ui);
+                if ui.add_enabled(!self.undo.is_empty(),Action::ghost("").icon("⟲").small()).on_hover_text("실행 취소 (Ctrl+Z)").clicked(){changed|=self.restore(false);}
+                if ui.add_enabled(!self.redo.is_empty(),Action::ghost("").icon("⟳").small()).on_hover_text("다시 실행 (Ctrl+Y)").clicked(){changed|=self.restore(true);}
+                ui_kit::divider(ui);
+                if ui.add(Action::ghost("").icon("−").small()).on_hover_text("축소").clicked(){self.zoom=(self.zoom/1.25).max(0.25);}
+                ui.add(egui::DragValue::new(&mut self.zoom).range(0.25..=40.).speed(0.1).fixed_decimals(1).suffix("×")).on_hover_text("배율");
+                if ui.add(Action::ghost("").icon("✚").small()).on_hover_text("확대").clicked(){self.zoom=(self.zoom*1.25).min(40.);}
+                ui.toggle_value(&mut self.grid,"# 격자").on_hover_text("픽셀 격자 표시 (6× 이상)");
+            });
+            if pixel_shapes::is_shape(self.tool){ui.label(RichText::new("Shift 비율/각도 고정 · 드래그 후 적용 · Esc 취소").size(11.).color(ui_kit::MUTED));}
         });
-        self.shape_toolbar(ui);
-        ui.collapsing("캔버스 단축키",|ui|{ui.weak("캔버스를 클릭한 뒤 사용 · B 연필 / E 지우개 / G 채우기 / I 스포이드 / M 선택 / V 이동 / L 직선 / R 사각형 / O 타원 · Ctrl+A/C/X/V/Z/Y/D · Delete · Esc");});
-        ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(!self.undo.is_empty(),egui::Button::new("실행 취소")).clicked(){changed|=self.restore(false);}
-            if ui.add_enabled(!self.redo.is_empty(),egui::Button::new("다시 실행")).clicked(){changed|=self.restore(true);}
+        if changed{self.changed();}
+        changed
+    }
+    /// Inspector panels: canvas operations, layers, selection, palette and filters.
+    pub fn panels_ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette,project:&crate::core::Project)->bool{
+        let mut changed=false;
+        ui_kit::section(ui,"pixel_canvas_ops","▣","캔버스",false,|ui|{
             let unlocked=!self.stack.layers.iter().any(|l|l.locked);
-            for (op,label) in [(1,"전체 90° 회전"),(2,"전체 좌우 반전"),(3,"전체 상하 반전")]{
-                if ui.add_enabled(unlocked,egui::Button::new(label)).clicked(){changed|=self.canvas_transform(op);}
-            }
-            ui.label("캔버스 크기");ui.add(egui::DragValue::new(&mut self.width).range(1..=4096));ui.add(egui::DragValue::new(&mut self.height).range(1..=4096));
-            if ui.add_enabled(unlocked&&Stack::allowed(self.width,self.height,self.stack.layers.len()),egui::Button::new("전체 리사이즈")).clicked(){changed|=self.canvas_transform(4);}
+            ui.horizontal_wrapped(|ui|{
+                for (op,icon,label) in [(1,"↻","90° 회전"),(2,"↔","좌우 반전"),(3,"↕","상하 반전")]{
+                    if ui.add_enabled(unlocked,Action::secondary(label).icon(icon).small()).clicked(){changed|=self.canvas_transform(op);}
+                }
+            });
+            ui.horizontal(|ui|{
+                ui.label(RichText::new("크기").color(ui_kit::MUTED));ui.add(egui::DragValue::new(&mut self.width).range(1..=4096));ui.label("×");ui.add(egui::DragValue::new(&mut self.height).range(1..=4096));
+                if ui.add_enabled(unlocked&&Stack::allowed(self.width,self.height,self.stack.layers.len()),Action::secondary("리사이즈").small()).clicked(){changed|=self.canvas_transform(4);}
+            });
+            ui.label(RichText::new("캔버스를 클릭한 뒤 사용 · B 연필 / E 지우개 / G 채우기 / I 스포이드 / M 선택 / V 이동 / L 직선 / R 사각형 / O 타원 · Ctrl+A/C/X/V/Z/Y/D · Delete · Esc").size(11.).color(ui_kit::FAINT));
         });
         changed|=self.layer_ui(ui);
         changed|=self.selection_ui(ui,clipboard);
@@ -234,24 +272,30 @@ impl Pixel{
         if self.effects_ui(ui){self.changed();changed=true;}
         if self.filters_ui(ui){self.changed();changed=true;}
         if self.quantize_ui(ui,palette){self.changed();changed=true;}
-        ui.label(format!("{} × {} px · RGBA · 레이어 {}개",self.image.width(),self.image.height(),self.stack.layers.len()));
+        changed
+    }
+    /// Drawing canvas with a status line.
+    pub fn canvas_ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette)->bool{
+        let changed=false;
+        ui.horizontal(|ui|{ui_kit::pill(ui,&format!("{} × {} px",self.image.width(),self.image.height()),ui_kit::INFO);ui_kit::pill(ui,&format!("레이어 {}개",self.stack.layers.len()),ui_kit::VIOLET);ui_kit::pill(ui,&format!("{:.1}×",self.zoom),ui_kit::MUTED);if let Some(p)=self.hover{ui_kit::pill(ui,&format!("x {} · y {}",p.0,p.1),ui_kit::ACCENT);}});
         if self.refresh{
             let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
             if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ui.ctx().load_texture("pixel-editor",im,TextureOptions::NEAREST));}self.refresh=false;
         }
         let size=Vec2::new(self.image.width()as f32*self.zoom,self.image.height()as f32*self.zoom);
         let mut stroke_changed=false;
-        egui::ScrollArea::both().id_salt("canvas").show(ui,|ui|{
-            let(rect,r)=ui.allocate_exact_size(size,egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
+        egui::ScrollArea::both().id_salt("canvas").auto_shrink([false,false]).show(ui,|ui|{
+            let avail=ui.available_size();let(outer,_)=ui.allocate_exact_size(Vec2::new(size.x.max(avail.x),size.y.max(avail.y)),egui::Sense::hover());
+            let rect=egui::Rect::from_min_size(outer.min+((outer.size()-size)/2.).max(Vec2::ZERO).floor(),size);let r=ui.interact(rect,ui.id().with("pixel_canvas"),egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
             if ui.is_enabled()&&(r.clicked_by(egui::PointerButton::Primary)||r.is_pointer_button_down_on()&&ui.input(|i|i.pointer.primary_pressed())){r.request_focus();}
             if self.canvas_shortcuts(ui,&r,clipboard){stroke_changed=true;ui.ctx().request_repaint();return;}
             let selection_tool=matches!(self.tool,Tool::Select|Tool::Move);
             if selection_tool{stroke_changed|=self.selection_canvas(ui,rect,&r);self.last=None;}
             self.update_move_preview(ui);
-            painter.rect_filled(rect,0.,Color32::from_gray(75));let step=(self.zoom*2.).max(8.);
+            painter.add(egui::epaint::Shadow{offset:[0,6],blur:18,spread:0,color:Color32::from_black_alpha(120)}.as_shape(rect,0));painter.rect_filled(rect,0.,Color32::from_gray(58));let step=(self.zoom*2.).max(8.);
             let cols=(rect.width()/step).ceil()as usize;let rows=(rect.height()/step).ceil()as usize;
             if cols.saturating_mul(rows)<30000{for y in 0..rows{for x in 0..cols{if (x+y)%2==0{
-                let p=rect.min+Vec2::new(x as f32*step,y as f32*step);painter.rect_filled(egui::Rect::from_min_size(p,Vec2::splat(step)).intersect(rect),0.,Color32::from_gray(125));
+                let p=rect.min+Vec2::new(x as f32*step,y as f32*step);painter.rect_filled(egui::Rect::from_min_size(p,Vec2::splat(step)).intersect(rect),0.,Color32::from_gray(84));
             }}}}
             if let Some(t)=self.selection.move_texture().or(self.tex.as_ref()){painter.image(t.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);}
             if self.grid&&self.zoom>=6.&&self.image.width()+self.image.height()<1500{
@@ -276,6 +320,7 @@ impl Pixel{
                 }
                 self.last=Some((x,y));ui.ctx().request_repaint();
             }else{self.last=None;}
+            self.hover=r.hover_pos().filter(|p|rect.contains(*p)).map(|p|((((p.x-rect.left())/self.zoom)as u32).min(self.image.width().saturating_sub(1)),(((p.y-rect.top())/self.zoom)as u32).min(self.image.height().saturating_sub(1))));
             self.selection.paint(ui,rect,self.zoom);
             if self.selection.preview_limited(){painter.text(rect.intersect(ui.clip_rect()).left_top()+Vec2::new(8.,8.),egui::Align2::LEFT_TOP,"대형 이미지 · 윤곽 미리보기",egui::FontId::proportional(13.),Color32::YELLOW);}
         });

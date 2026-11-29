@@ -92,7 +92,7 @@ impl Lab{
         Maps::new(im,normal,spec,grid)
     }
     pub(super) fn material_preview_ui(&mut self,ui:&mut Ui,im:&RgbaImage,grid:FrameSize,valid:bool){
-        egui::CollapsingHeader::new("LabPBR 재질 구체 미리보기 (실험)").default_open(false).show(ui,|ui|{
+        crate::ui_kit::section(ui,"LabPBR 재질 구체 미리보기 (실험)","●","LabPBR 재질 구체 미리보기 (실험)",false,|ui|{
             let(w,h)=im.dimensions();
             let allowed=valid&&w>0&&h>0&&w as u64*h as u64<=MAX_PIXELS;
             ui.weak("현재 편집 설정으로 두 맵을 생성합니다. CPU 구체 렌더링 · 실제 게임 셰이더와 다를 수 있습니다.");

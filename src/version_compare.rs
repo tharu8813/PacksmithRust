@@ -236,7 +236,7 @@ impl Panel{
         // report has been invalidated by an edit. Never reuse stale export data.
         if self.game_review.is_some(){
             let mut forget=false;
-            ui.collapsing("수동 게임 호환성 검토 · 마지막 테스트 환경",|ui|{
+            crate::ui_kit::section(ui,"수동 게임 호환성 검토 · 마지막 테스트 환경","▷","수동 게임 호환성 검토 · 마지막 테스트 환경",false,|ui|{
                 ui.weak("현재 프로젝트 세션에서 생성한 마지막 테스트 환경입니다. 새 테스트 환경 생성 성공 시 교체됩니다.");
                 if let Some(session)=&mut self.game_review{
                     if session.stale{ui.colored_label(Color32::YELLOW,"프로젝트 갱신 이후의 이전 테스트 기록 · 수정 내용은 테스트 팩에 반영되지 않았습니다. 새 비교/테스트가 필요합니다.");}
@@ -271,7 +271,7 @@ impl Panel{
         if let Some(path)=ui.collapsing("통합 마이그레이션 사전 검사",|ui|self.preflight_view.show(ui,&r.preflight)).body_returned.flatten(){
             self.search=path;self.page=0;self.filter=None;self.renames_only=false;self.modified_only=false;
         }
-        ui.collapsing("통합 변환 결과 내보내기 / 새 프로젝트",|ui|{
+        crate::ui_kit::section(ui,"통합 변환 결과 내보내기 / 새 프로젝트","▷","통합 변환 결과 내보내기 / 새 프로젝트",false,|ui|{
             ui.weak("선택된 변환안만 적용하고 나머지 저장 파일은 유지합니다. 제거된 경로/수동 검토 항목도 보존합니다. 미저장 탭, 편집기 전용 데이터, 게임 호환성 검증은 포함하지 않습니다.");
             if ui.add_enabled(!WORKER.load(Ordering::Acquire)&&self.preflight_view.export_ready(&r.preflight),egui::Button::new("검토 항목 유지 · 새 ZIP 생성")).clicked(){
                 if let Some(path)=rfd::FileDialog::new().set_file_name("migration-review.zip").add_filter("ZIP",&["zip"]).save_file(){
@@ -335,7 +335,7 @@ impl Panel{
                 ui.label(format!("텍스처 별칭 검사 모델 {}개 · 미정의 {}건 · 순환 {}건 · 불완전 {}개",a.alias_contexts,a.alias_missing,a.alias_cycles,a.alias_incomplete));
                 ui.weak("미정의 별칭은 부모 템플릿의 의도된 키일 수 있습니다. 실제 사용 모델에서 확인하세요.");
                 if a.missing+a.invalid+a.skipped+a.truncated+a.vanilla_unreadable+a.deferred+a.parent_cycles+a.alias_missing+a.alias_cycles+a.alias_incomplete>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
-                ui.collapsing("마지막 생성물 참조 검사 상세",|ui|{
+                crate::ui_kit::section(ui,"마지막 생성물 참조 검사 상세","🔗","마지막 생성물 참조 검사 상세",false,|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
                     if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
                 });
@@ -344,7 +344,7 @@ impl Panel{
                 ui.label(format!("사운드 누락 {}건 · 잘못된 항목 {}개 · 순환 연결 {}건 · 불완전 {}건",sound.missing,sound.invalid,sound.cycles,sound.incomplete));
                 ui.weak("팩 이벤트 및 연결된 대상 바닐라 이벤트 기준 · 다른 팩/게임 재생/OGG 디코딩 미검증");
                 if sound.missing+sound.invalid+sound.cycles+sound.incomplete>0{ui.colored_label(Color32::YELLOW,"사운드 수동 검토 필요");}
-                ui.collapsing("마지막 생성물 사운드 검사 상세",|ui|{
+                crate::ui_kit::section(ui,"마지막 생성물 사운드 검사 상세","🔊","마지막 생성물 사운드 검사 상세",false,|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-sound-audit").max_height(220.).show(ui,|ui|{for issue in &sound.issues{ui.weak(issue);}});
                     if sound.omitted>0{ui.weak(format!("추가 사운드 진단 {}개 생략",sound.omitted));}
                 });
@@ -353,7 +353,7 @@ impl Panel{
                 ui.label(format!("셰이더 누락 {}건 · 잘못된 참조 {}건 · 순환 연결 {}건 · 불완전 {}건",shader.missing,shader.invalid,shader.cycles,shader.incomplete));
                 ui.weak("기존 편집기 경로 규칙과 레거시 단계 ID 기준 · 조건부 import/버전별 파이프라인/GLSL 컴파일 미검증");
                 if shader.missing+shader.invalid+shader.cycles+shader.incomplete>0{ui.colored_label(Color32::YELLOW,"셰이더 수동 검토 필요");}
-                ui.collapsing("마지막 생성물 셰이더 검사 상세",|ui|{
+                crate::ui_kit::section(ui,"마지막 생성물 셰이더 검사 상세","✔","마지막 생성물 셰이더 검사 상세",false,|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-shader-audit").max_height(220.).show(ui,|ui|{for issue in &shader.issues{ui.weak(issue);}});
                     if shader.omitted>0{ui.weak(format!("추가 셰이더 진단 {}개 생략",shader.omitted));}
                 });
