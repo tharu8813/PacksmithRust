@@ -418,8 +418,11 @@ impl Project {
             if link_like(&m){bail!("Linked pack path is not supported");}
             if m.is_dir(){continue;}
             if !m.is_file(){bail!("Non-regular pack entry");}
-            let n=e.path().strip_prefix(&base)?.to_str().context("Non-UTF8 pack path")?.replace('\\',"/");
-            safe_path(&n)?;names.insert(n);
+            let relative=e.path().strip_prefix(&base)?.to_str().context("Non-UTF8 pack path")?;
+            #[cfg(not(windows))]
+            if relative.contains('\\'){bail!("Backslash in pack filename");}
+            let n=relative.replace('\\',"/");
+            safe_path(&n)?;if !names.insert(n){bail!("Duplicate pack path");}
             if names.len()>200_000{bail!("Pack path limit");}
         }
         Ok(names)
