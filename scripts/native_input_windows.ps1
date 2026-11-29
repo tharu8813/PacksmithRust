@@ -18,6 +18,9 @@ public static class PacksmithSmokeInput {
     [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint Type; public UNION Data; }
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetKeyboardLayout(uint thread);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern short VkKeyScanEx(char ch, IntPtr layout);
+    [DllImport("user32.dll")] public static extern short GetKeyState(int vk);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hwnd, ref POINT point);
@@ -36,8 +39,13 @@ public static class PacksmithSmokeInput {
     public static void Key(ushort vk,bool up) {
         var i=new INPUT(); i.Type=1; i.Data.Key.Vk=vk; i.Data.Key.Flags=(up?2u:0u)|(vk==0x23?1u:0u); Send(i);
     }
-    public static void Character(char c,bool up) {
-        var i=new INPUT(); i.Type=1; i.Data.Key.Scan=c; i.Data.Key.Flags=4u|(up?2u:0u); Send(i);
+    public static int KeyForCharacter(char c, IntPtr layout) {
+        short mapped=VkKeyScanEx(c,layout);
+        if (mapped==-1 || (mapped & 0xFE00)!=0)
+            throw new InvalidOperationException("Fixture character requires unsupported keyboard mapping");
+        int result=mapped;
+        if (char.IsLetter(c) && (GetKeyState(0x14)&1)!=0) result^=0x100;
+        return result;
     }
 }
 '@
@@ -70,11 +78,33 @@ public static class PacksmithSmokeInput {
         } finally { [PacksmithSmokeInput]::Key(0x11,$true) }
     }
     function Send-Text([string]$Text) {
+        [uint32]$owner = 0
+        $thread = [PacksmithSmokeInput]::GetWindowThreadProcessId($window,[ref]$owner)
+        if ($thread -eq 0 -or $owner -ne $Process.Id) { throw "Keyboard layout target unavailable" }
+        $layout = [PacksmithSmokeInput]::GetKeyboardLayout($thread)
+        # Use ordinary layout-mapped virtual keys instead of VK_PACKET
+        # Unicode injection; winit text handling may differ on Windows.
         foreach ($char in $Text.ToCharArray()) {
             Assert-Focus
-            [PacksmithSmokeInput]::Character($char,$false)
-            try { Start-Sleep -Milliseconds 30 } finally { [PacksmithSmokeInput]::Character($char,$true) }
+            $mapped = [PacksmithSmokeInput]::KeyForCharacter($char,$layout)
+            $shift = ($mapped -band 0x100) -ne 0
+            if ($shift) { [PacksmithSmokeInput]::Key(0x10,$false) }
+            try { Send-Key ([uint16]($mapped -band 0xff)) }
+            finally { if ($shift) { [PacksmithSmokeInput]::Key(0x10,$true) } }
+            Start-Sleep -Milliseconds 40
         }
+    }
+    function Wait-TextFocus([int]$Step) {
+        $ack = Join-Path $InputDirectory "focus-$Step.txt"
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
+            Assert-Focus
+            if ($wait.Elapsed.TotalSeconds -gt 4) { throw "Text widget focus not acknowledged at input step $Step" }
+            Start-Sleep -Milliseconds 50
+        }
+        Assert-Focus
+        if ((Get-Item -LiteralPath $ack).Length -ne 7 -or (Get-Content -LiteralPath $ack -Raw) -cne "focused") { throw "Invalid widget focus acknowledgment" }
+        Write-Host "Text widget focus acknowledged at step $Step"
     }
     $previousDpi = [PacksmithSmokeInput]::SetThreadDpiAwarenessContext([IntPtr](-4))
     if ($previousDpi -eq [IntPtr]::Zero) { throw "Could not set per-monitor DPI context" }
@@ -119,8 +149,8 @@ public static class PacksmithSmokeInput {
                 Start-Sleep -Milliseconds 150
             }
             switch ($action) {
-                "search" { Send-Text "test.fsh" }
-                "edit" { Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
+                "search" { Wait-TextFocus $step; Send-Text "test.fsh" }
+                "edit" { Wait-TextFocus $step; Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
                 "save" { Send-Chord 0x53 }
             }
         }
