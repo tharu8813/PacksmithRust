@@ -244,7 +244,7 @@ impl ReferenceAudit{
     }
     // Pack JSON has already been inspected from its exact final bytes. Never fall
     // back to vanilla when an override was invalid or skipped.
-    fn follow_vanilla(&mut self,pack:&BTreeSet<String>,known:&BTreeSet<String>,cancel:&AtomicBool,mut load:impl FnMut(&str)->Result<Vec<u8>>)->Result<()>{
+    fn follow_vanilla(&mut self,pack:&BTreeSet<String>,known:&BTreeSet<String>,cancel:&AtomicBool,mut load:impl FnMut(&str,usize)->Result<Vec<u8>>)->Result<()>{
         let mut seen=BTreeSet::new();
         while let Some(name)=self.pending.pop_first(){
             if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
@@ -254,7 +254,8 @@ impl ReferenceAudit{
                 self.pending.clear();break;
             }
             seen.insert(name.clone());
-            match load(&name){
+            let limit=AUDIT_FILE_LIMIT.min(AUDIT_BYTE_LIMIT-self.read);
+            match load(&name,limit){
                 Ok(bytes)=>{self.vanilla_checked+=1;self.inspect(&name,&bytes,known,cancel)?;}
                 Err(e)=>{self.vanilla_unreadable+=1;self.note(format!("{name}: 대상 바닐라 로컬 JSON 읽기 실패 · {e:#}"));}
             }
@@ -337,13 +338,13 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         }
         zip.finish()?;
     }
-    audit.follow_vanilla(&pack_paths,&known,cancel,|name|{
+    audit.follow_vanilla(&pack_paths,&known,cancel,|name,limit|{
         let path=vanilla.local(name).context("Offline target resource unavailable")?;
         let file=std::fs::File::open(path)?;
         let meta=file.metadata()?;
-        if !meta.is_file()||meta.len()>AUDIT_FILE_LIMIT as u64{bail!("Target JSON file limit");}
-        let mut bytes=Vec::new();file.take(AUDIT_FILE_LIMIT as u64+1).read_to_end(&mut bytes)?;
-        if bytes.len()>AUDIT_FILE_LIMIT{bail!("Target JSON read limit");}
+        if !meta.is_file()||meta.len()>limit as u64{bail!("Target JSON file limit");}
+        let mut bytes=Vec::new();file.take(limit as u64+1).read_to_end(&mut bytes)?;
+        if bytes.len()>limit{bail!("Target JSON read limit");}
         Ok(bytes)
     })?;
     audit.check_parent_cycles(cancel)?;
@@ -601,7 +602,8 @@ mod tests{
         let pack=set(&[a,c]);let known=set(&[a,b,c]);let flag=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
         audit.inspect(a,br#"{"parent":"block/b"}"#,&known,&flag).unwrap();
         audit.inspect(c,br#"{"overrides":[{"model":"block/c"}]}"#,&known,&flag).unwrap();
-        audit.follow_vanilla(&pack,&known,&flag,|name|{
+        audit.follow_vanilla(&pack,&known,&flag,|name,limit|{
+            assert_eq!(limit,AUDIT_FILE_LIMIT);
             assert_eq!(name,b);
             Ok(br#"{"parent":"block/a","textures":{"a":"block/missing"}}"#.to_vec())
         }).unwrap();
@@ -620,7 +622,7 @@ mod tests{
         let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";
         let flag=AtomicBool::new(false);let known=set(&[a,b]);let mut audit=ReferenceAudit::default();
         audit.inspect(a,br#"{"parent":"block/b"}"#,&known,&flag).unwrap();
-        audit.follow_vanilla(&set(&[a]),&known,&flag,|_|bail!("not cached")).unwrap();
+        audit.follow_vanilla(&set(&[a]),&known,&flag,|_,_|bail!("not cached")).unwrap();
         assert_eq!(audit.vanilla_unreadable,1);
         flag.store(true,Ordering::Relaxed);assert!(audit.check_parent_cycles(&flag).is_err());
     }
