@@ -156,7 +156,7 @@ public static class PacksmithSmokeInput {
         [void][PacksmithSmokeInput]::SetForegroundWindow($window)
         Start-Sleep -Milliseconds 200
         Assert-Focus
-        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click","click","keyboard-tab","next-tab","previous-tab","click","click","close-tab","click","save","close-tab")
+        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click","click","keyboard-tab","next-tab","previous-tab","click","click","close-tab","click","save","close-tab","click","click","close-tab","click","click","close-tab")
         for ($step=0; $step -lt $expected.Count; $step++) {
             $path = Join-Path $InputDirectory "step-$step.json"
             while (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
