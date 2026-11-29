@@ -12,5 +12,5 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-cargo run --release
+cargo run --release --locked
 if errorlevel 1 pause

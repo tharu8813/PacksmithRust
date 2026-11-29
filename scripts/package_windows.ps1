@@ -36,6 +36,36 @@ try {
     }
 } finally { $stream.Dispose() }
 
+# The filtered Cargo graph is an inventory, not a definitive runtime SBOM
+# or proof of compliance. It may include development and build dependencies.
+$target = switch ($arch) {
+    "x64" { "x86_64-pc-windows-msvc" }
+    "arm64" { "aarch64-pc-windows-msvc" }
+    "x86" { "i686-pc-windows-msvc" }
+}
+$rawGraph = cargo metadata --locked --format-version 1 --filter-platform $target
+if ($LASTEXITCODE -ne 0) { throw "Locked dependency inventory failed" }
+$graph = ($rawGraph -join "`n") | ConvertFrom-Json
+if ($null -eq $graph.resolve -or $null -eq $graph.resolve.nodes) { throw "Missing Cargo resolution graph" }
+$ids = @{}
+foreach ($node in $graph.resolve.nodes) { $ids[$node.id] = $true }
+$dependencies = @(
+    $graph.packages | Where-Object { $ids.ContainsKey($_.id) -and $_.id -ne $graph.resolve.root } |
+        Sort-Object name, version, source | ForEach-Object {
+            [ordered]@{
+                name = $_.name
+                version = $_.version
+                source_kind = if ($_.source -like "registry+*") { "registry" } elseif ($_.source -like "git+*") { "git" } elseif ($null -eq $_.source) { "local" } else { "other" }
+                declared_license = $_.license
+                has_declared_license_file = -not [string]::IsNullOrWhiteSpace($_.license_file)
+                repository = $_.repository
+            }
+        }
+)
+if ($dependencies.Count -eq 0) { throw "Empty dependency inventory" }
+$missing = @($dependencies | Where-Object { [string]::IsNullOrWhiteSpace($_.declared_license) }).Count
+$lockHash = (Get-FileHash -LiteralPath "Cargo.lock" -Algorithm SHA256).Hash.ToLowerInvariant()
+
 $dist = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $base = "PacksmithStudio-$version-windows-$arch"
 $stage = Join-Path $dist (".package-" + [Guid]::NewGuid().ToString("N"))
@@ -45,6 +75,19 @@ try {
     New-Item -ItemType Directory -Path $payload | Out-Null
     $copy = Join-Path $payload "PacksmithStudio.exe"
     Copy-Item -LiteralPath $exe.FullName -Destination $copy
+    Copy-Item -LiteralPath "Cargo.lock" -Destination (Join-Path $payload "Cargo.lock")
+    $inventory = [ordered]@{
+        schema_version = 1
+        scope = "cargo_resolved_target_graph_including_build_and_dev_dependencies_not_runtime_sbom"
+        target = $target
+        cargo_lock_sha256 = $lockHash
+        dependency_count = $dependencies.Count
+        missing_declared_license_count = $missing
+        dependencies = $dependencies
+        license_review = "pending_manual_review_not_complete_notices"
+    }
+    $inventoryPath = Join-Path $payload "dependency-inventory.json"
+    $inventory | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $inventoryPath -Encoding UTF8
     $manifest = [ordered]@{
         schema_version = 1
         product = "Packsmith Studio"
@@ -53,6 +96,13 @@ try {
         architecture = $arch
         channel = "source-preview"
         signature = "not_verified_by_packager"
+        dependency_inventory = [ordered]@{
+            name = "dependency-inventory.json"
+            sha256 = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            cargo_lock_sha256 = $lockHash
+            count = $dependencies.Count
+            missing_declared_license_count = $missing
+        }
         executable = [ordered]@{
             name = "PacksmithStudio.exe"
             bytes = (Get-Item -LiteralPath $copy).Length
@@ -66,6 +116,8 @@ Extract this ZIP before launching PacksmithStudio.exe.
 Requires a compatible Windows system and OpenGL graphics driver.
 Minecraft Java Edition assets are prepared separately inside the editor.
 This preview is not a signed installer or a verified public release.
+Cargo.lock and dependency-inventory.json record the resolved dependency graph and declared licenses.
+This inventory is not a complete set of third-party notices, license texts, or legal clearance.
 See the repository README and docs/ROADMAP.md for verification status.
 "@ | Set-Content -LiteralPath (Join-Path $payload "README.txt") -Encoding UTF8
     $zip = Join-Path $stage "$base.zip"
@@ -77,10 +129,17 @@ See the repository README and docs/ROADMAP.md for verification status.
     if ((Get-FileHash -LiteralPath $extracted -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.executable.sha256) {
         throw "ZIP executable readback mismatch"
     }
-    foreach ($name in @("manifest.json", "README.txt")) {
+    foreach ($name in @("manifest.json", "README.txt", "Cargo.lock", "dependency-inventory.json")) {
         if ((Get-FileHash -LiteralPath (Join-Path $payload $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $check $name)).Hash) {
             throw "ZIP metadata readback mismatch: $name"
         }
+    }
+    $verifiedInventory = Get-Content -LiteralPath (Join-Path $check "dependency-inventory.json") -Raw | ConvertFrom-Json
+    if ($verifiedInventory.dependency_count -ne $dependencies.Count -or @($verifiedInventory.dependencies).Count -ne $dependencies.Count) {
+        throw "Inventory count mismatch"
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $check "Cargo.lock") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $lockHash) {
+        throw "Lockfile readback mismatch"
     }
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     $checksum = Join-Path $stage "$base.zip.sha256"

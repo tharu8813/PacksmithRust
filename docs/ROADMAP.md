@@ -136,11 +136,11 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict resolution, safe publication and pack comparison.
 
 ## R4 - Distribution
-- Source implemented (CI pending): Cargo-derived app version, original procedural window and PE icon, Windows MSVC VERSIONINFO resources without new dependencies, preview ZIP packaging with PE architecture, executable version validation, SHA-256 manifest and archive readback/checksum. Local build and CI packaging integrated. No signed installer/public release yet.
-- CI #486 failed before compilation: the checked-in Cargo.lock predates lewton/rodio/vorbis_rs; previous successful CI resolved 40 additional packages. Temporarily resolve once with cargo check, upload the actual resolved lock and log its diff, then use --locked for tests, release and package metadata. Restore fully locked CI after committing the generated lock. No dependency version edits in this fix.
-- Planned: dependency/license review and notices (no root LICENSE observed), installer and signing, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, update system, physical Windows GUI verification.
+- Merged (PR #115, CI #492 passed, 461 tests and preview packaging): Cargo-derived app version, original procedural window and PE icon, Windows MSVC VERSIONINFO resources without new dependencies, preview ZIP packaging with PE architecture, executable version validation, SHA-256 manifest and archive readback/checksum. Local build and CI packaging integrated. No signed installer/public release yet.
+- CI #486 lockfile failure resolved in #115; CI #492 generated a successful 481-package lockfile. Source implemented (CI pending): reconstruct all 32 Cargo.lock diff hunks from that CI and verify Git blob checksum (95d4cc227d64e7a4557046ed2a887e61b7575c31), commit it, restore --locked in CI and local scripts, reject CI lockfile drift. Include resolved target Cargo dependency metadata (declared licenses, missing-license count, repository, source kind), Cargo.lock and SHA-256 manifest references in preview archive, verify extracted inventory and lock. Includes build/dev graph; no complete third-party notices, runtime SBOM, or legal clearance.
+- Planned: full dependency/license text review and notices (no root LICENSE observed), installer and signing, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, update system, physical Windows GUI verification.
 
-## Initial regression tests (Windows CI passed through PR #114)
+## Initial regression tests (Windows CI passed through PR #115)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.

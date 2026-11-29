@@ -9,23 +9,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      # The checked-in lock predates the audio dependencies. Resolve once,
-      # retain the resulting lock, then require it for every later step.
-      - name: Resolve dependencies and check all targets
-        run: cargo check --all-targets
-      - name: Show resolved lockfile changes
-        shell: pwsh
-        run: git diff --no-color -- Cargo.lock
-      - uses: actions/upload-artifact@v4
-        with:
-          name: PacksmithStudio-Resolved-Cargo-Lock
-          path: Cargo.lock
-          if-no-files-found: error
+      - run: cargo check --all-targets --locked
       - run: cargo test --locked
       - run: cargo build --release --locked
       - name: Verify executable metadata and package preview
         shell: pwsh
         run: ./scripts/package_windows.ps1
+      - name: Ensure lockfile was not changed
+        run: git diff --exit-code -- Cargo.lock
       - uses: actions/upload-artifact@v4
         with:
           name: PacksmithStudio-Windows

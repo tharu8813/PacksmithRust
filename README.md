@@ -9,17 +9,17 @@ Minecraft Java Edition 리소스팩 편집기. 기존 Python 버전에서 코드
 1. https://rustup.rs/ 에서 Rust stable (MSVC) 설치. 이미 설치했다면 `rustup update stable`.
 2. Visual Studio Build Tools 2022에서 **Desktop development with C++**, Windows SDK를 설치합니다.
 3. 압축을 푼 폴더에서 `Start.bat` 실행. 첫 빌드는 crates.io 접근이 필요합니다.
-4. `Build_EXE.bat`은 테스트 후 release 빌드하여 `dist/PacksmithStudio.exe`, 버전·아키텍처가 포함된 ZIP, SHA-256 체크섬을 생성합니다. ZIP에는 실행 파일, manifest.json, README.txt가 포함됩니다. 같은 버전의 로컬 빌드는 이전 산출물을 교체합니다.
+4. `Build_EXE.bat`은 테스트 후 release 빌드하여 `dist/PacksmithStudio.exe`, 버전·아키텍처가 포함된 ZIP, SHA-256 체크섬을 생성합니다. ZIP에는 실행 파일, manifest.json, README.txt, Cargo.lock 및 선언 라이선스를 포함한 dependency-inventory.json이 포함되도록 작성했습니다. 같은 버전의 로컬 빌드는 이전 산출물을 교체합니다.
 
 직접 실행:
 
 ```powershell
-cargo check --all-targets
-cargo test
-cargo run --release
+cargo check --all-targets --locked
+cargo test --locked
+cargo run --release --locked
 ```
 
-현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #114까지 컴파일, 460개 테스트, Release 빌드 및 EXE 산출물 업로드를 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. 기존 Cargo.lock에 오디오 의존성이 반영되지 않아 최초 cargo check에서 잠금 파일을 갱신한 뒤 테스트·배포 빌드는 --locked로 실행합니다. CI는 해석된 Cargo.lock도 별도 산출물로 보존합니다. 신규 패키징은 CI 검증 대기 상태이며 서명된 설치 프로그램 또는 공개 릴리스가 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
+현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #115까지 컴파일, 461개 테스트, Release 빌드, 실행 파일 버전 검증 및 ZIP 패키징을 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. CI #492에서 성공한 잠금 파일을 복원하여 모든 CI 및 로컬 빌드 명령에 --locked를 다시 적용했습니다. 대상별 의존성 목록은 빌드/개발 의존성을 포함할 수 있으며 선언된 라이선스 정보만 제공합니다. 전체 라이선스 원문 및 고지 의무 확인은 별도 작업입니다. 신규 의존성 고정 및 목록 패키징은 CI 검증 대기 상태이며 서명된 설치 프로그램 또는 공개 릴리스가 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
 
 ## VS Code 개발 및 디버깅
 
