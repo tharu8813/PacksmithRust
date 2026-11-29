@@ -85,11 +85,21 @@ jobs:
     env:
       LIBGL_ALWAYS_SOFTWARE: "1"
       WINIT_UNIX_BACKEND: x11
+      RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Prepare virtual desktop and software OpenGL
-        run: sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgl1 libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgl1 libxkbcommon-dev libxkbcommon-x11-0 libxkbcommon-x11-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+      - name: Verify X11 and OpenGL dynamic libraries before build
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import ctypes
+          for name in ("libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxkbcommon-x11.so", "libX11.so.6", "libGL.so.1", "libEGL.so.1"):
+              ctypes.CDLL(name)
+              print(f"Loaded {name}")
+          PY
       - run: cargo build --locked
       - name: Verify actual native application framebuffer
         shell: bash
