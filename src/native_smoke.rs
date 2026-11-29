@@ -10,8 +10,19 @@ pub(crate) struct Report{
     sampled_distinct_colors:usize,editor_steps:u32,input_steps:u32,clean_exit:bool,
 }
 #[derive(Default)]
-pub(crate) struct Evidence{report:Option<Report>,failure:Option<String>}
+pub(crate) struct Evidence{report:Option<Report>,failure:Option<String>,trace:Option<std::fs::File>}
 pub(crate) type Shared=Arc<Mutex<Evidence>>;
+pub(crate) fn start_trace(shared:&Shared,path:&Path)->Result<()>{
+    let file=std::fs::OpenOptions::new().write(true).create_new(true).open(path.with_extension("trace.txt"))?;
+    shared.lock().map_err(|_|anyhow::anyhow!("Smoke trace lock poisoned"))?.trace=Some(file);
+    stage(shared,"smoke_arguments_validated");
+    Ok(())
+}
+// Fixed labels only, no user data. Flush each stage so native termination
+// can be diagnosed even if the final report never appears.
+pub(crate) fn stage(shared:&Shared,label:&'static str){
+    if let Ok(mut e)=shared.lock(){if let Some(file)=&mut e.trace{let _=writeln!(file,"{label}");let _=file.sync_data();}}
+}
 pub(crate) struct Smoke{
     started:Instant,frames:u32,requested:bool,shared:Shared,workflow:crate::native_editor_smoke::Workflow,input:Option<crate::native_input_smoke::Input>,capture_error:Option<String>,failed:bool,
 }
@@ -38,6 +49,7 @@ impl Smoke{
     pub(crate) fn tick(&mut self,ctx:&egui::Context){
         if self.failed{return;}
         self.frames=self.frames.saturating_add(1);
+        if self.frames==1{stage(&self.shared,"first_ui_frame");}
         if self.started.elapsed()>Duration::from_secs(30){
             self.failed=true;
             if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}, input step {}",self.workflow.completed(),self.input_steps()));}
@@ -50,14 +62,20 @@ impl Smoke{
                 _=>None,
             }));
             if let Some(image)=screenshot{
-                if let Ok((width,height,colors))=inspect(&image){
-                    if let Ok(mut report)=self.shared.lock(){
-                        report.report=Some(Report{schema_version:1,app_version:env!("CARGO_PKG_VERSION"),frames:self.frames,width,height,sampled_distinct_colors:colors,editor_steps:self.workflow.completed(),input_steps:self.input_steps(),clean_exit:false});
+                stage(&self.shared,"framebuffer_received");
+                match inspect(&image){
+                    Ok((width,height,colors))=>{
+                        if let Ok(mut report)=self.shared.lock(){
+                            report.report=Some(Report{schema_version:1,app_version:env!("CARGO_PKG_VERSION"),frames:self.frames,width,height,sampled_distinct_colors:colors,editor_steps:self.workflow.completed(),input_steps:self.input_steps(),clean_exit:false});
+                        }
+                        stage(&self.shared,"framebuffer_validated");
                     }
+                    Err(e)=>{if let Ok(mut report)=self.shared.lock(){report.failure=Some(format!("Framebuffer validation: {e:#}"));}}
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
             }
         }else if self.frames>=3&&self.workflow.completed()==crate::native_editor_smoke::STEPS&&!self.input_active(){
+            stage(&self.shared,"editor_workflow_completed");
             self.requested=true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -113,6 +131,13 @@ mod tests{
         for (i,p) in colorful.pixels.iter_mut().enumerate(){*p=egui::Color32::from_rgb((i%251)as u8,10,20);}
         assert!(inspect(&colorful).is_ok());
         assert!(inspect(&egui::ColorImage::new([1,1],egui::Color32::WHITE)).is_err());
+    }
+    #[test]fn smoke_trace_is_explicit_and_no_clobber(){
+        let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");let shared=Shared::default();
+        stage(&shared,"not_written");assert!(!path.with_extension("trace.txt").exists());
+        start_trace(&shared,&path).unwrap();stage(&shared,"first_ui_frame");
+        assert!(start_trace(&Shared::default(),&path).is_err());
+        assert_eq!(std::fs::read_to_string(path.with_extension("trace.txt")).unwrap(),"smoke_arguments_validated\nfirst_ui_frame\n");
     }
     #[test]fn failure_detail_is_bounded_and_never_overwritten(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");

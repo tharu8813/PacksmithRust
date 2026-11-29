@@ -23,23 +23,29 @@ fn main(){
     if let Err(e)=result{eprintln!("{e:#}");std::process::exit(1);}
 }
 fn run(report_path:Option<PathBuf>)->Result<()> {
+    let shared=native_smoke::Shared::default();
+    if let Some(path)=&report_path{native_smoke::start_trace(&shared,path)?;}
     // The explicit smoke mode never reads or writes the ordinary user cache.
     let isolated=if report_path.is_some(){Some(tempfile::tempdir()?)}else{None};
     let root=isolated.as_ref().map(|t|t.path().join("appdata")).unwrap_or_else(core::root);
     diagnostics::init(&root);
     let settings=user_settings::Store::load(&root);
-    let shared=native_smoke::Shared::default();
+    native_smoke::stage(&shared,"isolated_settings_loaded");
     let smoke_shared=report_path.as_ref().map(|_|shared.clone());
     let smoke_input=if report_path.is_some(){native_input_smoke::Input::from_env()?}else{None};
     let icon=egui::IconData{rgba:brand_icon::rgba(64),width:64,height:64};
     let options=eframe::NativeOptions{depth_buffer:24,viewport:egui::ViewportBuilder::default().with_inner_size(settings.prefs.window_size).with_min_inner_size([960.0,640.0]).with_maximized(settings.prefs.maximized).with_icon(icon),..Default::default()};
+    native_smoke::stage(&shared,"entering_eframe_run_native");
     let result=eframe::run_native(&format!("Packsmith Studio | v{APP_VERSION}"),options,Box::new(move|cc|{
+        if let Some(s)=&smoke_shared{native_smoke::stage(s,"graphics_context_created");}
         let mut app=App::new(&cc.egui_ctx,settings,root);
+        if let Some(s)=&smoke_shared{native_smoke::stage(s,"app_constructed");}
         app.native_smoke=smoke_shared.map(|s|native_smoke::Smoke::new(s,smoke_input));Ok(Box::new(app))
     }));
+    native_smoke::stage(&shared,if result.is_ok(){"eframe_returned_ok"}else{"eframe_returned_error"});
     if let Err(e)=result{diagnostics::startup_failed();bail!("Native application failed: {e}");}
     diagnostics::finish();
-    if let Some(path)=report_path{native_smoke::finish(&shared,&path)?;}
+    if let Some(path)=report_path{native_smoke::finish(&shared,&path)?;native_smoke::stage(&shared,"report_written");}
     Ok(())
 }
 fn configure(ctx:&egui::Context){let mut style=(*ctx.style()).clone();style.visuals=egui::Visuals::dark();style.visuals.panel_fill=Color32::from_rgb(21,27,36);style.visuals.window_fill=Color32::from_rgb(28,36,47);style.visuals.extreme_bg_color=Color32::from_rgb(15,20,28);style.visuals.selection.bg_fill=Color32::from_rgb(40,89,83);style.visuals.widgets.inactive.bg_fill=Color32::from_rgb(38,49,64);style.visuals.widgets.hovered.bg_fill=Color32::from_rgb(49,67,83);style.spacing.item_spacing=Vec2::new(8.0,8.0);style.spacing.button_padding=Vec2::new(10.0,6.0);ctx.set_style(style);let paths=[r"C:\Windows\Fonts\malgun.ttf","/usr/share/fonts/truetype/nanum/NanumGothic.ttf","/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"];for p in paths{if let Ok(bytes)=std::fs::read(p){let mut fonts=egui::FontDefinitions::default();fonts.font_data.insert("korean".into(),egui::FontData::from_owned(bytes).into());for family in [egui::FontFamily::Proportional,egui::FontFamily::Monospace]{fonts.families.entry(family).or_default().push("korean".into());}ctx.set_fonts(fonts);break;}}}
