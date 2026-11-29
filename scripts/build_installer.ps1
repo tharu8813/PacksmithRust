@@ -2,6 +2,7 @@ param([string]$OutputDirectory = "dist", [string]$IsccPath = "")
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 . (Join-Path $PSScriptRoot "dependency_notices.ps1")
+. (Join-Path $PSScriptRoot "release_signature.ps1")
 $dist = (Get-Item -LiteralPath $OutputDirectory).FullName
 $metadata = cargo metadata --no-deps --format-version 1 --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
@@ -15,8 +16,7 @@ foreach ($component in $version.Split('.')) {
 }
 $base = "PacksmithStudio-$version-windows-x64"
 $zip = Join-Path $dist "$base.zip"
-$expected = (Get-Content -LiteralPath "$zip.sha256" -Raw).Trim().Split(' ')[0]
-if ($expected -notmatch '^[a-fA-F0-9]{64}$' -or (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw "Portable package checksum mismatch" }
+[void](Test-PacksmithSidecar -Path $zip)
 if (-not $IsccPath) {
     $candidate = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6/ISCC.exe"
     if (Test-Path -LiteralPath $candidate -PathType Leaf) { $IsccPath = $candidate }
@@ -34,6 +34,7 @@ try {
     $manifest = Get-Content -LiteralPath (Join-Path $payload "manifest.json") -Raw | ConvertFrom-Json
     if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.platform -ne "windows" -or $manifest.architecture -ne "x64") { throw "Installer payload version or architecture mismatch" }
     if ((Get-FileHash -LiteralPath (Join-Path $payload "PacksmithStudio.exe") -Algorithm SHA256).Hash -ne $manifest.executable.sha256) { throw "Installer executable checksum mismatch" }
+    Assert-PacksmithSignature -Signature (Get-PacksmithSignature -Path (Join-Path $payload "PacksmithStudio.exe"))
     Test-DependencyNotices -Payload $payload
     $script = Join-Path (Get-Location).Path "installer/PacksmithStudio.iss"
     & $IsccPath "/DAppVersion=$version" "/DPayloadDir=$payload" "/DOutputDir=$stage" $script
