@@ -101,13 +101,13 @@ try {
     $env:GALLIUM_DRIVER = $oldDriver
     $env:LIBGL_ALWAYS_SOFTWARE = $oldSoftware
     if ($process -and -not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
-    if ($process) { $process.Dispose() }
+    if ($process) { $status.exit_code = $process.ExitCode; $process.Dispose() }
     foreach ($name in @("native-smoke.json","native-smoke.trace.txt","native-smoke.error.txt")) {
         $source = Join-Path $root $name
         if (Test-Path -LiteralPath $source -PathType Leaf) {
             if ((Get-Item -LiteralPath $source).Length -le 65536) {
                 Copy-Item -LiteralPath $source -Destination (Join-Path $diagnostic $name) -Force
-                if ($name -eq "native-smoke.trace.txt") { Get-Content -LiteralPath $source | Write-Host }
+                if ($name -eq "native-smoke.trace.txt" -or $name -eq "native-smoke.error.txt") { Get-Content -LiteralPath $source | Write-Host }
             }
         }
     }
