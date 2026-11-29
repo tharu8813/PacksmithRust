@@ -166,14 +166,18 @@ fn import_recovery_ui(&mut self,ctx:&egui::Context){
             core::ImportRecovery::MissingPack=>{
                 ui.label("현재 pack 폴더가 없으며, 백업의 경로와 메타데이터 검사를 통과했습니다.");
                 ui.weak("복원하면 .packsmith-import-backup 폴더를 pack으로 이동합니다. 다른 프로그램에서 이 프로젝트를 사용하지 않는지 확인하고, 필요하면 별도 복사본을 만드세요.");
-                if ui.button("백업을 pack으로 복원 후 열기").clicked(){restore=true;}
+                let response=ui.button("백업을 pack으로 복원 후 열기");
+                if let Some(smoke)=&mut self.native_smoke{smoke.capture("import-recovery-restore",&response);}
+                if response.clicked(){restore=true;}
             }
             core::ImportRecovery::BothPresent=>{
                 ui.label("pack과 백업이 모두 존재합니다. 어느 쪽도 덮어쓰거나 삭제하지 않습니다.");
                 ui.weak("Packsmith를 닫고 두 폴더를 별도 위치에 복사한 후 내용을 비교하세요. 선택한 pack이 정상인지 확인한 뒤 백업 폴더를 안전한 위치로 이동하고 다시 여세요.");
             }
         }
-        if ui.button("취소 / 닫기").clicked(){cancel=true;}
+        let response=ui.button("취소 / 닫기");
+        if let Some(smoke)=&mut self.native_smoke{smoke.capture("import-recovery-cancel",&response);}
+        if response.clicked(){cancel=true;}
     });
     if cancel{self.import_recovery=None;}
     if restore{
