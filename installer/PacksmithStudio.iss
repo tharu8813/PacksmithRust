@@ -27,7 +27,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\PacksmithStudio.exe
-CloseApplications=yes
+CloseApplications=no
 RestartApplications=no
 AllowNoIcons=yes
 UsePreviousAppDir=yes
@@ -46,6 +46,14 @@ Filename: "{app}\PacksmithStudio.exe"; Description: "Launch Packsmith Studio"; F
 function GetFileAttributesW(lpFileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
+{ Inno Setup 6.x is a 32-bit process. OPEN_EXISTING never creates/truncates
+  a file. A write-access probe refuses a running or locked executable. }
+function OpenExistingForWrite(lpFileName: String; dwDesiredAccess, dwShareMode,
+  lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile: LongWord): LongWord;
+  external 'CreateFileW@kernel32.dll stdcall';
+function CloseFileHandle(Handle: LongWord): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 function HasReparseAncestor(Path: String): Boolean;
 var
   Attr: LongWord;
@@ -62,6 +70,26 @@ begin
     if CompareText(Parent, Path) = 0 then Break;
     Path := Parent;
   end;
+end;
+
+function CheckExecutableWritable(Dir: String): String;
+var
+  Name: String;
+  Handle: LongWord;
+begin
+  Result := '';
+  Name := AddBackslash(Dir) + 'PacksmithStudio.exe';
+  if HasReparseAncestor(Name) then begin
+    Result := 'The installed executable or its directory is linked. Installation stopped.';
+    Exit;
+  end;
+  if not FileExists(Name) then Exit;
+  Handle := OpenExistingForWrite(Name, $40000000, 7, 0, 3, $80, 0);
+  if Handle = $FFFFFFFF then begin
+    Result := 'Close Packsmith Studio and any program locking its executable, then retry installation.';
+    Exit;
+  end;
+  CloseFileHandle(Handle);
 end;
 
 function IsEmptyDirectory(Dir: String): Boolean;
@@ -211,6 +239,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := ValidateDestination;
+  if Result = '' then Result := CheckExecutableWritable(WizardDirValue);
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
