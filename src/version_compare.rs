@@ -151,12 +151,12 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
     Ok(Report{source:p.meta.version.clone(),target:other.version.clone(),source_format:p.vanilla.ready.format,target_format:other.ready.format,rows,counts,read:BYTE_BUDGET-budget,renames,atlas,json,item_schema,metadata,preflight})
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
-struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>}
+struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>,project:bool}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,project_name:String,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.project_name.clear();if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -176,30 +176,32 @@ impl Panel{
         if cancelled{self.error=Some("비교 취소됨".into());return;}
         match result{Ok(r)=>self.report=Some(Arc::new(r)),Err(e)=>self.error=Some(format!("{e:#}"))}
     }
-    fn start_export(&mut self,ui:&Ui,p:&Project,r:Arc<Report>,path:std::path::PathBuf)->Result<()>{
+    fn start_export(&mut self,ui:&Ui,p:&Project,r:Arc<Report>,output:crate::migration_preflight::Destination)->Result<()>{
+        let project=output.is_project();
         let lease=Lease::acquire().context("Previous migration worker stopping")?;
         let request=self.preflight_view.export_request(&r.preflight)?;
         let p=p.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();
         let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
         std::thread::Builder::new().name("migration-export".into()).spawn(move||{
-            let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,&path,&flag);
+            let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,output,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel});self.export_notice=None;self.export_summary=None;Ok(())
+        self.export=Some(PendingExport{rx,cancel,project});self.export_notice=None;self.export_summary=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
         let result=match p.rx.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return,Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!("Export worker stopped"))};
-        self.export=None;
+        let project=p.project;self.export=None;
+        let kind=if project{"새 프로젝트"}else{"검토용 ZIP"};
         match result{
-            Ok(summary)=>{self.export_notice=Some(format!("검토용 ZIP 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(summary);}
-            Err(e)=>{self.export_notice=Some(format!("ZIP 생성 실패: {e:#}"));self.export_summary=None;}
+            Ok(summary)=>{self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(summary);}
+            Err(e)=>{self.export_notice=Some(format!("{kind} 생성 실패: {e:#}"));self.export_summary=None;}
         }
     }
     pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry],versions:&[Version])->Option<String>{
         self.poll();self.poll_export();let mut open=None;
         if let Some(job)=&self.export{
-            ui.spinner();ui.label("저장된 원본 검사 및 검토용 ZIP 생성 중");
+            ui.spinner();ui.label(if job.project{"저장된 원본 검사 및 새 프로젝트 생성 중"}else{"저장된 원본 검사 및 검토용 ZIP 생성 중"});
             if ui.button("취소").clicked(){job.cancel.store(true,Ordering::Relaxed);}
             ui.ctx().request_repaint_after(Duration::from_millis(100));return None;
         }
@@ -224,24 +226,36 @@ impl Panel{
         if let Some(path)=ui.collapsing("통합 마이그레이션 사전 검사",|ui|self.preflight_view.show(ui,&r.preflight)).body_returned.flatten(){
             self.search=path;self.page=0;self.filter=None;self.renames_only=false;self.modified_only=false;
         }
-        ui.collapsing("통합 검토용 ZIP 내보내기",|ui|{
+        ui.collapsing("통합 변환 결과 내보내기 / 새 프로젝트",|ui|{
             ui.weak("선택된 변환안만 적용하고 나머지 저장 파일은 유지합니다. 제거된 경로/수동 검토 항목도 보존합니다. 미저장 탭, 편집기 전용 데이터, 게임 호환성 검증은 포함하지 않습니다.");
             if ui.add_enabled(!WORKER.load(Ordering::Acquire)&&self.preflight_view.export_ready(&r.preflight),egui::Button::new("검토 항목 유지 · 새 ZIP 생성")).clicked(){
                 if let Some(path)=rfd::FileDialog::new().set_file_name("migration-review.zip").add_filter("ZIP",&["zip"]).save_file(){
-                    if let Err(e)=self.start_export(ui,p,r.clone(),path){self.export_notice=Some(format!("ZIP 생성 실패: {e:#}"));}
+                    if let Err(e)=self.start_export(ui,p,r.clone(),crate::migration_preflight::Destination::Zip(path)){self.export_notice=Some(format!("ZIP 생성 실패: {e:#}"));}
+                }
+            }
+            ui.separator();
+            ui.label("대상 버전 새 프로젝트 만들기");
+            ui.weak("새 폴더 이름을 입력하고 상위 폴더를 선택하세요. 기존 폴더는 덮어쓰지 않으며 현재 프로젝트는 계속 열려 있습니다.");
+            ui.add(egui::TextEdit::singleline(&mut self.project_name).hint_text("새 프로젝트 이름").desired_width(240.));
+            let valid_name=crate::migration_preflight::Destination::valid_name(&self.project_name);
+            if ui.add_enabled(valid_name&&!WORKER.load(Ordering::Acquire)&&self.preflight_view.export_ready(&r.preflight),egui::Button::new("검토 항목 유지 · 새 프로젝트 생성")).clicked(){
+                if let Some(parent)=rfd::FileDialog::new().pick_folder(){
+                    let output=crate::migration_preflight::Destination::Project{parent,name:self.project_name.clone()};
+                    if let Err(e)=self.start_export(ui,p,r.clone(),output){self.export_notice=Some(format!("새 프로젝트 생성 실패: {e:#}"));}
                 }
             }
             if let Some(n)=&self.export_notice{ui.label(n);}
             if let Some(s)=&self.export_summary{
                 let a=&s.audit;
-                ui.label(format!("마지막 생성 ZIP: {}",s.path.display()));
-                ui.weak("최종 출력 JSON 및 로컬 대상 바닐라 간접 참조 검사 · 부모 모델 순환 확인 · 게임 검증 아님 · 결과는 마지막 ZIP에만 해당");
+                ui.label(format!("마지막 생성 {}: {}",if s.project{"프로젝트"}else{"ZIP"},s.path.display()));
+                if s.project{ui.weak("프로젝트 열기 메뉴에서 위 폴더를 선택하면 대상 버전으로 편집할 수 있습니다.");}
+                ui.weak("최종 출력 JSON 및 로컬 대상 바닐라 간접 참조 검사 · 부모 모델 순환 확인 · 게임 검증 아님 · 결과는 마지막 생성물에만 해당");
                 ui.label(format!("JSON {}개 · 참조 {}개 · 누락 {}개 · 읽기 실패 {}개 · 미검사 {}개 · 일부 검사 {}개",a.checked,a.edges,a.missing,a.invalid,a.skipped,a.truncated));
                 ui.label(format!("대상 바닐라 읽기 {}개 · 읽기 실패 {}개 · 간접 검사 생략 {}건 · 부모 모델 순환 {}개",a.vanilla_checked,a.vanilla_unreadable,a.deferred,a.parent_cycles));
                 ui.label(format!("텍스처 별칭 검사 모델 {}개 · 미정의 {}건 · 순환 {}건 · 불완전 {}개",a.alias_contexts,a.alias_missing,a.alias_cycles,a.alias_incomplete));
                 ui.weak("미정의 별칭은 부모 템플릿의 의도된 키일 수 있습니다. 실제 사용 모델에서 확인하세요.");
                 if a.missing+a.invalid+a.skipped+a.truncated+a.vanilla_unreadable+a.deferred+a.parent_cycles+a.alias_missing+a.alias_cycles+a.alias_incomplete>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
-                ui.collapsing("마지막 ZIP 참조 검사 상세",|ui|{
+                ui.collapsing("마지막 생성물 참조 검사 상세",|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
                     if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
                 });
@@ -250,7 +264,7 @@ impl Panel{
                 ui.label(format!("사운드 누락 {}건 · 잘못된 항목 {}개 · 순환 연결 {}건 · 불완전 {}건",sound.missing,sound.invalid,sound.cycles,sound.incomplete));
                 ui.weak("팩 이벤트 및 연결된 대상 바닐라 이벤트 기준 · 다른 팩/게임 재생/OGG 디코딩 미검증");
                 if sound.missing+sound.invalid+sound.cycles+sound.incomplete>0{ui.colored_label(Color32::YELLOW,"사운드 수동 검토 필요");}
-                ui.collapsing("마지막 ZIP 사운드 검사 상세",|ui|{
+                ui.collapsing("마지막 생성물 사운드 검사 상세",|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-sound-audit").max_height(220.).show(ui,|ui|{for issue in &sound.issues{ui.weak(issue);}});
                     if sound.omitted>0{ui.weak(format!("추가 사운드 진단 {}개 생략",sound.omitted));}
                 });
@@ -259,7 +273,7 @@ impl Panel{
                 ui.label(format!("셰이더 누락 {}건 · 잘못된 참조 {}건 · 순환 연결 {}건 · 불완전 {}건",shader.missing,shader.invalid,shader.cycles,shader.incomplete));
                 ui.weak("기존 편집기 경로 규칙과 레거시 단계 ID 기준 · 조건부 import/버전별 파이프라인/GLSL 컴파일 미검증");
                 if shader.missing+shader.invalid+shader.cycles+shader.incomplete>0{ui.colored_label(Color32::YELLOW,"셰이더 수동 검토 필요");}
-                ui.collapsing("마지막 ZIP 셰이더 검사 상세",|ui|{
+                ui.collapsing("마지막 생성물 셰이더 검사 상세",|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-shader-audit").max_height(220.).show(ui,|ui|{for issue in &shader.issues{ui.weak(issue);}});
                     if shader.omitted>0{ui.weak(format!("추가 셰이더 진단 {}개 생략",shader.omitted));}
                 });

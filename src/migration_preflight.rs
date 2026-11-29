@@ -190,13 +190,102 @@ fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result
 }
 const EXPORT_FILE_LIMIT:u64=64*1024*1024;
 const EXPORT_TOTAL_LIMIT:u64=768*1024*1024;
-fn write_entry<W:Write+std::io::Seek>(zip:&mut zip::ZipWriter<W>,name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
+fn check_entry(name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
     crate::core::safe_path(name)?;
     if bytes.len()as u64>EXPORT_FILE_LIMIT{bail!("Combined export file limit: {name}");}
     *total=total.checked_add(bytes.len()as u64).context("Export size overflow")?;
     if *total>EXPORT_TOTAL_LIMIT{bail!("Combined export size limit");}
+    Ok(())
+}
+fn write_entry<W:Write+std::io::Seek>(zip:&mut zip::ZipWriter<W>,name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
+    check_entry(name,bytes,total)?;
     zip.start_file(name,zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))?;
     zip.write_all(bytes)?;Ok(())
+}
+#[derive(Clone)]
+pub(crate) enum Destination{
+    Zip(std::path::PathBuf),
+    Project{parent:std::path::PathBuf,name:String},
+}
+impl Destination{
+    pub(crate) fn is_project(&self)->bool{matches!(self,Self::Project{..})}
+    pub(crate) fn valid_name(name:&str)->bool{
+        !name.is_empty()&&name.trim()==name&&name.len()<=120&&!name.contains('/')&&crate::core::safe_path(name).is_ok()
+    }
+    fn path(&self)->Result<std::path::PathBuf>{
+        match self{
+            Self::Zip(path)=>Ok(path.clone()),
+            Self::Project{parent,name}=>{
+                if !Self::valid_name(name){bail!("Invalid new project folder name");}
+                Ok(parent.join(name))
+            }
+        }
+    }
+}
+enum Stage{Zip(tempfile::NamedTempFile),Project(tempfile::TempDir)}
+enum Sink<'a>{Zip(zip::ZipWriter<&'a mut std::fs::File>),Project(&'a Path)}
+fn write_project_entry(root:&Path,name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
+    check_entry(name,bytes,total)?;
+    let path=root.join(crate::core::safe_path(name)?);
+    std::fs::create_dir_all(path.parent().context("Missing resource parent")?)?;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    file.write_all(bytes)?;Ok(())
+}
+impl Stage{
+    fn new(parent:&Path,project:bool)->Result<Self>{
+        if project{
+            let dir=tempfile::Builder::new().prefix(".packsmith-migration-").tempdir_in(parent)?;
+            std::fs::create_dir(dir.path().join("pack"))?;
+            Ok(Self::Project(dir))
+        }else{Ok(Self::Zip(tempfile::NamedTempFile::new_in(parent)?))}
+    }
+    fn sink(&mut self)->Sink<'_>{
+        match self{
+            Self::Zip(file)=>Sink::Zip(zip::ZipWriter::new(file.as_file_mut())),
+            Self::Project(dir)=>Sink::Project(dir.path()),
+        }
+    }
+    fn publish(self,destination:&Path,target:&str,name:Option<&str>,cancel:&AtomicBool)->Result<()>{
+        match self{
+            Self::Zip(file)=>{
+                file.as_file().sync_all()?;
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                file.persist_noclobber(destination)?;Ok(())
+            }
+            Self::Project(dir)=>publish_project(&dir,destination,target,name.context("Missing project name")?,cancel),
+        }
+    }
+}
+impl Sink<'_>{
+    fn write(&mut self,name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
+        match self{
+            Self::Zip(zip)=>write_entry(zip,name,bytes,total),
+            Self::Project(dir)=>write_project_entry(&dir.join("pack"),name,bytes,total),
+        }
+    }
+    fn finish(self)->Result<()>{
+        if let Self::Zip(mut zip)=self{zip.finish()?;}
+        Ok(())
+    }
+}
+// Reserve the final name with create_dir (never replace an existing directory).
+// Only then move the fully staged pack and publish the project manifest last.
+// A publication I/O failure may leave an incomplete folder for manual recovery;
+// never recursively delete a public destination or another process's files.
+fn publish_project(stage:&tempfile::TempDir,destination:&Path,target:&str,name:&str,cancel:&AtomicBool)->Result<()>{
+    let meta=crate::core::ProjectMeta{name:name.into(),version:target.into()};
+    let mut manifest=tempfile::NamedTempFile::new_in(stage.path())?;
+    manifest.write_all(&serde_json::to_vec_pretty(&meta)?)?;
+    manifest.as_file().sync_all()?;
+    if !stage.path().join("pack/pack.mcmeta").is_file(){bail!("Missing staged pack metadata");}
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    std::fs::create_dir(destination).context("New project folder already exists or cannot be reserved")?;
+    if let Err(e)=std::fs::rename(stage.path().join("pack"),destination.join("pack")){
+        let _=std::fs::remove_dir(destination);
+        return Err(e).context("Could not publish staged pack");
+    }
+    manifest.persist_noclobber(destination.join(".packsmith.json")).with_context(||format!("Pack retained in incomplete project at {}; project manifest could not be published",destination.display()))?;
+    Ok(())
 }
 const AUDIT_DOC_LIMIT:usize=20_000;
 const AUDIT_FILE_LIMIT:usize=2*1024*1024;
@@ -409,16 +498,26 @@ impl ReferenceAudit{
         Ok(())
     }
 }
-pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit}
-pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<ExportSummary>{
+pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit}
+pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,output:Destination,cancel:&AtomicBool)->Result<ExportSummary>{
+    let path=output.path()?;
+    let project_output=output.is_project();
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
     let project=p.dir.canonicalize()?;
     if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
-    let destination=parent.join(path.file_name().context("Missing ZIP filename")?);
+    let destination=parent.join(path.file_name().context("Missing output name")?);
     if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
     let vanilla=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
     if vanilla.ready.files!=request.target{bail!("Target vanilla catalog changed; compare again");}
+    if project_output{
+        let format=vanilla.ready.format.context("Target resource pack format unavailable")?;
+        let meta:serde_json::Value=serde_json::from_slice(metadata.combined_bytes()?)?;
+        let expected=crate::core::metadata(format,"");
+        for key in ["pack_format","supported_formats","min_format","max_format"]{
+            if meta["pack"].get(key)!=expected["pack"].get(key){bail!("Target pack format changed; compare again");}
+        }
+    }
     let mut pack_paths=request.names.clone();pack_paths.extend(request.outputs.iter().map(|o|o.path.clone()));
     let mut known=request.target;
     known.extend(pack_paths.iter().cloned());
@@ -427,10 +526,10 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     let mut shader=crate::migration_shader_audit::Audit::default();
     let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
     for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
-    let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
+    let mut stage=Stage::new(&parent,project_output)?;
     let mut hash=Sha1::new();let mut total=0u64;let mut read=0u64;let mut count=0usize;
     {
-        let mut zip=zip::ZipWriter::new(tmp.as_file_mut());
+        let mut sink=stage.sink();
         for name in &request.names{
             if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
             let bytes=p.read_override_bounded(name,EXPORT_FILE_LIMIT,cancel)?;
@@ -442,7 +541,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
                 audit.inspect(name,&bytes,&known,cancel)?;
                 sound.observe(name,&bytes,cancel)?;
                 shader.observe(name,&bytes,cancel)?;
-                write_entry(&mut zip,name,&bytes,&mut total)?;count+=1;
+                sink.write(name,&bytes,&mut total)?;count+=1;
             }
             if let Some(proposals)=proposals{
                 for o in proposals{
@@ -458,11 +557,11 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
                     audit.inspect(&o.path,converted.as_ref(),&known,cancel)?;
                     sound.observe(&o.path,converted.as_ref(),cancel)?;
                     shader.observe(&o.path,converted.as_ref(),cancel)?;
-                    write_entry(&mut zip,&o.path,converted.as_ref(),&mut total)?;count+=1;
+                    sink.write(&o.path,converted.as_ref(),&mut total)?;count+=1;
                 }
             }
         }
-        zip.finish()?;
+        sink.finish()?;
     }
     audit.follow_vanilla(&pack_paths,&known,cancel,|name,limit|{
         let path=vanilla.local(name).context("Offline target resource unavailable")?;
@@ -492,9 +591,9 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
-    tmp.as_file().sync_all()?;
-    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
-    tmp.persist_noclobber(&destination)?;Ok(ExportSummary{files:count,path:destination,audit,sound,shader})
+    let name=match &output{Destination::Project{name,..}=>Some(name.as_str()),_=>None};
+    stage.publish(&destination,target_version,name,cancel)?;
+    Ok(ExportSummary{files:count,path:destination,project:project_output,audit,sound,shader})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -799,6 +898,42 @@ mod tests{
         audit.inspect(name,b"{}",&known,&cancel).unwrap();assert_eq!(audit.skipped,1);
         for _ in 0..AUDIT_ISSUE_LIMIT{audit.note("extra".into());}
         assert_eq!(audit.issues.len(),AUDIT_ISSUE_LIMIT);assert!(audit.omitted>0);
+    }
+    #[test]fn new_project_stage_opens_with_target_and_exact_bytes(){
+        let dir=tempfile::tempdir().unwrap();let dest=dir.path().join("converted");let flag=AtomicBool::new(false);
+        let mut stage=Stage::new(dir.path(),true).unwrap();let mut total=0;
+        let metadata=br#"{"pack":{"pack_format":15,"description":"original"}}"#;
+        let resource="assets/test/models/a.json";
+        {
+            let mut sink=stage.sink();
+            sink.write("pack.mcmeta",metadata,&mut total).unwrap();
+            sink.write(resource,b"{}",&mut total).unwrap();
+            assert!(sink.write(resource,b"bad",&mut total).is_err());
+            sink.finish().unwrap();
+        }
+        assert!(!dest.exists());
+        stage.publish(&dest,"1.20.1",Some("converted"),&flag).unwrap();
+        let project=crate::core::Project::open(dest.clone(),&dir.path().join("cache")).unwrap();
+        assert_eq!(project.meta.version,"1.20.1");assert_eq!(project.meta.name,"converted");
+        assert_eq!(std::fs::read(project.pack().join("pack.mcmeta")).unwrap(),metadata);
+        assert_eq!(std::fs::read(project.pack().join(resource)).unwrap(),b"{}");
+    }
+    #[test]fn new_project_publication_never_replaces_existing_or_cancelled(){
+        let dir=tempfile::tempdir().unwrap();let dest=dir.path().join("existing");let flag=AtomicBool::new(false);
+        std::fs::create_dir(&dest).unwrap();std::fs::write(dest.join("keep"),b"original").unwrap();
+        for cancel in [false,true]{
+            let mut stage=Stage::new(dir.path(),true).unwrap();let mut total=0;
+            {let mut sink=stage.sink();sink.write("pack.mcmeta",b"{}",&mut total).unwrap();sink.finish().unwrap();}
+            flag.store(cancel,Ordering::Relaxed);
+            let path=if cancel{dir.path().join("cancelled")}else{dest.clone()};
+            assert!(stage.publish(&path,"1.20.1",Some("copy"),&flag).is_err());
+        }
+        assert_eq!(std::fs::read(dest.join("keep")).unwrap(),b"original");
+        assert!(!dest.join(".packsmith.json").exists());assert!(!dir.path().join("cancelled").exists());
+    }
+    #[test]fn new_project_name_validation(){
+        for name in [""," ","a/b","../a","CON","a.","a\\b","a:","a "]{assert!(!Destination::valid_name(name));}
+        assert!(Destination::valid_name("My converted pack"));
     }
     #[test]fn combined_zip_entry_bounds_and_paths(){
         let mut zip=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));let mut total=0;
