@@ -104,10 +104,11 @@ pub(crate) fn event(kind:&str,detail:&str){if let Some(s)=SESSION.get(){s.add(ki
 pub(crate) fn startup_failed(){event("error","native_startup_failed");if let Some(s)=SESSION.get(){let _=s.write("native_startup_error");}}
 pub(crate) fn finish(){event("session","clean_exit");if let Some(s)=SESSION.get(){if s.error_seen.load(Ordering::Relaxed){let _=s.write("session_errors");}}}
 #[derive(Default)]
-pub(crate) struct View{paths:Vec<PathBuf>,selected:Option<Report>,notice:Option<String>,confirm_delete:Option<PathBuf>}
+pub(crate) struct View{loaded:bool,paths:Vec<PathBuf>,selected:Option<Report>,notice:Option<String>,confirm_delete:Option<PathBuf>}
 impl View{
     pub(crate) fn show(&mut self,ui:&mut eframe::egui::Ui){
         let Some(s)=SESSION.get()else{ui.weak("진단 시스템 초기화되지 않음");return;};
+        if !self.loaded{self.loaded=true;self.refresh(&s.root);}
         ui.weak("로컬 진단 · 자동 전송 없음 · 프로젝트 경로/내용, 오류 원문, 패닉 메시지 미수집");
         ui.label(format!("저장 위치: {}",s.root.display()));
         if let Ok(n)=s.notice.try_lock(){if let Some(n)=&*n{ui.weak(n);}}
@@ -122,7 +123,7 @@ impl View{
         eframe::egui::ScrollArea::vertical().id_salt("diagnostic-reports").max_height(160.).show(ui,|ui|{
             for path in &self.paths{
                 ui.horizontal(|ui|{
-                    if ui.button(path.file_name().unwrap_or_default().to_string_lossy()).clicked(){
+                    if ui.button(path.file_name().unwrap_or_default().to_string_lossy().into_owned()).clicked(){
                         self.selected=None;
                         match read(&s.root,path){Ok(r)=>self.selected=Some(r),Err(e)=>self.notice=Some(format!("읽기 실패: {e:#}"))}
                     }
@@ -166,6 +167,11 @@ mod tests{
         for _ in 0..MAX_EVENTS+10{s.add("operation","fixed_label");}
         let path=s.write("manual_snapshot").unwrap();let r=read(&s.root,&path).unwrap();
         assert_eq!(r.events.len(),MAX_EVENTS);assert_eq!(r.reason,"manual_snapshot");assert_eq!(list(&s.root).unwrap(),vec![path]);
+    }
+    #[test]fn event_labels_are_bounded_and_control_characters_removed(){
+        let t=tempfile::tempdir().unwrap();let s=Session::new(t.path().join("diagnostics"));
+        s.add("error",&format!("line\n{}","x".repeat(200)));
+        let r=s.snapshot("manual_snapshot");assert_eq!(r.events[0].detail.chars().count(),160);assert!(!r.events[0].detail.contains('\n'));assert!(s.error_seen.load(Ordering::Relaxed));
     }
     #[test]fn cap_preserves_existing_reports(){
         let t=tempfile::tempdir().unwrap();let s=Session::new(t.path().join("diagnostics"));
