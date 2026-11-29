@@ -260,7 +260,7 @@ impl Panel{
                 let a=&s.audit;
                 ui.label(format!("마지막 생성 {}: {}",if s.game_test{"게임 테스트 환경"}else if s.project{"프로젝트"}else{"ZIP"},s.path.display()));
                 if s.project{ui.weak("프로젝트 열기 메뉴에서 위 폴더를 선택하면 대상 버전으로 편집할 수 있습니다.");}
-                if s.game_test{ui.collapsing("수동 게임 호환성 검토",|ui|self.game_view.show(ui,&s.path,&s.target_version));}
+                if s.game_test{ui.collapsing("수동 게임 호환성 검토",|ui|{if let Some(n)=self.game_view.show(ui,&s.path,&s.target_version,&p.meta.version,entries){open=Some(n);}});}
                 ui.collapsing("출력 파일 무결성 검사",|ui|self.integrity_view.show(ui,s));
                 ui.collapsing("실제 변환 전후 파일 비교",|ui|self.diff_view.show(ui,&s.diff));
                 ui.label(format!("생성 시점 수동 검토 행 {}개 · 실제 게임 호환성 보증 아님",s.review_count));
