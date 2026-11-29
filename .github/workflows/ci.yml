@@ -116,6 +116,7 @@ jobs:
           assert r["schema_version"] == 1 and r["clean_exit"] is True
           assert r["frames"] >= 3 and r["width"] >= 320 and r["height"] >= 240
           assert r["sampled_distinct_colors"] >= 8
+          assert r["editor_steps"] == 10, "Incomplete editor workflow"
           print(r)
           PY
       - uses: actions/upload-artifact@v4
