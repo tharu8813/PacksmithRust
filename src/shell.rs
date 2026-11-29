@@ -259,6 +259,19 @@ impl App {
                 ui.menu_button("🕘  최근 프로젝트", |ui| self.recent_menu(ui));
                 if let Some(p) = self.project.clone() {
                     ui.separator();
+                    if ui.add_enabled(self.active.is_some(), egui::Button::new("현재 탭 닫기    Ctrl+W")).clicked() {
+                        self.apply_document_shortcut(crate::DocumentShortcut::Close);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!self.docs.is_empty(), egui::Button::new("이전 탭    Ctrl+PgUp")).clicked() {
+                        self.apply_document_shortcut(crate::DocumentShortcut::Previous);
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(!self.docs.is_empty(), egui::Button::new("다음 탭    Ctrl+PgDn")).clicked() {
+                        self.apply_document_shortcut(crate::DocumentShortcut::Next);
+                        ui.close_menu();
+                    }
+                    ui.separator();
                     if ui.add_enabled(self.docs.iter().any(Doc::dirty), egui::Button::new("💾  모든 탭 저장")).on_hover_text("Ctrl+Shift+S").clicked() {
                         let r = self.save_all();
                         self.report(r);
