@@ -205,6 +205,7 @@ impl App {
     pub(crate) fn header_ui(&mut self, ctx: &egui::Context, blocked: bool) {
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 14, right: 14, top: 8, bottom: 8 });
         let panel = egui::TopBottomPanel::top("header").frame(frame).show(ctx, |ui| {
+            let compact = compact_header(ctx.screen_rect().width());
             ui.horizontal(|ui| {
                 // Brand
                 let (logo, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
@@ -228,87 +229,97 @@ impl App {
                     }).response.on_hover_text(p.dir.display().to_string());
                 }
                 ui.add_space(6.0);
-                ui.add_enabled_ui(!blocked, |ui| {
-                    ui.menu_button(RichText::new("☰  파일"), |ui| {
-                        ui.set_min_width(230.0);
-                        if ui.button("✚  새 프로젝트…").clicked() {
-                            self.start_new_project(ctx);
-                            ui.close_menu();
-                        }
-                        if ui.button("📂  프로젝트 열기…").clicked() {
-                            ui.close_menu();
-                            self.open_project_dialog();
-                        }
-                        ui.menu_button("🕘  최근 프로젝트", |ui| self.recent_menu(ui));
-                        if let Some(p) = self.project.clone() {
-                            ui.separator();
-                            if ui.add_enabled(self.docs.iter().any(Doc::dirty), egui::Button::new("💾  모든 탭 저장")).on_hover_text("Ctrl+Shift+S").clicked() {
-                                let r = self.save_all();
-                                self.report(r);
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("⬇  ZIP 가져오기…").clicked() {
-                                ui.close_menu();
-                                self.import_zip(ctx, &p);
-                            }
-                            if ui.button("⬆  ZIP 내보내기…").clicked() {
-                                ui.close_menu();
-                                self.export_zip(ctx, &p);
-                            }
-                            ui.separator();
-                            if ui.button("⟳  현재 버전 캐시 갱신").on_hover_text("바닐라 원본 리소스를 다시 받아 갱신합니다.").clicked() {
-                                self.refresh_cache(ctx, &p);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                    ui.menu_button(RichText::new("⚙  설정"), |ui| self.settings_contents(ui));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let available = self.update_panel.available_version().map(|v| v.to_string());
-                        let label = available.as_ref().map(|v| format!("v{v}")).unwrap_or_else(|| "업데이트".into());
-                        let response = ui.add(Action::ghost(&label).icon("⬆").small()).on_hover_text("Packsmith Studio 업데이트 확인");
-                        if available.is_some() {
-                            let t = ui.input(|i| i.time) as f32;
-                            let c = response.rect.right_top() + Vec2::new(-5.0, 5.0);
-                            let k = (t * 1.4).fract();
-                            ui.painter().circle_filled(c, 3.0 + 5.0 * k, ACCENT.gamma_multiply(0.4 * (1.0 - k)));
-                            ui.painter().circle_filled(c, 3.0, ACCENT);
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
-                        }
-                        if response.clicked() {
-                            self.show_updates = true;
-                        }
-                        if ui.add(Action::ghost("진단").icon("🔧").small()).on_hover_text("로컬 진단 / 오류 기록").clicked() {
-                            self.show_diagnostics = true;
-                        }
-                        if let Some(p) = self.project.clone() {
-                            ui.add_space(4.0);
-                            if ui.add(Action::secondary("내보내기").icon("⬆").small()).on_hover_text("리소스팩 ZIP 내보내기").clicked() {
-                                self.export_zip(ctx, &p);
-                            }
-                            let dirty = self.docs.iter().filter(|d| d.dirty()).count();
-                            let label = if dirty > 0 { format!("모두 저장 ({dirty})") } else { "모두 저장".into() };
-                            if ui.add_enabled(dirty > 0, Action::primary(&label).icon("💾").small()).on_hover_text("Ctrl+Shift+S · 편집 탭만 저장 (GUI 작업 공간은 별도 저장)").clicked() {
-                                let r = self.save_all();
-                                self.report(r);
-                            }
-                        } else {
-                            if ui.add(Action::secondary("열기").icon("📂").small()).clicked() {
-                                self.open_project_dialog();
-                            }
-                            if ui.add(Action::primary("새 프로젝트").icon("✚").small()).clicked() {
-                                self.start_new_project(ctx);
-                            }
-                        }
-                    });
-                });
+                if !compact {
+                    self.header_actions(ui, ctx, blocked);
+                }
             });
+            if compact {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| self.header_actions(ui, ctx, blocked));
+            }
         });
         if self.pending.is_some() {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::new("busy_bar")));
             ui_kit::busy_bar(ctx, &painter, panel.response.rect);
         }
+    }
+
+    fn header_actions(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, blocked: bool) {
+        ui.add_enabled_ui(!blocked, |ui| {
+            ui.menu_button(RichText::new("☰  파일"), |ui| {
+                ui.set_min_width(230.0);
+                if ui.button("✚  새 프로젝트…").clicked() {
+                    self.start_new_project(ctx);
+                    ui.close_menu();
+                }
+                if ui.button("📂  프로젝트 열기…").clicked() {
+                    ui.close_menu();
+                    self.open_project_dialog();
+                }
+                ui.menu_button("🕘  최근 프로젝트", |ui| self.recent_menu(ui));
+                if let Some(p) = self.project.clone() {
+                    ui.separator();
+                    if ui.add_enabled(self.docs.iter().any(Doc::dirty), egui::Button::new("💾  모든 탭 저장")).on_hover_text("Ctrl+Shift+S").clicked() {
+                        let r = self.save_all();
+                        self.report(r);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("⬇  ZIP 가져오기…").clicked() {
+                        ui.close_menu();
+                        self.import_zip(ctx, &p);
+                    }
+                    if ui.button("⬆  ZIP 내보내기…").clicked() {
+                        ui.close_menu();
+                        self.export_zip(ctx, &p);
+                    }
+                    ui.separator();
+                    if ui.button("⟳  현재 버전 캐시 갱신").on_hover_text("바닐라 원본 리소스를 다시 받아 갱신합니다.").clicked() {
+                        self.refresh_cache(ctx, &p);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button(RichText::new("⚙  설정"), |ui| self.settings_contents(ui));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let available = self.update_panel.available_version().map(|v| v.to_string());
+                let label = available.as_ref().map(|v| format!("v{v}")).unwrap_or_else(|| "업데이트".into());
+                let response = ui.add(Action::ghost(&label).icon("⬆").small()).on_hover_text("Packsmith Studio 업데이트 확인");
+                if available.is_some() {
+                    let t = ui.input(|i| i.time) as f32;
+                    let c = response.rect.right_top() + Vec2::new(-5.0, 5.0);
+                    let k = (t * 1.4).fract();
+                    ui.painter().circle_filled(c, 3.0 + 5.0 * k, ACCENT.gamma_multiply(0.4 * (1.0 - k)));
+                    ui.painter().circle_filled(c, 3.0, ACCENT);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                }
+                if response.clicked() {
+                    self.show_updates = true;
+                }
+                if ui.add(Action::ghost("진단").icon("🔧").small()).on_hover_text("로컬 진단 / 오류 기록").clicked() {
+                    self.show_diagnostics = true;
+                }
+                if let Some(p) = self.project.clone() {
+                    ui.add_space(4.0);
+                    if ui.add(Action::secondary("내보내기").icon("⬆").small()).on_hover_text("리소스팩 ZIP 내보내기").clicked() {
+                        self.export_zip(ctx, &p);
+                    }
+                    let dirty = self.docs.iter().filter(|d| d.dirty()).count();
+                    let label = if dirty > 0 { format!("모두 저장 ({dirty})") } else { "모두 저장".into() };
+                    if ui.add_enabled(dirty > 0, Action::primary(&label).icon("💾").small()).on_hover_text("Ctrl+Shift+S · 편집 탭만 저장 (GUI 작업 공간은 별도 저장)").clicked() {
+                        let r = self.save_all();
+                        self.report(r);
+                    }
+                } else {
+                    if ui.add(Action::secondary("열기").icon("📂").small()).clicked() {
+                        self.open_project_dialog();
+                    }
+                    if ui.add(Action::primary("새 프로젝트").icon("✚").small()).clicked() {
+                        self.start_new_project(ctx);
+                    }
+                }
+            });
+        });
     }
 
     // ─── status bar ─────────────────────────────────────────────────────
@@ -320,13 +331,15 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if let Some(p) = &self.pending {
                     ui.spinner();
-                    ui.label(RichText::new(&p.label).color(TEXT));
+                    let width = status_message_width(ui.available_width());
+                    bounded_label(ui, &p.label, FontId::proportional(13.5), TEXT, width);
                     if !["ZIP 가져오기", "ZIP 내보내기", "GLSL 컴파일 검사"].contains(&p.label.as_str()) && ui.add(Action::ghost("취소 요청").small()).clicked() {
                         p.cancel.store(true, Ordering::Relaxed);
                     }
                 } else {
                     ui_kit::pulse_dot(ui, ACCENT, false);
-                    ui.label(RichText::new(&self.status).color(SOFT));
+                    let width = status_message_width(ui.available_width());
+                    bounded_label(ui, &self.status, FontId::proportional(13.5), SOFT, width);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(format!("v{}", crate::APP_VERSION)).size(11.0).color(FAINT));
@@ -337,7 +350,7 @@ impl App {
                         ui_kit::pill(ui, &format!("● 저장 안 됨 {dirty}"), WARN);
                     }
                     if let Some(w) = &self.settings.warning {
-                        ui.colored_label(WARN, w).on_hover_text("settings.json 파일을 백업 또는 이름 변경한 뒤 재시작하면 기본 설정으로 다시 저장할 수 있습니다.");
+                        ui.label(RichText::new("⚠ 설정").color(WARN)).on_hover_text(format!("{w}\nsettings.json 파일을 백업 또는 이름 변경한 뒤 재시작하면 기본 설정으로 다시 저장할 수 있습니다."));
                     }
                 });
             });
@@ -348,7 +361,8 @@ impl App {
 
     pub(crate) fn sidebar_ui(&mut self, ctx: &egui::Context, blocked: bool) {
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 10 });
-        egui::SidePanel::left("navigation").resizable(false).exact_width(224.0).frame(frame).show(ctx, |ui| {
+        let width = sidebar_width(ctx.screen_rect().width());
+        egui::SidePanel::left("navigation").resizable(false).exact_width(width).frame(frame).show(ctx, |ui| {
             ui.add_enabled_ui(!blocked && self.project.is_some(), |ui| {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).max_height((ui.available_height() - 92.0).max(0.0)).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -515,13 +529,15 @@ impl App {
                     ui.label(RichText::new("버전별 바닐라 리소스를 내려받고, 원본을 보존하면서 편집하세요.").color(FAINT));
                 });
                 ui.add_space(28.0);
-                let tile = Vec2::new(300.0, 150.0);
                 let gap = 16.0;
-                let row_w = tile.x * 2.0 + gap;
+                let (row_w, tile_w, stacked) = welcome_tile_layout(ui.available_width());
+                let tile = Vec2::new(tile_w, 150.0);
                 let mut new_clicked = false;
                 let mut open_clicked = false;
-                ui.allocate_ui_with_layout(Vec2::new(row_w, tile.y), Layout::left_to_right(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                let layout = if stacked { Layout::top_down(Align::Center) } else { Layout::left_to_right(Align::Min) };
+                let tiles_height = if stacked { tile.y * 2.0 + gap } else { tile.y };
+                ui.allocate_ui_with_layout(Vec2::new(row_w, tiles_height), layout, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::splat(gap);
                     new_clicked = ui_kit::hero_tile(ui, tile, "✚", "새 프로젝트", "Minecraft 버전을 고르고 바닐라 원본을 준비해 새 리소스팩을 만듭니다.", true, stage(0.3)).clicked();
                     open_clicked = ui_kit::hero_tile(ui, tile, "📂", "프로젝트 열기", "기존 Packsmith 프로젝트 폴더를 열어 이어서 작업합니다.", false, stage(0.4)).clicked();
                 });
@@ -1233,16 +1249,61 @@ fn tab_selection_changed(previous: Option<&TabSelection>, current: &TabSelection
     previous != Some(current)
 }
 
+fn compact_header(width: f32) -> bool {
+    width < 1100.0
+}
+
+fn sidebar_width(width: f32) -> f32 {
+    if width < 1100.0 { 200.0 } else { 224.0 }
+}
+
+fn status_message_width(width: f32) -> f32 {
+    (width * 0.43).clamp(8.0, 680.0)
+}
+
+fn welcome_tile_layout(width: f32) -> (f32, f32, bool) {
+    let row = width.clamp(0.0, 616.0);
+    let stacked = row < 496.0;
+    let tile = if stacked { row.min(300.0) } else { (row - 16.0) / 2.0 };
+    (row, tile, stacked)
+}
+
 fn project_name_label(ui: &mut egui::Ui, name: &str, width: f32) {
-    let galley = ui_kit::single_line(ui, name, FontId::proportional(13.5), TEXT, width);
+    bounded_label(ui, name, FontId::proportional(13.5), TEXT, width);
+}
+
+fn bounded_label(ui: &mut egui::Ui, text: &str, font: FontId, color: Color32, width: f32) {
+    let galley = ui_kit::single_line(ui, text, font, color, width);
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, TEXT);
-    response.on_hover_text(name);
+    ui.painter().galley(rect.min, galley, color);
+    response.on_hover_text(text);
 }
 
 #[cfg(test)]
 mod shell_navigation_tests {
     use super::*;
+
+    #[test]
+    fn compact_layout_uses_logical_width_not_physical_resolution() {
+        assert!(compact_header(932.0));
+        assert!(compact_header(1099.0));
+        assert!(!compact_header(1100.0));
+        assert_eq!(sidebar_width(960.0), 200.0);
+        assert_eq!(sidebar_width(1280.0), 224.0);
+        assert!(status_message_width(900.0) < 400.0);
+        assert_eq!(status_message_width(4000.0), 680.0);
+    }
+
+    #[test]
+    fn welcome_tiles_fit_the_available_width() {
+        for width in [160.0, 320.0, 495.0, 496.0, 560.0, 616.0, 900.0] {
+            let (row, tile, stacked) = welcome_tile_layout(width);
+            assert!(row <= width);
+            assert!(tile > 0.0);
+            assert!(if stacked { tile <= row } else { tile * 2.0 + 16.0 <= row });
+            assert_eq!(stacked, width < 496.0);
+        }
+    }
 
     #[test]
     fn tab_reveal_follows_document_identity_not_repeated_frames() {
