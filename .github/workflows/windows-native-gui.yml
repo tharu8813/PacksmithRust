@@ -1,0 +1,23 @@
+name: Windows native GUI diagnostic
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows-native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --locked
+      - name: Run real Windows native GUI smoke
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Native-Smoke
+          path: dist/native-smoke.json
+          if-no-files-found: error
