@@ -8,6 +8,7 @@ const LIMIT:u64=256*1024;
 const VERSION_FIELDS:[&str;4]=["pack_format","supported_formats","min_format","max_format"];
 pub(crate) struct Draft{before:Option<String>,after:Option<Vec<u8>>,notes:Vec<String>,blocked:Option<String>}
 impl Draft{
+    pub(crate) fn combined_bytes(&self)->Result<&[u8]>{self.after.as_deref().context("Missing selected pack metadata")}
     pub(crate) fn available(&self)->bool{self.after.is_some()}
     pub(crate) fn blocked(&self)->Option<&str>{self.blocked.as_deref()}
     pub(crate) fn notes(&self)->impl Iterator<Item=&str>{self.notes.iter().map(String::as_str)}
