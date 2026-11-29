@@ -10,6 +10,12 @@ struct Sprite{source:String,target:String,pixels:RgbaImage,reference:RgbaImage}
 #[derive(Default)]
 pub(crate) struct Draft{sprites:Vec<Sprite>,issues:Vec<String>}
 impl Draft{
+    pub(crate) fn combined_bytes(&self,source:&str,target:&str)->Result<Vec<u8>>{
+        let s=self.sprites.iter().find(|s|s.source==source&&s.target==target).context("Missing selected atlas output")?;
+        let mut b=Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(s.pixels.clone()).write_to(&mut b,image::ImageFormat::Png)?;
+        Ok(b.into_inner())
+    }
     pub(crate) fn planned(&self)->impl Iterator<Item=(&str,&str)>{
         self.sprites.iter().map(|s|(s.source.as_str(),s.target.as_str()))
     }

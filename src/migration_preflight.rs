@@ -22,7 +22,7 @@ struct Row{path:String,status:Status,detail:String}
 struct Group{source:String,label:&'static str,outputs:Vec<Output>,required:bool}
 struct Inputs{overrides:BTreeSet<String>,source:BTreeSet<String>,target:BTreeSet<String>,changed:BTreeSet<String>,unknown:BTreeSet<String>,groups:Vec<Group>,metadata_ok:bool}
 #[derive(Default)]
-pub(crate) struct Plan{rows:Vec<Row>,counts:[usize;4],issues:Vec<String>,omitted:usize,outputs:usize,metadata_ok:bool,inputs:Option<Inputs>,snapshot:Option<String>}
+pub(crate) struct Plan{rows:Vec<Row>,counts:[usize;4],issues:Vec<String>,omitted:usize,outputs:usize,metadata_ok:bool,inputs:Option<Inputs>,snapshot:Option<String>,source_stamp:Option<String>}
 fn note(p:&mut Plan,s:String){if p.issues.len()<MAX_ISSUES{p.issues.push(s.chars().take(1024).collect());}else{p.omitted+=1;}}
 fn add(p:&mut Plan,path:String,status:Status,detail:impl Into<String>){
     p.counts[status.index()]+=1;p.rows.push(Row{path,status,detail:detail.into()});
@@ -151,7 +151,7 @@ impl Plan{
         put("packsmith-migration-plan-v1");put(source);put(target);put(stamp);
         for n in &input.target{put("target");put(n);}
         for g in &input.groups{put("group");put(&g.source);put(g.label);for o in &g.outputs{put(&o.path);put(o.kind);}}
-        self.snapshot=Some(format!("{:x}",h.finalize()));
+        self.snapshot=Some(format!("{:x}",h.finalize()));self.source_stamp=Some(stamp.into());
     }
 }
 fn save_plan(path:&Path,snapshot:&str,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<()>{
@@ -174,6 +174,76 @@ fn evaluate_maps(input:&Inputs,excluded:&BTreeSet<usize>,mappings:&[Mapping])->R
     let mut outputs:Vec<_>=input.groups.iter().enumerate().filter(|(i,_)|!excluded.contains(i)).flat_map(|(_,g)|g.outputs.iter().cloned()).collect();
     outputs.extend(validate_maps(input,mappings)?);
     build(&input.overrides,&input.source,&input.target,&input.changed,&input.unknown,&outputs,input.metadata_ok,&AtomicBool::new(false))
+}
+pub(crate) struct ExportRequest{names:BTreeSet<String>,outputs:Vec<Output>,stamp:String}
+fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<ExportRequest>{
+    let input=p.inputs.as_ref().context("Missing comparison inputs")?;
+    let stamp=p.source_stamp.clone().context("Run a fresh comparison with a valid saved-pack fingerprint")?;
+    let checked=evaluate_maps(input,excluded,mappings)?;
+    if !checked.metadata_ok||checked.counts[Status::Blocked.index()]>0{bail!("Resolve blocked migration rows first");}
+    let mut outputs:Vec<_>=input.groups.iter().enumerate().filter(|(i,_)|!excluded.contains(i)).flat_map(|(_,g)|g.outputs.iter().cloned()).collect();
+    outputs.extend(validate_maps(input,mappings)?);
+    if !outputs.iter().any(|o|o.path=="pack.mcmeta"&&o.source=="pack.mcmeta"&&o.kind=="팩 메타데이터"){bail!("Missing mandatory metadata output");}
+    if outputs.iter().any(|o|!input.overrides.contains(&o.source)){bail!("Missing saved output source");}
+    if input.overrides.len().saturating_add(outputs.len())>MAX_PATHS{bail!("Combined export path limit");}
+    Ok(ExportRequest{names:input.overrides.clone(),outputs,stamp})
+}
+const EXPORT_FILE_LIMIT:u64=64*1024*1024;
+const EXPORT_TOTAL_LIMIT:u64=768*1024*1024;
+fn write_entry<W:Write+std::io::Seek>(zip:&mut zip::ZipWriter<W>,name:&str,bytes:&[u8],total:&mut u64)->Result<()>{
+    crate::core::safe_path(name)?;
+    if bytes.len()as u64>EXPORT_FILE_LIMIT{bail!("Combined export file limit: {name}");}
+    *total=total.checked_add(bytes.len()as u64).context("Export size overflow")?;
+    if *total>EXPORT_TOTAL_LIMIT{bail!("Combined export size limit");}
+    zip.start_file(name,zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))?;
+    zip.write_all(bytes)?;Ok(())
+}
+pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<usize>{
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+    let project=p.dir.canonicalize()?;
+    if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
+    let destination=parent.join(path.file_name().context("Missing ZIP filename")?);
+    if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
+    if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
+    let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
+    for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
+    let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
+    let mut hash=Sha1::new();let mut total=0u64;let mut read=0u64;let mut count=0usize;
+    {
+        let mut zip=zip::ZipWriter::new(tmp.as_file_mut());
+        for name in &request.names{
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            let bytes=p.read_override_bounded(name,EXPORT_FILE_LIMIT,cancel)?;
+            read=read.checked_add(bytes.len()as u64).context("Source size overflow")?;
+            if read>512*1024*1024{bail!("Saved pack fingerprint byte limit");}
+            hash.update((name.len()as u64).to_le_bytes());hash.update(name.as_bytes());hash.update((bytes.len()as u64).to_le_bytes());hash.update(&bytes);
+            let proposals=by_source.get(name.as_str());
+            if !proposals.is_some_and(|v|v.iter().any(|o|o.path==*name)){
+                write_entry(&mut zip,name,&bytes,&mut total)?;count+=1;
+            }
+            if let Some(proposals)=proposals{
+                for o in proposals{
+                    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                    let converted=match o.kind{
+                        "직접 복사 매핑"=>std::borrow::Cow::Borrowed(bytes.as_slice()),
+                        "GUI PNG"=>std::borrow::Cow::Owned(atlas.combined_bytes(&o.source,&o.path)?),
+                        "JSON 참조"=>std::borrow::Cow::Borrowed(json.combined_bytes(&o.path)?),
+                        "아이템 모델"|"아이템 정의"=>std::borrow::Cow::Borrowed(items.combined_bytes(&o.source,&o.path)?),
+                        "팩 메타데이터"=>std::borrow::Cow::Borrowed(metadata.combined_bytes()?),
+                        _=>bail!("Unsupported converter output"),
+                    };
+                    write_entry(&mut zip,&o.path,converted.as_ref(),&mut total)?;count+=1;
+                }
+            }
+        }
+        zip.finish()?;
+    }
+    if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
+        bail!("Saved pack changed during export; compare again");
+    }
+    tmp.as_file().sync_all()?;
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    tmp.persist_noclobber(destination)?;Ok(count)
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -216,6 +286,14 @@ impl View{
         });
     }
     pub(crate) fn candidate_notice(&self)->Option<&str>{self.candidate_notice.as_deref()}
+    pub(crate) fn export_ready(&self,p:&Plan)->bool{
+        let checked=self.evaluated.as_ref().unwrap_or(p);
+        !self.dirty&&p.source_stamp.is_some()&&checked.metadata_ok&&checked.counts[Status::Blocked.index()]==0
+    }
+    pub(crate) fn export_request(&self,p:&Plan)->Result<ExportRequest>{
+        if self.dirty{bail!("Recheck selection first");}
+        export_request(p,&self.excluded,&self.mappings)
+    }
     pub(crate) fn show(&mut self,ui:&mut Ui,p:&Plan)->Option<String>{
         let mut open=None;
         ui.weak("저장된 전체 팩 목록 기준 · 선택 계획은 이 화면에서만 관리 · 개별 조각 ZIP 선택과 독립");
@@ -382,6 +460,27 @@ mod tests{
         assert!(save_plan(&path,"stamp",&BTreeSet::new(),&maps).is_err());
         assert!(load_plan(&path,"other",&input).is_err());
         let (saved,_)=load_plan(&path,"stamp",&input).unwrap();assert_eq!(saved.mappings,maps);
+    }
+    #[test]fn combined_request_blocks_stale_and_conflicting_plans(){
+        let old="assets/minecraft/textures/blocks/a.png";let new="assets/minecraft/textures/block/a.png";
+        let mut plan=Plan{inputs:Some(Inputs{overrides:set(&["pack.mcmeta",old]),source:set(&[old]),target:set(&[new]),changed:BTreeSet::new(),unknown:BTreeSet::new(),groups:groups(&[output("pack.mcmeta","pack.mcmeta","팩 메타데이터")]),metadata_ok:true}),..Default::default()};
+        let maps=vec![Mapping{source:old.into(),target:new.into()}];
+        assert!(export_request(&plan,&BTreeSet::new(),&maps).is_err());
+        plan.bind_snapshot("old","new",Some("stamp"));
+        let request=export_request(&plan,&BTreeSet::new(),&maps).unwrap();
+        assert_eq!(request.outputs.len(),2);assert!(request.names.contains(old));
+        assert!(export_request(&plan,&BTreeSet::from([0]),&maps).is_err());
+        let mut view=View::default();view.dirty=true;assert!(view.export_request(&plan).is_err());
+        plan.inputs.as_mut().unwrap().overrides.insert(new.into());
+        assert!(export_request(&plan,&BTreeSet::new(),&maps).is_err());
+    }
+    #[test]fn combined_zip_entry_bounds_and_paths(){
+        let mut zip=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));let mut total=0;
+        assert!(write_entry(&mut zip,"../bad",b"x",&mut total).is_err());
+        write_entry(&mut zip,"pack.mcmeta",b"{}",&mut total).unwrap();assert_eq!(total,2);
+        let cursor=zip.finish().unwrap();
+        let mut archive=zip::ZipArchive::new(cursor).unwrap();
+        let mut text=String::new();archive.by_name("pack.mcmeta").unwrap().read_to_string(&mut text).unwrap();assert_eq!(text,"{}");
     }
     #[test]fn candidate_selection_uses_validated_draft(){
         let old="assets/minecraft/textures/blocks/a.png";let new="assets/minecraft/textures/block/a.png";

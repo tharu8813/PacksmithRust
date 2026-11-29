@@ -15,6 +15,10 @@ struct Pair{model:String,definition:String,model_bytes:Vec<u8>,definition_bytes:
 #[derive(Default)]
 pub(crate) struct Draft{pairs:Vec<Pair>,issues:Vec<String>,checked:usize,omitted:usize}
 impl Draft{
+    pub(crate) fn combined_bytes(&self,source:&str,path:&str)->Result<&[u8]>{
+        let p=self.pairs.iter().find(|p|p.model==source).context("Missing selected item pair")?;
+        if path==p.model{Ok(&p.model_bytes)}else if path==p.definition{Ok(&p.definition_bytes)}else{bail!("Unknown selected item output")}
+    }
     pub(crate) fn planned(&self)->impl Iterator<Item=(&str,&str)>{self.pairs.iter().map(|p|(p.model.as_str(),p.definition.as_str()))}
     pub(crate) fn diagnostics(&self)->impl Iterator<Item=&str>{self.issues.iter().map(String::as_str)}
     pub(crate) fn omitted(&self)->usize{self.omitted}
