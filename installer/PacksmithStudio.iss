@@ -68,8 +68,9 @@ function IsEmptyDirectory(Dir: String): Boolean;
 var
   FindRec: TFindRec;
 begin
-  Result := True;
+  Result := False;
   if FindFirst(AddBackslash(Dir) + '*', FindRec) then begin
+    Result := True;
     try
       repeat
         if (FindRec.Name <> '.') and (FindRec.Name <> '..') then begin
@@ -89,7 +90,7 @@ var
 begin
   Result := '';
   Raw := WizardDirValue;
-  Dir := RemoveBackslashUnlessRoot(ExpandFileName(Raw));
+  Dir := RemoveBackslash(ExpandFileName(Raw));
   if (Length(Dir) <= 3) or (Copy(Dir, 2, 2) <> ':\') then begin
     Result := 'Choose a dedicated folder on a local drive, not a drive root or network path.';
     Exit;
@@ -110,7 +111,7 @@ begin
   end;
   Previous := GetPreviousData('InstallDir', '');
   if Previous <> '' then begin
-    if CompareText(Dir, RemoveBackslashUnlessRoot(ExpandFileName(Previous))) <> 0 then begin
+    if CompareText(Dir, RemoveBackslash(ExpandFileName(Previous))) <> 0 then begin
       Result := 'Uninstall the previous installation before choosing a different folder.';
       Exit;
     end;
@@ -125,7 +126,7 @@ var
   ErrorText: String;
 begin
   Result := True;
-  if CurPageID = wpSelectDir then begin
+  if (CurPageID = wpSelectDir) and not WizardSilent then begin
     ErrorText := ValidateDestination;
     if ErrorText <> '' then begin
       MsgBox(ErrorText, mbError, MB_OK);
