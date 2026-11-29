@@ -175,7 +175,7 @@ fn evaluate_maps(input:&Inputs,excluded:&BTreeSet<usize>,mappings:&[Mapping])->R
     outputs.extend(validate_maps(input,mappings)?);
     build(&input.overrides,&input.source,&input.target,&input.changed,&input.unknown,&outputs,input.metadata_ok,&AtomicBool::new(false))
 }
-pub(crate) struct ExportRequest{names:BTreeSet<String>,outputs:Vec<Output>,stamp:String}
+pub(crate) struct ExportRequest{names:BTreeSet<String>,outputs:Vec<Output>,stamp:String,target:BTreeSet<String>}
 fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<ExportRequest>{
     let input=p.inputs.as_ref().context("Missing comparison inputs")?;
     let stamp=p.source_stamp.clone().context("Run a fresh comparison with a valid saved-pack fingerprint")?;
@@ -186,7 +186,7 @@ fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result
     if !outputs.iter().any(|o|o.path=="pack.mcmeta"&&o.source=="pack.mcmeta"&&o.kind=="팩 메타데이터"){bail!("Missing mandatory metadata output");}
     if outputs.iter().any(|o|!input.overrides.contains(&o.source)){bail!("Missing saved output source");}
     if input.overrides.len().saturating_add(outputs.len())>MAX_PATHS{bail!("Combined export path limit");}
-    Ok(ExportRequest{names:input.overrides.clone(),outputs,stamp})
+    Ok(ExportRequest{names:input.overrides.clone(),outputs,stamp,target:input.target.clone()})
 }
 const EXPORT_FILE_LIMIT:u64=64*1024*1024;
 const EXPORT_TOTAL_LIMIT:u64=768*1024*1024;
@@ -198,13 +198,57 @@ fn write_entry<W:Write+std::io::Seek>(zip:&mut zip::ZipWriter<W>,name:&str,bytes
     zip.start_file(name,zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored))?;
     zip.write_all(bytes)?;Ok(())
 }
-pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<usize>{
+const AUDIT_DOC_LIMIT:usize=20_000;
+const AUDIT_FILE_LIMIT:usize=2*1024*1024;
+const AUDIT_BYTE_LIMIT:usize=64*1024*1024;
+const AUDIT_EDGE_LIMIT:usize=200_000;
+const AUDIT_ISSUE_LIMIT:usize=256;
+#[derive(Default)]
+pub(crate) struct ReferenceAudit{
+    pub checked:usize,pub edges:usize,pub missing:usize,pub invalid:usize,
+    pub skipped:usize,pub truncated:usize,pub omitted:usize,pub issues:Vec<String>,
+    read:usize,
+}
+impl ReferenceAudit{
+    fn note(&mut self,msg:String){
+        if self.issues.len()<AUDIT_ISSUE_LIMIT{self.issues.push(msg.chars().take(2048).collect());}else{self.omitted+=1;}
+    }
+    fn inspect(&mut self,name:&str,bytes:&[u8],known:&BTreeSet<String>,cancel:&AtomicBool)->Result<()>{
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        if !crate::references::supported(name){return Ok(());}
+        if self.checked>=AUDIT_DOC_LIMIT||bytes.len()>AUDIT_FILE_LIMIT||self.read.saturating_add(bytes.len())>AUDIT_BYTE_LIMIT||self.edges>=AUDIT_EDGE_LIMIT{
+            self.skipped+=1;self.note(format!("{name}: 참조 검사 한도 초과"));return Ok(());
+        }
+        self.checked+=1;self.read+=bytes.len();
+        let value=match serde_json::from_slice::<serde_json::Value>(bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(bytes)){
+            Ok(v) if v.is_object()=>v,
+            _=>{self.invalid+=1;self.note(format!("{name}: JSON 객체 읽기 실패"));return Ok(());}
+        };
+        let links=crate::references::direct(name,&value);
+        for link in links{
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            if self.edges>=AUDIT_EDGE_LIMIT{
+                self.truncated+=1;self.note(format!("{name}: 일부 참조 검사 생략"));break;
+            }
+            self.edges+=1;
+            if !known.contains(&link.target){
+                self.missing+=1;self.note(format!("{name}: {} → {} · 최종 팩/대상 바닐라에 경로 없음",link.role,link.target));
+            }
+        }
+        Ok(())
+    }
+}
+pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub audit:ReferenceAudit}
+pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<ExportSummary>{
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
     let project=p.dir.canonicalize()?;
     if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
     let destination=parent.join(path.file_name().context("Missing ZIP filename")?);
     if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
+    let mut known=request.target;
+    known.extend(request.names.iter().cloned());known.extend(request.outputs.iter().map(|o|o.path.clone()));
+    let mut audit=ReferenceAudit::default();
     let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
     for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
     let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
@@ -219,6 +263,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atla
             hash.update((name.len()as u64).to_le_bytes());hash.update(name.as_bytes());hash.update((bytes.len()as u64).to_le_bytes());hash.update(&bytes);
             let proposals=by_source.get(name.as_str());
             if !proposals.is_some_and(|v|v.iter().any(|o|o.path==*name)){
+                audit.inspect(name,&bytes,&known,cancel)?;
                 write_entry(&mut zip,name,&bytes,&mut total)?;count+=1;
             }
             if let Some(proposals)=proposals{
@@ -232,6 +277,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atla
                         "팩 메타데이터"=>std::borrow::Cow::Borrowed(metadata.combined_bytes()?),
                         _=>bail!("Unsupported converter output"),
                     };
+                    audit.inspect(&o.path,converted.as_ref(),&known,cancel)?;
                     write_entry(&mut zip,&o.path,converted.as_ref(),&mut total)?;count+=1;
                 }
             }
@@ -243,7 +289,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atla
     }
     tmp.as_file().sync_all()?;
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
-    tmp.persist_noclobber(destination)?;Ok(count)
+    tmp.persist_noclobber(&destination)?;Ok(ExportSummary{files:count,path:destination,audit})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -473,6 +519,28 @@ mod tests{
         let mut view=View::default();view.dirty=true;assert!(view.export_request(&plan).is_err());
         plan.inputs.as_mut().unwrap().overrides.insert(new.into());
         assert!(export_request(&plan,&BTreeSet::new(),&maps).is_err());
+    }
+    #[test]fn reference_audit_uses_final_paths_and_bytes(){
+        let mut audit=ReferenceAudit::default();let cancel=AtomicBool::new(false);
+        let name="assets/minecraft/models/block/a.json";
+        let known=set(&["assets/minecraft/models/block/base.json","assets/minecraft/textures/block/new.png"]);
+        audit.inspect(name,br##"{"parent":"block/base","textures":{"a":"block/new","b":"#a","c":"block/missing"}}"##,&known,&cancel).unwrap();
+        assert_eq!(audit.checked,1);assert_eq!(audit.edges,3);assert_eq!(audit.missing,1);
+        assert!(audit.issues[0].contains("block/missing.png"));
+        audit.inspect("assets/minecraft/items/a.json",b"[]",&known,&cancel).unwrap();
+        assert_eq!(audit.invalid,1);
+        audit.inspect("assets/minecraft/sounds.json",b"not json",&known,&cancel).unwrap();
+        assert_eq!(audit.checked,2);
+        cancel.store(true,Ordering::Relaxed);assert!(audit.inspect(name,b"{}",&known,&cancel).is_err());
+    }
+    #[test]fn reference_audit_limits_are_visible(){
+        let mut audit=ReferenceAudit{edges:AUDIT_EDGE_LIMIT-1,..Default::default()};
+        let cancel=AtomicBool::new(false);let known=BTreeSet::new();let name="assets/minecraft/models/block/a.json";
+        audit.inspect(name,br#"{"textures":{"a":"block/a","b":"block/b"}}"#,&known,&cancel).unwrap();
+        assert_eq!(audit.edges,AUDIT_EDGE_LIMIT);assert_eq!(audit.truncated,1);
+        audit.inspect(name,b"{}",&known,&cancel).unwrap();assert_eq!(audit.skipped,1);
+        for _ in 0..AUDIT_ISSUE_LIMIT{audit.note("extra".into());}
+        assert_eq!(audit.issues.len(),AUDIT_ISSUE_LIMIT);assert!(audit.omitted>0);
     }
     #[test]fn combined_zip_entry_bounds_and_paths(){
         let mut zip=zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));let mut total=0;
