@@ -41,7 +41,7 @@ def run():
                 else:
                     time.sleep(0.1)
             xdo("windowfocus", "--sync", win)
-            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click", "click", "click")
+            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click", "click", "click", "click", "keyboard-tab")
             for step, action in enumerate(expected):
                 path = Path(tmp) / f"step-{step}.json"
                 while not path.is_file():
@@ -55,7 +55,7 @@ def run():
                     raise RuntimeError("Invalid widget coordinate")
                 print(f"Input step {step}: {action} ({x}, {y})", flush=True)
                 check()
-                if action not in ("save", "save-all"):
+                if action not in ("save", "save-all", "keyboard-tab"):
                     xdo("mousemove", "--window", win, str(x), str(y))
                     xdo("mousedown", "1")
                     time.sleep(0.10)
@@ -68,6 +68,28 @@ def run():
                     time.sleep(0.15)
                     xdo("key", "Return")
                     xdo("type", "--clearmodifiers", "--delay", "30", "// input smoke")
+                elif action == "keyboard-tab":
+                    ack = Path(tmp) / f"focus-{step}.txt"
+                    for _ in range(16):
+                        check()
+                        focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
+                        if focus.stdout.strip() != win:
+                            raise RuntimeError("Smoke window lost focus before Tab")
+                        xdo("key", "--clearmodifiers", "Tab")
+                        until = time.monotonic() + 0.35
+                        while not ack.is_file() and time.monotonic() < until:
+                            check()
+                            time.sleep(0.025)
+                        if ack.is_file():
+                            break
+                    if not ack.is_file() or ack.read_bytes() != b"focused":
+                        raise RuntimeError("Document tab keyboard focus not acknowledged")
+                    check()
+                    focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
+                    if focus.stdout.strip() != win:
+                        raise RuntimeError("Smoke window lost focus before Enter")
+                    xdo("key", "--clearmodifiers", "Return")
+                    print("Activated compact document tab by keyboard", flush=True)
                 elif action in ("save", "save-all"):
                     # One quick chord with no deliberate frame-sized hold.
                     # The application must still persist the edited fixture.

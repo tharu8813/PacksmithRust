@@ -156,7 +156,7 @@ public static class PacksmithSmokeInput {
         [void][PacksmithSmokeInput]::SetForegroundWindow($window)
         Start-Sleep -Milliseconds 200
         Assert-Focus
-        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click")
+        $expected = @("click","search","click","edit","click","click","save","click","save-all","click","click","click","click","keyboard-tab")
         for ($step=0; $step -lt $expected.Count; $step++) {
             $path = Join-Path $InputDirectory "step-$step.json"
             while (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -174,7 +174,7 @@ public static class PacksmithSmokeInput {
             if (-not [PacksmithSmokeInput]::GetClientRect($window,[ref]$rect)) { throw "Client bounds unavailable" }
             if ($command.x -lt 0 -or $command.y -lt 0 -or $command.x -ge $rect.Right -or $command.y -ge $rect.Bottom -or $command.x -ge 16000 -or $command.y -ge 16000) { throw "Widget outside client bounds" }
             Write-Host "Windows input step $($step): $action ($($command.x), $($command.y))"
-            if ($action -notin @("save","save-all")) {
+            if ($action -notin @("save","save-all","keyboard-tab")) {
                 $point = New-Object PacksmithSmokeInput+POINT
                 $point.X = [int]$command.x
                 $point.Y = [int]$command.y
@@ -196,6 +196,22 @@ public static class PacksmithSmokeInput {
             switch ($action) {
                 "search" { Wait-TextFocus $step; Send-Text "test.fsh" }
                 "edit" { Wait-TextFocus $step; Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
+                "keyboard-tab" {
+                    $ack = Join-Path $InputDirectory "focus-$step.txt"
+                    for ($attempt=0; $attempt -lt 16; $attempt++) {
+                        Send-Key 0x09
+                        $wait = [Diagnostics.Stopwatch]::StartNew()
+                        while (-not (Test-Path -LiteralPath $ack -PathType Leaf) -and $wait.Elapsed.TotalMilliseconds -lt 350) {
+                            Assert-Focus
+                            Start-Sleep -Milliseconds 25
+                        }
+                        if (Test-Path -LiteralPath $ack -PathType Leaf) { break }
+                    }
+                    if (-not (Test-Path -LiteralPath $ack -PathType Leaf)) { throw "Document tab keyboard focus not acknowledged" }
+                    Wait-TextFocus $step
+                    Send-Key 0x0D
+                    Write-Host "Activated compact document tab by keyboard"
+                }
                 "save" {
                     Assert-Focus
                     [PacksmithSmokeInput]::QuickSave($false)
