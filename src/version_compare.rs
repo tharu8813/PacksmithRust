@@ -153,10 +153,10 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
 struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>,project:bool,game_test:bool}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<crate::migration_preflight::ExportSummary>,project_name:String,game_name:String,game_view:crate::migration_game_test::View,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<Arc<crate::migration_preflight::ExportSummary>>,project_name:String,game_name:String,game_view:crate::migration_game_test::View,integrity_view:crate::migration_output_diff::IntegrityView,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.project_name.clear();self.game_name.clear();self.game_view=Default::default();self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.project_name.clear();self.game_name.clear();self.game_view=Default::default();self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -167,7 +167,7 @@ impl Panel{
             let result=p.overrides().and_then(|overrides|run(&p,&target,&overrides,&worker_progress,&cancel));
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
+        self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();self.pending=Some(Pending{rx,cancel:flag,progress});Ok(())
     }
     fn poll(&mut self){
         let Some(p)=&self.pending else{return;};
@@ -186,7 +186,7 @@ impl Panel{
             let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,output,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.diff_view=Default::default();self.game_view=Default::default();self.report_notice=None;Ok(())
+        self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.diff_view=Default::default();self.game_view=Default::default();self.report_notice=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
@@ -194,8 +194,8 @@ impl Panel{
         let project=p.project;let game_test=p.game_test;self.export=None;
         let kind=if game_test{"게임 테스트 환경"}else if project{"새 프로젝트"}else{"검토용 ZIP"};
         match result{
-            Ok(summary)=>{self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(summary);}
-            Err(e)=>{self.export_notice=Some(format!("{kind} 생성 실패: {e:#}"));self.export_summary=None;}
+            Ok(summary)=>{self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(Arc::new(summary));}
+            Err(e)=>{self.export_notice=Some(format!("{kind} 생성 실패: {e:#}"));self.export_summary=None;self.integrity_view=Default::default();}
         }
     }
     pub fn show(&mut self,ui:&mut Ui,p:&Project,entries:&[Entry],versions:&[Version])->Option<String>{
@@ -215,7 +215,7 @@ impl Panel{
                         changed|=ui.selectable_value(&mut self.target,v.id.clone(),&v.id).changed();
                     }
                 });
-                if changed{self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+                if changed{self.report=None;self.error=None;self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
             });
             if ui.add_enabled(self.pending.is_none()&&!WORKER.load(Ordering::Acquire)&&!self.target.trim().is_empty(),egui::Button::new("버전 비교")).clicked(){if let Err(e)=self.start(ui,p,entries){self.error=Some(format!("{e:#}"));}}
             if let Some(p)=&self.pending{ui.spinner();ui.label(format!("{}개 비교",p.progress.load(Ordering::Relaxed)));if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}}
@@ -261,6 +261,7 @@ impl Panel{
                 ui.label(format!("마지막 생성 {}: {}",if s.game_test{"게임 테스트 환경"}else if s.project{"프로젝트"}else{"ZIP"},s.path.display()));
                 if s.project{ui.weak("프로젝트 열기 메뉴에서 위 폴더를 선택하면 대상 버전으로 편집할 수 있습니다.");}
                 if s.game_test{ui.collapsing("수동 게임 호환성 검토",|ui|self.game_view.show(ui,&s.path,&s.target_version));}
+                ui.collapsing("출력 파일 무결성 검사",|ui|self.integrity_view.show(ui,s));
                 ui.collapsing("실제 변환 전후 파일 비교",|ui|self.diff_view.show(ui,&s.diff));
                 ui.label(format!("생성 시점 수동 검토 행 {}개 · 실제 게임 호환성 보증 아님",s.review_count));
                 ui.horizontal_wrapped(|ui|{
