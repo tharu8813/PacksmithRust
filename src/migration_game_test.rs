@@ -92,8 +92,14 @@ fn resource_paths(id:&str,k:Kind)->Vec<String>{
     let mut add=|relative:&str|{let n=format!("assets/{ns}/{relative}");if crate::core::safe_path(&n).is_ok(){out.insert(n);}};
     let qualified=["textures/","models/","blockstates/","items/","shaders/","sounds/","atlases/","font/","lang/","particles/"].iter().any(|p|tail.starts_with(p))||tail=="sounds.json";
     if qualified{add(tail);}
+    let known_suffix=[".png.mcmeta",".png",".json",".vsh",".fsh",".glsl",".vert",".frag",".ogg"].into_iter().find(|s|tail.ends_with(s));
     let mut with_suffix=|prefix:&str,suffix:&str|{
+        if qualified&&!tail.starts_with(prefix){return;}
         let relative=tail.strip_prefix(prefix).unwrap_or(tail);
+        if known_suffix.is_some_and(|s|s!=suffix){
+            if !(suffix==".png.mcmeta"&&known_suffix==Some(".png")){return;}
+            add(&format!("{prefix}{relative}.mcmeta"));return;
+        }
         let relative=if relative.ends_with(suffix){relative.to_owned()}else{format!("{relative}{suffix}")};
         add(&format!("{prefix}{relative}"));
     };
@@ -130,11 +136,12 @@ fn resource_paths(id:&str,k:Kind)->Vec<String>{
     }
     out.into_iter().collect()
 }
-fn matching_entries<'a>(f:&Finding,catalog:&std::collections::BTreeMap<&str,&'a crate::catalog::Entry>)->Vec<&'a crate::catalog::Entry>{
+fn matching_entries<'a>(f:&Finding,entries:&'a [crate::catalog::Entry])->Vec<&'a crate::catalog::Entry>{
     let mut names=std::collections::BTreeSet::new();
     for id in &f.ids{names.extend(resource_paths(id,f.kind));}
     if f.kind==Kind::Metadata&&f.message.to_ascii_lowercase().contains("pack.mcmeta"){names.insert("pack.mcmeta".into());}
-    names.iter().filter_map(|name|catalog.get(name.as_str()).copied()).collect()
+    // catalog::build emits entries in sorted BTreeSet order.
+    names.iter().filter_map(|name|entries.binary_search_by(|e|e.name.as_str().cmp(name.as_str())).ok().map(|i|&entries[i])).collect()
 }
 fn scan(text:&str)->LogReview{
     let mut r=LogReview::default();
@@ -215,7 +222,6 @@ impl View{
                 ui.add_enabled(r.reloads>0,egui::Checkbox::new(&mut self.latest_reload_only,"마지막 리로드 이후만"));
             });
             ui.weak(format!("파일 연결은 현재 원본 프로젝트 ({source}) 카탈로그 기준입니다. 대상 게임 ({target})의 파일이나 생성한 테스트 팩을 직접 열지 않습니다. 후보는 원인 확정이 아닙니다."));
-            let catalog:std::collections::BTreeMap<_,_>=entries.iter().map(|e|(e.name.as_str(),e)).collect();
             let mut shown=0;
             egui::ScrollArea::vertical().id_salt("game-test-log").max_height(300.).show(ui,|ui|{
                 for f in &r.findings{
@@ -226,7 +232,7 @@ impl View{
                         ui.label(&f.message);
                         if !f.ids.is_empty(){ui.weak(format!("리소스 ID 후보: {}",f.ids.join(", ")));}
                         ui.weak(f.kind.hint());
-                        let matches=matching_entries(f,&catalog);
+                        let matches=matching_entries(f,entries);
                         if matches.is_empty(){
                             if !f.ids.is_empty()||f.kind==Kind::Metadata{ui.weak("현재 프로젝트 카탈로그에 연결 가능한 파일 없음 · 대상 버전 차이 또는 누락 가능");}
                         }else{
@@ -289,7 +295,6 @@ mod tests{
         let p=crate::core::Project::create(t.path().join("project"),"test".into(),v,(15,0)).unwrap();
         for name in ["assets/demo/models/block/stone.json","assets/demo/textures/block/stone.png","assets/demo/shaders/core/test.fsh","assets/demo/sounds.json","assets/demo/sounds/test.ogg"]{p.save(name,b"{}").unwrap();}
         let entries=crate::catalog::build(&p).unwrap();
-        let index=entries.iter().map(|e|(e.name.as_str(),e)).collect();
         let r=scan(concat!(
             "[Render thread/WARN]: Missing model demo:block/stone\n",
             "[Render thread/ERROR]: Shader demo:core/test.fsh failed\n",
@@ -297,12 +302,14 @@ mod tests{
             "[Render thread/ERROR]: Invalid pack.mcmeta\n",
             "[Render thread/WARN]: Missing texture demo:missing\n"
         ));
-        let names=|i:usize|matching_entries(&r.findings[i],&index).iter().map(|e|e.name.clone()).collect::<Vec<_>>();
+        let names=|i:usize|matching_entries(&r.findings[i],&entries).iter().map(|e|e.name.clone()).collect::<Vec<_>>();
         assert_eq!(names(0),vec!["assets/demo/models/block/stone.json","assets/demo/textures/block/stone.png"]);
         assert_eq!(names(1),vec!["assets/demo/shaders/core/test.fsh"]);
         assert_eq!(names(2),vec!["assets/demo/sounds.json","assets/demo/sounds/test.ogg"]);
         assert_eq!(names(3),vec!["pack.mcmeta"]);
         assert!(names(4).is_empty());
+        assert_eq!(resource_paths("demo:shaders/core/test.fsh",Kind::Shader),vec!["assets/demo/shaders/core/test.fsh"]);
+        assert!(!resource_paths("demo:block/stone.png",Kind::Texture).iter().any(|n|n.ends_with(".png.png")));
         for bad in ["demo:../x","demo:/x","../x:a","demo:abc//def","https:example","demo:C:/x","demo:con"]{
             assert!(resource_paths(bad,Kind::Texture).is_empty(),"{bad}");
         }
