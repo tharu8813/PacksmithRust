@@ -175,7 +175,9 @@ fn evaluate_maps(input:&Inputs,excluded:&BTreeSet<usize>,mappings:&[Mapping])->R
     outputs.extend(validate_maps(input,mappings)?);
     build(&input.overrides,&input.source,&input.target,&input.changed,&input.unknown,&outputs,input.metadata_ok,&AtomicBool::new(false))
 }
-pub(crate) struct ExportRequest{names:BTreeSet<String>,outputs:Vec<Output>,stamp:String,target:BTreeSet<String>}
+#[derive(Serialize)]
+struct ReviewRow{path:String,detail:String}
+pub(crate) struct ExportRequest{names:BTreeSet<String>,outputs:Vec<Output>,stamp:String,target:BTreeSet<String>,review_count:usize,review_rows:Vec<ReviewRow>}
 fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result<ExportRequest>{
     let input=p.inputs.as_ref().context("Missing comparison inputs")?;
     let stamp=p.source_stamp.clone().context("Run a fresh comparison with a valid saved-pack fingerprint")?;
@@ -186,7 +188,9 @@ fn export_request(p:&Plan,excluded:&BTreeSet<usize>,mappings:&[Mapping])->Result
     if !outputs.iter().any(|o|o.path=="pack.mcmeta"&&o.source=="pack.mcmeta"&&o.kind=="팩 메타데이터"){bail!("Missing mandatory metadata output");}
     if outputs.iter().any(|o|!input.overrides.contains(&o.source)){bail!("Missing saved output source");}
     if input.overrides.len().saturating_add(outputs.len())>MAX_PATHS{bail!("Combined export path limit");}
-    Ok(ExportRequest{names:input.overrides.clone(),outputs,stamp,target:input.target.clone()})
+    let review_count=checked.counts[Status::Review.index()];
+    let review_rows=checked.rows.iter().filter(|r|r.status==Status::Review).take(MAX_ISSUES).map(|r|ReviewRow{path:r.path.clone(),detail:r.detail.clone()}).collect();
+    Ok(ExportRequest{names:input.overrides.clone(),outputs,stamp,target:input.target.clone(),review_count,review_rows})
 }
 const EXPORT_FILE_LIMIT:u64=64*1024*1024;
 const EXPORT_TOTAL_LIMIT:u64=768*1024*1024;
@@ -498,7 +502,35 @@ impl ReferenceAudit{
         Ok(())
     }
 }
-pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit}
+pub(crate) struct ExportSummary{
+    pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit,
+    pub diff:crate::migration_output_diff::Diff,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,target_version:String,source_stamp:String,
+}
+impl ExportSummary{
+    pub(crate) fn save_report(&self,p:&crate::core::Project,path:&Path)->Result<()>{
+        let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
+        if parent.starts_with(p.dir.canonicalize()?){bail!("Choose a report outside the original project");}
+        if self.project&&parent.starts_with(&self.path){bail!("Choose a report outside the generated project");}
+        let destination=parent.join(path.file_name().context("Missing report filename")?);
+        let a=&self.audit;let s=&self.sound;let sh=&self.shader;
+        let sample=self.diff.sample();
+        let report=serde_json::json!({
+            "schema_version":1,"scope":"creation_snapshot_of_saved_pack_output_bytes_not_live_or_game_validation",
+            "source_version":self.source_version,"target_version":self.target_version,"source_fingerprint_sha1":self.source_stamp,
+            "output_kind":if self.project{"project"}else{"zip"},"output_name":self.path.file_name().map(|x|x.to_string_lossy()),
+            "counts":{"added":self.diff.counts[0],"changed":self.diff.counts[1],"unchanged":self.diff.counts[2],"removed":0},
+            "before_bytes":self.diff.before_bytes,"after_bytes":self.diff.after_bytes,
+            "rows":sample,"omitted_rows":self.diff.len().saturating_sub(sample.len()),
+            "manual_review":{"count":self.review_count,"rows":self.review_rows,"omitted":self.review_count.saturating_sub(self.review_rows.len())},
+            "references":{"checked":a.checked,"edges":a.edges,"missing":a.missing,"invalid":a.invalid,"skipped":a.skipped,"truncated":a.truncated,"vanilla_read":a.vanilla_checked,"vanilla_unreadable":a.vanilla_unreadable,"deferred":a.deferred,"parent_cycles":a.parent_cycles,"alias_contexts":a.alias_contexts,"alias_missing":a.alias_missing,"alias_cycles":a.alias_cycles,"alias_incomplete":a.alias_incomplete,"issues":a.issues,"omitted":a.omitted},
+            "sound":{"documents":s.documents,"events":s.events,"files":s.files,"event_links":s.event_links,"missing":s.missing,"invalid":s.invalid,"cycles":s.cycles,"incomplete":s.incomplete,"issues":s.issues,"omitted":s.omitted},
+            "shader":{"documents":sh.documents,"vanilla":sh.vanilla,"imports":sh.imports,"stages":sh.stages,"missing":sh.missing,"invalid":sh.invalid,"cycles":sh.cycles,"incomplete":sh.incomplete,"issues":sh.issues,"omitted":sh.omitted}
+        });
+        let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
+        serde_json::to_writer_pretty(&mut tmp,&report)?;tmp.as_file().sync_all()?;
+        tmp.persist_noclobber(&destination)?;Ok(())
+    }
+}
 pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,output:Destination,cancel:&AtomicBool)->Result<ExportSummary>{
     let path=output.path()?;
     let project_output=output.is_project();
@@ -521,6 +553,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     let mut pack_paths=request.names.clone();pack_paths.extend(request.outputs.iter().map(|o|o.path.clone()));
     let mut known=request.target;
     known.extend(pack_paths.iter().cloned());
+    let mut diff=crate::migration_output_diff::Diff::default();
     let mut audit=ReferenceAudit::default();
     let mut sound=crate::migration_sound_audit::Audit::default();
     let mut shader=crate::migration_shader_audit::Audit::default();
@@ -541,7 +574,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
                 audit.inspect(name,&bytes,&known,cancel)?;
                 sound.observe(name,&bytes,cancel)?;
                 shader.observe(name,&bytes,cancel)?;
-                sink.write(name,&bytes,&mut total)?;count+=1;
+                sink.write(name,&bytes,&mut total)?;diff.record(name,name,None,&bytes,&bytes)?;count+=1;
             }
             if let Some(proposals)=proposals{
                 for o in proposals{
@@ -557,12 +590,13 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
                     audit.inspect(&o.path,converted.as_ref(),&known,cancel)?;
                     sound.observe(&o.path,converted.as_ref(),cancel)?;
                     shader.observe(&o.path,converted.as_ref(),cancel)?;
-                    sink.write(&o.path,converted.as_ref(),&mut total)?;count+=1;
+                    sink.write(&o.path,converted.as_ref(),&mut total)?;diff.record(&o.path,name,Some(o.kind),&bytes,converted.as_ref())?;count+=1;
                 }
             }
         }
         sink.finish()?;
     }
+    diff.verify(&request.names,&pack_paths,read,total,cancel)?;
     audit.follow_vanilla(&pack_paths,&known,cancel,|name,limit|{
         let path=vanilla.local(name).context("Offline target resource unavailable")?;
         let file=std::fs::File::open(path)?;
@@ -593,7 +627,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     }
     let name=match &output{Destination::Project{name,..}=>Some(name.as_str()),_=>None};
     stage.publish(&destination,target_version,name,cancel)?;
-    Ok(ExportSummary{files:count,path:destination,project:project_output,audit,sound,shader})
+    Ok(ExportSummary{files:count,path:destination,project:project_output,audit,sound,shader,diff,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -898,6 +932,34 @@ mod tests{
         audit.inspect(name,b"{}",&known,&cancel).unwrap();assert_eq!(audit.skipped,1);
         for _ in 0..AUDIT_ISSUE_LIMIT{audit.note("extra".into());}
         assert_eq!(audit.issues.len(),AUDIT_ISSUE_LIMIT);assert!(audit.omitted>0);
+    }
+    #[test]fn combined_export_records_actual_diff_and_report(){
+        let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");
+        let p=crate::core::Project::create(t.path().join("source"),"Source".into(),crate::core::Vanilla::open(&cache,"1.20.1").unwrap(),(15,0)).unwrap();
+        let old="assets/test/textures/old.png";let new="assets/test/textures/new.png";
+        p.save(old,b"exact copied bytes").unwrap();
+        let target="1.21.1";let folder=cache.join("versions").join(target);std::fs::create_dir_all(&folder).unwrap();
+        let mut ready=crate::core::Ready::default();ready.format=Some((34,0));ready.files.insert(new.into());
+        std::fs::write(folder.join("ready.json"),serde_json::to_vec(&ready).unwrap()).unwrap();
+        let flag=AtomicBool::new(false);let names=p.migration_export_names(&flag).unwrap();let stamp=p.migration_stamp(&names,&flag).unwrap();
+        let metadata=pack_format_migration::run(&p,Some((34,0)),&flag).unwrap();
+        for project in [false,true]{
+            let request=ExportRequest{names:names.clone(),outputs:vec![output("pack.mcmeta","pack.mcmeta","팩 메타데이터"),output(new,old,"직접 복사 매핑")],stamp:stamp.clone(),target:ready.files.clone(),review_count:1,review_rows:vec![ReviewRow{path:old.into(),detail:"review".into()}]};
+            let destination=if project{Destination::Project{parent:t.path().to_owned(),name:"converted".into()}}else{Destination::Zip(t.path().join("converted.zip"))};
+            let summary=export_combined(&p,target,request,&Default::default(),&Default::default(),&Default::default(),&metadata,destination,&flag).unwrap();
+            assert_eq!(summary.diff.counts,[1,1,1]);assert_eq!(summary.files,3);
+            if project{assert_eq!(std::fs::read(summary.path.join("pack").join(new)).unwrap(),b"exact copied bytes");}
+            else{
+                let mut z=zip::ZipArchive::new(std::fs::File::open(&summary.path).unwrap()).unwrap();let mut bytes=Vec::new();
+                z.by_name(new).unwrap().read_to_end(&mut bytes).unwrap();assert_eq!(bytes,b"exact copied bytes");
+            }
+            let report=t.path().join(if project{"project.json"}else{"zip.json"});
+            summary.save_report(&p,&report).unwrap();assert!(summary.save_report(&p,&report).is_err());
+            let data:serde_json::Value=serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
+            assert_eq!(data["counts"]["added"],1);assert_eq!(data["manual_review"]["count"],1);assert_eq!(data["target_version"],target);
+            assert!(summary.save_report(&p,&p.dir.join("report.json")).is_err());
+        }
+        assert_eq!(p.migration_stamp(&names,&flag).unwrap(),stamp);
     }
     #[test]fn new_project_stage_opens_with_target_and_exact_bytes(){
         let dir=tempfile::tempdir().unwrap();let dest=dir.path().join("converted");let flag=AtomicBool::new(false);
