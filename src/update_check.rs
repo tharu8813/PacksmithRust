@@ -142,14 +142,16 @@ impl Panel{
         if let Some(p)=&self.pending{
             let result=match p.rx.try_recv(){Ok(r)=>Some(r),Err(mpsc::TryRecvError::Empty)=>None,Err(mpsc::TryRecvError::Disconnected)=>Some(Err(anyhow::anyhow!("Update worker stopped")))};
             if let Some(result)=result{
+                let cancelled=p.cancel.load(Ordering::Relaxed);
+                let was_check=p.size.is_none();
                 self.pending=None;
-                match result{
+                if cancelled&&was_check{self.notice=Some("업데이트 확인 취소 · 다시 확인할 수 있습니다.".into());}else{match result{
                     Ok(Message::Checked(Check::NoRelease))=>self.notice=Some("공개 정식 릴리스가 없거나 접근할 수 없습니다.".into()),
                     Ok(Message::Checked(Check::Current))=>self.notice=Some("현재 버전보다 새로운 정식 릴리스가 없습니다.".into()),
                     Ok(Message::Checked(Check::Available(u)))=>self.update=Some(u),
                     Ok(Message::Downloaded(path))=>{self.saved=Some(path);self.notice=Some("다운로드 및 SHA-256 검사 완료 · 자동 실행하지 않습니다.".into());},
-                    Err(e)=>self.notice=Some(format!("업데이트 작업 실패: {e:#}")),
-                }
+                    Err(e)=>self.notice=Some(format!("업데이트 작업 실패: {e:#} · 다시 시도할 수 있습니다.")),
+                }}
             }
         }
         if automatic&&!self.auto_attempted&&self.pending.is_none(){
@@ -200,6 +202,11 @@ mod tests{
         ]})
     }
     fn asset()->Asset{let Check::Available(u)=parse_release(&serde_json::to_vec(&release()).unwrap(),&Version::parse("0.1.0").unwrap()).unwrap()else{panic!("expected update")};u.assets[0].clone()}
+    #[test]fn automatic_check_is_off_by_default_and_tick_does_not_start_network(){
+        let mut panel=Panel::default();let ctx=egui::Context::default();
+        panel.tick(&ctx,false);assert!(!panel.auto_attempted);assert!(panel.pending.is_none());
+        panel.auto_attempted=true;panel.tick(&ctx,true);assert!(panel.pending.is_none());
+    }
     #[test]fn stable_release_and_no_downgrade(){
         let bytes=serde_json::to_vec(&release()).unwrap();
         assert!(matches!(parse_release(&bytes,&Version::parse("0.1.0").unwrap()).unwrap(),Check::Available(_)));
