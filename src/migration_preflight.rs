@@ -211,16 +211,18 @@ pub(crate) enum Destination{
     Zip(std::path::PathBuf),
     Project{parent:std::path::PathBuf,name:String},
     GameTest{parent:std::path::PathBuf,name:String},
+    GameRefresh{previous:std::sync::Arc<ExportSummary>},
 }
 impl Destination{
     pub(crate) fn is_project(&self)->bool{matches!(self,Self::Project{..})}
-    pub(crate) fn is_game_test(&self)->bool{matches!(self,Self::GameTest{..})}
+    pub(crate) fn is_game_test(&self)->bool{matches!(self,Self::GameTest{..}|Self::GameRefresh{..})}
     pub(crate) fn valid_name(name:&str)->bool{
         !name.is_empty()&&name.trim()==name&&name.len()<=120&&!name.contains('/')&&crate::core::safe_path(name).is_ok()
     }
     fn path(&self)->Result<std::path::PathBuf>{
         match self{
             Self::Zip(path)=>Ok(path.clone()),
+            Self::GameRefresh{previous}=>Ok(previous.path.clone()),
             Self::Project{parent,name}|Self::GameTest{parent,name}=>{
                 if !Self::valid_name(name){bail!("Invalid new project folder name");}
                 Ok(parent.join(name))
@@ -511,6 +513,7 @@ impl ReferenceAudit{
     }
 }
 pub(crate) struct ExportSummary{
+    pub backup:Option<std::path::PathBuf>,
     pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub game_test:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit,
     pub diff:crate::migration_output_diff::Diff,archive_stamp:Option<crate::migration_output_diff::ArchiveStamp>,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,pub target_version:String,source_stamp:String,
 }
@@ -547,6 +550,35 @@ impl ExportSummary{
         tmp.persist_noclobber(&destination)?;Ok(())
     }
 }
+// Swap only the owned test pack. Keep the verified previous pack outside
+// resourcepacks in a unique backup directory, even on successful refresh.
+fn refresh_game_pack(stage:&tempfile::TempDir,root:&Path,previous:&ExportSummary,cancel:&AtomicBool)->Result<std::path::PathBuf>{
+    use std::fs;
+    if !previous.game_test||previous.path!=root||root.canonicalize()?!=root{bail!("Unexpected test game destination");}
+    let pack=crate::core::joined(root,&format!("resourcepacks/{}",crate::migration_game_test::PACK_NAME))?;
+    let staged=stage.path().join("pack");
+    if !staged.join("pack.mcmeta").is_file(){bail!("Missing staged pack metadata");}
+    let backup=tempfile::Builder::new().prefix(".packsmith-review-backup-").tempdir_in(root)?;
+    previous.verify_disk(cancel).context("Existing test pack differs from its previous export; refresh refused")?;
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    // From this point onward finish the swap or attempt rollback, regardless
+    // of cancellation. Keep the old pack outside auto-deleting TempDir.
+    let backup=backup.keep();
+    let old=backup.join("pack");
+    if let Err(e)=fs::rename(&pack,&old){
+        let _=fs::remove_dir(&backup);
+        return Err(e).context("Could not back up existing test pack");
+    }
+    if let Err(e)=fs::rename(&staged,&pack){
+        if matches!(fs::symlink_metadata(&pack),Err(ref missing) if missing.kind()==std::io::ErrorKind::NotFound)
+            &&fs::rename(&old,&pack).is_ok(){
+            let _=fs::remove_dir(&backup);
+            return Err(e).context("Test pack replacement failed; previous pack restored");
+        }
+        bail!("Test pack replacement failed: {e}; previous pack retained at {}",old.display());
+    }
+    Ok(backup)
+}
 pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,output:Destination,cancel:&AtomicBool)->Result<ExportSummary>{
     let path=output.path()?;
     let project_output=output.is_project();let game_test=output.is_game_test();
@@ -554,7 +586,12 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     let project=p.dir.canonicalize()?;
     if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
     let destination=parent.join(path.file_name().context("Missing output name")?);
-    if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
+    if let Destination::GameRefresh{previous}=&output{
+        if !previous.game_test||previous.path!=destination||previous.target_version!=target_version||previous.source_version!=p.meta.version{
+            bail!("Refresh requires the same source and target version and previous game-test destination");
+        }
+        previous.verify_disk(cancel).context("Existing test pack differs from its previous export; refresh refused")?;
+    }else if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
     let vanilla=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
     if vanilla.ready.files!=request.target{bail!("Target vanilla catalog changed; compare again");}
@@ -646,13 +683,18 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         bail!("Saved pack changed during export; compare again");
     }
     let name=match &output{Destination::Project{name,..}=>Some(name.as_str()),_=>None};
+    let mut backup=None;
     if game_test{
         match stage{
-            Stage::Project(dir)=>crate::migration_game_test::publish(&dir,&destination,target_version,cancel)?,
+            Stage::Project(dir)=>{
+                if let Destination::GameRefresh{previous}=&output{
+                    backup=Some(refresh_game_pack(&dir,&destination,previous,cancel)?);
+                }else{crate::migration_game_test::publish(&dir,&destination,target_version,cancel)?;}
+            }
             Stage::Zip(_)=>bail!("Expected staged game test pack"),
         }
     }else{stage.publish(&destination,target_version,name,cancel)?;}
-    Ok(ExportSummary{files:count,path:destination,project:project_output,game_test,audit,sound,shader,diff,archive_stamp,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
+    Ok(ExportSummary{backup,files:count,path:destination,project:project_output,game_test,audit,sound,shader,diff,archive_stamp,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -1006,6 +1048,38 @@ mod tests{
             std::fs::write(changed,b"changed").unwrap();assert!(summary.verify_disk(&flag).is_err());
         }
         assert_eq!(p.migration_stamp(&names,&flag).unwrap(),stamp);
+    }
+    #[test]fn refresh_game_pack_preserves_other_files_and_refuses_modified_pack(){
+        let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");
+        let p=crate::core::Project::create(t.path().join("source"),"Source".into(),crate::core::Vanilla::open(&cache,"1.20.1").unwrap(),(15,0)).unwrap();
+        let target="1.21.1";let folder=cache.join("versions").join(target);std::fs::create_dir_all(&folder).unwrap();
+        let mut ready=crate::core::Ready::default();ready.format=Some((34,0));let asset="assets/test/models/a.json";ready.files.insert(asset.into());
+        std::fs::write(folder.join("ready.json"),serde_json::to_vec(&ready).unwrap()).unwrap();
+        let flag=AtomicBool::new(false);
+        let run=|destination|{
+            let names=p.migration_export_names(&flag).unwrap();let stamp=p.migration_stamp(&names,&flag).unwrap();
+            let metadata=pack_format_migration::run(&p,Some((34,0)),&flag).unwrap();
+            let request=ExportRequest{names,outputs:vec![output("pack.mcmeta","pack.mcmeta","팩 메타데이터")],stamp,target:ready.files.clone(),review_count:0,review_rows:vec![]};
+            export_combined(&p,target,request,&Default::default(),&Default::default(),&Default::default(),&metadata,destination,&flag)
+        };
+        p.save(asset,b"{}").unwrap();
+        let old=std::sync::Arc::new(run(Destination::GameTest{parent:t.path().to_owned(),name:"game".into()}).unwrap());
+        let root=&old.path;let pack=root.join("resourcepacks").join(crate::migration_game_test::PACK_NAME);
+        for name in ["options.txt","saves/world/level.dat","logs/latest.log","resourcepacks/other.zip"]{
+            let path=root.join(name);std::fs::create_dir_all(path.parent().unwrap()).unwrap();std::fs::write(path,b"keep").unwrap();
+        }
+        p.save(asset,br#"{"changed":true}"#).unwrap();
+        flag.store(true,Ordering::Relaxed);
+        assert!(refresh_game_pack(&tempfile::tempdir().unwrap(),root,&old,&flag).is_err());
+        flag.store(false,Ordering::Relaxed);
+        let updated=std::sync::Arc::new(run(Destination::GameRefresh{previous:old.clone()}).unwrap());
+        assert_eq!(updated.path,*root);updated.verify_disk(&flag).unwrap();
+        assert_eq!(std::fs::read(pack.join(asset)).unwrap(),br#"{"changed":true}"#);
+        assert_eq!(std::fs::read(updated.backup.as_ref().unwrap().join("pack").join(asset)).unwrap(),b"{}");
+        for name in ["options.txt","saves/world/level.dat","logs/latest.log","resourcepacks/other.zip"]{assert_eq!(std::fs::read(root.join(name)).unwrap(),b"keep");}
+        std::fs::write(pack.join(asset),b"external").unwrap();
+        assert!(run(Destination::GameRefresh{previous:updated}).is_err());
+        assert_eq!(std::fs::read(pack.join(asset)).unwrap(),b"external");
     }
     #[test]fn new_project_stage_opens_with_target_and_exact_bytes(){
         let dir=tempfile::tempdir().unwrap();let dest=dir.path().join("converted");let flag=AtomicBool::new(false);
