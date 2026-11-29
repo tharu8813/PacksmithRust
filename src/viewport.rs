@@ -221,6 +221,7 @@ impl Preview{
         ui.add_enabled(available,egui::Checkbox::new(&mut self.pbr_enabled,"GPU PBR 조명 (실험)"));
         if let Some(e)=self.depth.pbr_error(){ui.colored_label(Color32::YELLOW,format!("PBR 초기화 실패 · 일반 렌더링: {e}"));}
         if self.pbr_enabled&&available{
+            crate::ui_kit::section(ui,"pbr_light_controls","☀","PBR 조명 설정",false,|ui|{
             ui.horizontal_wrapped(|ui|{
                 ui.add(egui::Slider::new(&mut self.pbr_light.azimuth,-180..=180).text("광원 방위각"));
                 ui.add(egui::Slider::new(&mut self.pbr_light.elevation,-90..=90).text("고도"));
@@ -250,6 +251,7 @@ impl Preview{
                 ui.weak("노멀 A 높이 기반 · 불투명 픽셀만 이동 · 면 UV 경계 밖은 원래 좌표 사용");
                 if ui.button("PBR 조명 초기화").clicked(){*light=Default::default();}
                 ui.weak("절차적 환경광 · 실제 HDR 환경 맵/볼륨 산란 아님 · 선택적 효과는 기본 꺼짐");
+            });
             });
             ui.weak("LabPBR 근사 · 애니메이션 재질은 원본과 동기화 · 미연결 재질 및 조명 끈 면은 일반 렌더링");
         }
@@ -311,7 +313,7 @@ impl Preview{
                         if ui.button("초안 버리기").clicked(){self.draft=None;self.uv=None;self.captured_axis=None;self.ring_drag=None;self.sync_draft(editable);}
                     }
                 });
-                ui.horizontal_wrapped(|ui|{
+                crate::ui_kit::toolbar_frame().show(ui,|ui|{ui.horizontal_wrapped(|ui|{
                     if ui.button("카메라 초기화").clicked(){self.camera=Camera::default();}
                     ui.checkbox(&mut self.wireframe,"와이어프레임");
                     ui.checkbox(&mut self.two_sided,"양면");
@@ -319,7 +321,7 @@ impl Preview{
                     ui.checkbox(&mut self.use_depth,"GPU 깊이 테스트");
                     ui.add_enabled_ui(self.use_depth,|ui|{ui.checkbox(&mut self.blend_alpha,"반투명 혼합");});
                     ui.add(egui::Slider::new(&mut self.camera.zoom,0.3..=4.).text("확대").logarithmic(true));
-                });
+                });});
                 ui.horizontal_wrapped(|ui|{
                     let previous=self.display_context;
                     ui.add_enabled_ui(!self.has_dirty_draft(),|ui|{

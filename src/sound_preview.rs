@@ -677,6 +677,7 @@ impl Preview{
                 self.playback=None;
             }else if !p.sink.is_paused(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
         }
+        crate::ui_kit::toolbar_frame().show(ui,|ui|{
         ui.strong("OGG 사운드 미리보기");
         ui.weak(format!("원본 OGG · {} bytes · PCM 초안은 별도 관리",bytes.len()));
         ui.horizontal_wrapped(|ui|{
@@ -697,6 +698,7 @@ impl Preview{
             if ui.add(egui::Slider::new(&mut self.volume,0..=100).text("볼륨 %")).changed(){
                 if let Some(p)=&self.playback{p.sink.set_volume(volume_gain(self.volume));}
             }
+        });
         });
         if self.busy(){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(p)=&self.edit_pending{ui.horizontal(|ui|{ui.spinner();ui.label("PCM 편집 중");if ui.button("취소").clicked(){p.cancel.store(true,Ordering::Relaxed);}});}

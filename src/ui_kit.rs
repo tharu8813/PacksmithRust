@@ -711,6 +711,14 @@ pub fn toolbar_frame() -> egui::Frame {
 /// Background for an inspector column inside an editor.
 /// Keep a resizable inspector within the current editor region, not the
 /// physical screen. Preserve normal controls at standard window sizes.
+pub(crate) fn shader_panel_heights(available: f32, diagnostics_visible: bool) -> (f32, f32) {
+    let available = available.max(0.0);
+    // Reserve status, autocomplete and frame spacing; prioritize the code.
+    let body = (available - 100.0).max(0.0);
+    let diagnostics = if diagnostics_visible { (body * 0.28).min(130.0) } else { 0.0 };
+    ((body - diagnostics).max(48.0), diagnostics)
+}
+
 pub(crate) fn inspector_widths(available: f32, preferred: f32, limit: f32) -> (f32, f32, f32) {
     let available = available.max(0.0);
     // Retain a useful main work area when there is space for both panels.
@@ -897,6 +905,21 @@ mod tests {
         assert_eq!(compact(9_999), "9999");
         assert_eq!(compact(12_345), "12.3k");
     }
+    #[test]
+    fn shader_panels_prioritize_code_and_reclaim_hidden_diagnostics() {
+        for height in [0.0, 160.0, 320.0, 600.0, 1000.0] {
+            let (code, diagnostics) = shader_panel_heights(height, true);
+            let (expanded, hidden) = shader_panel_heights(height, false);
+            assert!(code >= 48.0 && expanded >= code);
+            assert!((0.0..=130.0).contains(&diagnostics));
+            assert_eq!(hidden, 0.0);
+            if height >= 200.0 {
+                assert!(code + diagnostics <= height - 100.0 + 0.01);
+                assert!(expanded > code);
+            }
+        }
+    }
+
     #[test]
     fn inspector_widths_reserve_workspace_and_bound_defaults() {
         for (preferred, limit) in [(360.0, 620.0), (330.0, 560.0)] {
