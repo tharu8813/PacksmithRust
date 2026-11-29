@@ -558,7 +558,8 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
     let vanilla=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
     if vanilla.ready.files!=request.target{bail!("Target vanilla catalog changed; compare again");}
-    if project_output||game_test{
+    {
+        // ZIP, project and game test must all use the still-current target format.
         let format=vanilla.ready.format.context("Target resource pack format unavailable")?;
         let meta:serde_json::Value=serde_json::from_slice(metadata.combined_bytes()?)?;
         let expected=crate::core::metadata(format,"");
@@ -639,6 +640,8 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         if bytes.len()>limit{bail!("Target shader read limit");}Ok(bytes)
     })?;
     let archive_stamp=stage.verify(&diff,cancel)?;
+    let latest=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
+    if latest.ready.files!=vanilla.ready.files||latest.ready.format!=vanilla.ready.format{bail!("Target catalog or format changed during export; compare again");}
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
@@ -954,6 +957,22 @@ mod tests{
         audit.inspect(name,b"{}",&known,&cancel).unwrap();assert_eq!(audit.skipped,1);
         for _ in 0..AUDIT_ISSUE_LIMIT{audit.note("extra".into());}
         assert_eq!(audit.issues.len(),AUDIT_ISSUE_LIMIT);assert!(audit.omitted>0);
+    }
+    #[test]fn stale_target_format_or_source_never_publishes_zip(){
+        let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");
+        let p=crate::core::Project::create(t.path().join("source"),"Source".into(),crate::core::Vanilla::open(&cache,"1.20.1").unwrap(),(15,0)).unwrap();
+        let target="1.21.1";let folder=cache.join("versions").join(target);std::fs::create_dir_all(&folder).unwrap();
+        let mut ready=crate::core::Ready::default();ready.format=Some((35,0));
+        let ready_path=folder.join("ready.json");std::fs::write(&ready_path,serde_json::to_vec(&ready).unwrap()).unwrap();
+        let flag=AtomicBool::new(false);let names=p.migration_export_names(&flag).unwrap();let stamp=p.migration_stamp(&names,&flag).unwrap();
+        let metadata=pack_format_migration::run(&p,Some((34,0)),&flag).unwrap();
+        let request=||ExportRequest{names:names.clone(),outputs:vec![output("pack.mcmeta","pack.mcmeta","팩 메타데이터")],stamp:stamp.clone(),target:ready.files.clone(),review_count:0,review_rows:vec![]};
+        let dest=t.path().join("stale.zip");
+        let run=|req|export_combined(&p,target,req,&Default::default(),&Default::default(),&Default::default(),&metadata,Destination::Zip(dest.clone()),&flag);
+        assert!(run(request()).err().unwrap().to_string().contains("Target pack format changed"));assert!(!dest.exists());
+        let mut updated=ready.clone();updated.format=Some((34,0));std::fs::write(&ready_path,serde_json::to_vec(&updated).unwrap()).unwrap();
+        p.save("pack.mcmeta",b"{}").unwrap();
+        assert!(run(request()).err().unwrap().to_string().contains("Saved pack changed"));assert!(!dest.exists());
     }
     #[test]fn combined_export_records_actual_diff_and_report(){
         let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");
