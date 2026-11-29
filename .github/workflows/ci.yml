@@ -23,6 +23,9 @@ jobs:
             }
           }
           if ($failed) { throw "PowerShell syntax validation failed" }
+      - name: Test release signature and checksum policy
+        shell: pwsh
+        run: ./scripts/test_release_signature.ps1
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check --all-targets --locked
       - run: cargo test --locked
@@ -42,6 +45,13 @@ jobs:
       - name: Test real version upgrade and installation repair
         shell: pwsh
         run: ./scripts/test_installer_upgrade.ps1
+      - name: Verify distribution signatures and checksums
+        shell: pwsh
+        run: |
+          ./scripts/verify_distribution.ps1
+          $rejected = $false
+          try { ./scripts/verify_distribution.ps1 -RequireSigned -ExpectedThumbprint ("A" * 40) } catch { $rejected = $true }
+          if (-not $rejected) { throw "Unsigned CI artifacts unexpectedly passed strict signing policy" }
       - name: Ensure application version and lockfile were not changed
         run: git diff --exit-code -- Cargo.toml Cargo.lock
       - uses: actions/upload-artifact@v4
@@ -53,6 +63,7 @@ jobs:
             dist/PacksmithStudio-*-windows-*.zip.sha256
             dist/PacksmithStudio-*-windows-x64-setup.exe
             dist/PacksmithStudio-*-windows-x64-setup.exe.sha256
+            dist/release-verification.json
           if-no-files-found: error
   gl-smoke:
     runs-on: ubuntu-latest

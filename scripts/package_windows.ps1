@@ -5,6 +5,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 . (Join-Path $PSScriptRoot "dependency_notices.ps1")
+. (Join-Path $PSScriptRoot "release_signature.ps1")
 $exe = Get-Item -LiteralPath $Executable
 $metadata = cargo metadata --no-deps --format-version 1 --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
@@ -76,6 +77,8 @@ try {
     New-Item -ItemType Directory -Path $payload | Out-Null
     $copy = Join-Path $payload "PacksmithStudio.exe"
     Copy-Item -LiteralPath $exe.FullName -Destination $copy
+    $authenticode = Get-PacksmithSignature -Path $copy
+    Assert-PacksmithSignature -Signature $authenticode
     Copy-Item -LiteralPath "Cargo.lock" -Destination (Join-Path $payload "Cargo.lock")
     $notices = New-DependencyNotices -Packages $resolvedPackages -Payload $payload
     Test-DependencyNotices -Payload $payload
@@ -98,7 +101,8 @@ try {
         platform = "windows"
         architecture = $arch
         channel = "source-preview"
-        signature = "not_verified_by_packager"
+        signature = "windows_authenticode_observed_not_release_approval"
+        authenticode = $authenticode
         dependency_inventory = [ordered]@{
             name = "dependency-inventory.json"
             sha256 = (Get-FileHash -LiteralPath $inventoryPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -128,7 +132,7 @@ Packsmith Studio $version - Windows $arch (source preview)
 Extract this ZIP before launching PacksmithStudio.exe.
 Requires a compatible Windows system and OpenGL graphics driver.
 Minecraft Java Edition assets are prepared separately inside the editor.
-This preview is not a signed installer or a verified public release.
+This is a source preview, not a verified public release. See manifest.json for observed Authenticode status.
 Cargo.lock and dependency-inventory.json record the resolved dependency graph and declared licenses.
 THIRD-PARTY-NOTICES.txt and third-party-index.json describe collected upstream license and notice files under third-party/.
 Collection is heuristic; missing text and warnings require manual review. No legal clearance or Packsmith license grant is implied.
