@@ -8,14 +8,13 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
-cargo test
+cargo test --locked
 if errorlevel 1 goto fail
-cargo build --release
+cargo build --release --locked
 if errorlevel 1 goto fail
-if not exist dist mkdir dist
-copy /Y "target\release\packsmith-studio.exe" "dist\PacksmithStudio.exe" >nul
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\package_windows.ps1"
 if errorlevel 1 goto fail
-echo Built dist\PacksmithStudio.exe
+echo Built dist\PacksmithStudio.exe and versioned ZIP package
 pause
 exit /b 0
 :fail
