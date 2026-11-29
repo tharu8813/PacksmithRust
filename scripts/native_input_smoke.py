@@ -41,7 +41,7 @@ def run():
                 else:
                     time.sleep(0.1)
             xdo("windowfocus", "--sync", win)
-            expected = ("click", "search", "click", "edit", "click", "click", "save", "click")
+            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click")
             for step, action in enumerate(expected):
                 path = Path(tmp) / f"step-{step}.json"
                 while not path.is_file():
@@ -55,7 +55,7 @@ def run():
                     raise RuntimeError("Invalid widget coordinate")
                 print(f"Input step {step}: {action} ({x}, {y})", flush=True)
                 check()
-                if action != "save":
+                if action not in ("save", "save-all"):
                     xdo("mousemove", "--window", win, str(x), str(y))
                     xdo("mousedown", "1")
                     time.sleep(0.10)
@@ -68,7 +68,7 @@ def run():
                     time.sleep(0.15)
                     xdo("key", "Return")
                     xdo("type", "--clearmodifiers", "--delay", "30", "// input smoke")
-                elif action == "save":
+                elif action in ("save", "save-all"):
                     # One quick chord with no deliberate frame-sized hold.
                     # The application must still persist the edited fixture.
                     check()
@@ -77,12 +77,12 @@ def run():
                     if focus.stdout.strip() != win:
                         raise RuntimeError("Smoke window lost focus before save")
                     try:
-                        xdo("key", "--delay", "0", "ctrl+s")
+                        xdo("key", "--delay", "0", "ctrl+shift+s" if action == "save-all" else "ctrl+s")
                     except Exception:
                         # Best-effort release on a partial injection failure.
-                        xdo("keyup", "s", "Control_L")
+                        xdo("keyup", "s", "Shift_L", "Control_L")
                         raise
-                    print("Sent Ctrl+S without a hold", flush=True)
+                    print("Sent " + ("Ctrl+Shift+S" if action == "save-all" else "Ctrl+S") + " without a hold", flush=True)
             code = proc.wait(timeout=max(1, deadline - time.monotonic()))
             if code != 0:
                 raise RuntimeError(f"Application failed after input: {code}")

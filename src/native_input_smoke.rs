@@ -5,19 +5,22 @@ use anyhow::{ensure,Context,Result};
 use eframe::egui;
 use serde::Serialize;
 use std::{io::Write,path::PathBuf};
-pub(crate) const STEPS:u32=8;
+pub(crate) const STEPS:u32=10;
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
+const LANG:&str="assets/smoke/lang/en_us.json";
+const BATCH_LANG:&str="Saved by native batch shortcut";
+const BATCH_SHADER:&str="// batch shortcut smoke";
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
@@ -27,7 +30,8 @@ impl Input{
         let (expected,action)=match self.stage{
             0=>("library","click"),1=>("search","search"),2=>("shader-resource","click"),
             3=>("shader-text","edit"),4=>("close","click"),5=>("cancel","click"),
-            6=>("close","save"),7=>("close","click"),_=>return Ok(()),
+            6=>("close","save"),7=>("close","click"),
+            8 if self.batch_ready=>("close","save-all"),9=>("close","click"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
         if self.issued{
@@ -35,7 +39,7 @@ impl Input{
             // mouse. OS cursor positioning alone is not a frame acknowledgment.
             // This observes real events; it never sets focus or alters input.
             #[cfg(windows)]
-            if self.stage!=6{
+            if !matches!(self.stage,6|8){
                 let scale=response.ctx.pixels_per_point();
                 let pointer=response.ctx.input(|i|i.pointer.hover_pos()).map(|p|((p.x*scale).round()as i32,(p.y*scale).round()as i32));
                 let near=pointer.zip(self.last_center).is_some_and(|(p,c)|p.0.abs_diff(c.0)<=4&&p.1.abs_diff(c.1)<=4);
@@ -74,10 +78,28 @@ impl Input{
         tmp.persist_noclobber(self.dir.join(format!("step-{}.json",self.stage)))?;
         self.issued=true;Ok(())
     }
-    pub(crate) fn drive(&mut self,app:&App)->Result<()>{
+    pub(crate) fn drive(&mut self,app:&mut App,ctx:&egui::Context)->Result<()>{
         self.search_len=app.search.chars().count();self.search_prefix="test.fsh".starts_with(&app.search);
         ensure!(app.error.is_none(),"Unexpected input workflow error: {:?}",app.error);
-        if !self.issued||app.pending.is_some()||!self.active(){return Ok(());}
+        if app.pending.is_some()||!self.active(){return Ok(());}
+        // Prepare two dirty fixture tabs only after the original eight
+        // native input steps. Actual save-all must be triggered by OS input.
+        if self.stage==8&&!self.batch_ready{
+            if app.docs.len()==1{
+                ensure!(app.docs[0].name==LANG&&!app.docs[0].dirty(),"Unexpected batch fixture starting tab");
+                app.open_resource(SHADER.into(),ctx);
+                return Ok(());
+            }
+            ensure!(app.docs.len()==2&&app.active==Some(1)&&app.docs[0].name==LANG&&app.docs[1].name==SHADER&&!app.any_dirty(),"Unexpected batch fixture tabs");
+            let Content::Json{value,..}=&mut app.docs[0].content else{anyhow::bail!("Expected JSON batch fixture");};
+            value["block.smoke.test"]=serde_json::json!(BATCH_LANG);
+            let Content::Shader{code,..}=&mut app.docs[1].content else{anyhow::bail!("Expected shader batch fixture");};
+            ensure!(code.contains(MARKER)&&!code.contains(BATCH_SHADER),"Unexpected shader fixture content");
+            code.push_str("\n");code.push_str(BATCH_SHADER);code.push('\n');
+            ensure!(app.docs.iter().all(|d|d.dirty()),"Batch fixture tabs not dirty");
+            self.batch_ready=true;
+        }
+        if !self.issued{return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
         let shader=doc.filter(|d|d.name==SHADER);
         let edited=shader.is_some_and(|d|matches!(&d.content,Content::Shader{code,..} if code.contains(MARKER)));
@@ -96,7 +118,17 @@ impl Input{
                     true
                 }else{false}
             }
-            7=>app.docs.len()==1&&app.confirm_close.is_none()&&!app.any_dirty()&&app.docs.iter().all(|d|d.name!=SHADER),
+            7|9=>app.docs.len()==1&&app.confirm_close.is_none()&&!app.any_dirty()&&app.docs.iter().all(|d|d.name!=SHADER),
+            8=>{
+                if self.batch_ready&&app.docs.len()==2&&app.docs.iter().all(|d|!d.dirty()){
+                    let p=app.project.as_ref().context("Missing batch fixture project")?;
+                    let json:serde_json::Value=serde_json::from_slice(&std::fs::read(p.pack().join(LANG))?)?;
+                    ensure!(json["block.smoke.test"]==serde_json::json!(BATCH_LANG),"Save-all did not persist inactive JSON tab");
+                    let code=std::fs::read_to_string(p.pack().join(SHADER))?;
+                    ensure!(code.contains(MARKER)&&code.contains(BATCH_SHADER),"Save-all did not persist active shader tab");
+                    true
+                }else{false}
+            }
             _=>false,
         };
         if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;self.pointer_ready=false;self.observations=0;self.last_observation=None;}
