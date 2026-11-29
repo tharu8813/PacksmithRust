@@ -4,6 +4,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
+. (Join-Path $PSScriptRoot "dependency_notices.ps1")
 $exe = Get-Item -LiteralPath $Executable
 $metadata = cargo metadata --no-deps --format-version 1 --locked
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed" }
@@ -49,9 +50,9 @@ $graph = ($rawGraph -join "`n") | ConvertFrom-Json
 if ($null -eq $graph.resolve -or $null -eq $graph.resolve.nodes) { throw "Missing Cargo resolution graph" }
 $ids = @{}
 foreach ($node in $graph.resolve.nodes) { $ids[$node.id] = $true }
+$resolvedPackages = @($graph.packages | Where-Object { $ids.ContainsKey($_.id) -and $_.id -ne $graph.resolve.root } | Sort-Object name, version, source)
 $dependencies = @(
-    $graph.packages | Where-Object { $ids.ContainsKey($_.id) -and $_.id -ne $graph.resolve.root } |
-        Sort-Object name, version, source | ForEach-Object {
+    $resolvedPackages | ForEach-Object {
             [ordered]@{
                 name = $_.name
                 version = $_.version
@@ -76,6 +77,8 @@ try {
     $copy = Join-Path $payload "PacksmithStudio.exe"
     Copy-Item -LiteralPath $exe.FullName -Destination $copy
     Copy-Item -LiteralPath "Cargo.lock" -Destination (Join-Path $payload "Cargo.lock")
+    $notices = New-DependencyNotices -Packages $resolvedPackages -Payload $payload
+    Test-DependencyNotices -Payload $payload
     $inventory = [ordered]@{
         schema_version = 1
         scope = "cargo_resolved_target_graph_including_build_and_dev_dependencies_not_runtime_sbom"
@@ -84,7 +87,7 @@ try {
         dependency_count = $dependencies.Count
         missing_declared_license_count = $missing
         dependencies = $dependencies
-        license_review = "pending_manual_review_not_complete_notices"
+        license_review = "collected_notice_candidates_pending_manual_review"
     }
     $inventoryPath = Join-Path $payload "dependency-inventory.json"
     $inventory | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $inventoryPath -Encoding UTF8
@@ -103,6 +106,16 @@ try {
             count = $dependencies.Count
             missing_declared_license_count = $missing
         }
+        third_party_notices = [ordered]@{
+            index = "third-party-index.json"
+            index_sha256 = (Get-FileHash -LiteralPath (Join-Path $payload "third-party-index.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+            summary = "THIRD-PARTY-NOTICES.txt"
+            summary_sha256 = (Get-FileHash -LiteralPath (Join-Path $payload "THIRD-PARTY-NOTICES.txt") -Algorithm SHA256).Hash.ToLowerInvariant()
+            file_count = $notices.notice_file_count
+            packages_without_collected_text = $notices.packages_without_collected_text
+            packages_with_collection_warnings = $notices.packages_with_collection_warnings
+            review = "pending_manual_review"
+        }
         executable = [ordered]@{
             name = "PacksmithStudio.exe"
             bytes = (Get-Item -LiteralPath $copy).Length
@@ -117,7 +130,8 @@ Requires a compatible Windows system and OpenGL graphics driver.
 Minecraft Java Edition assets are prepared separately inside the editor.
 This preview is not a signed installer or a verified public release.
 Cargo.lock and dependency-inventory.json record the resolved dependency graph and declared licenses.
-This inventory is not a complete set of third-party notices, license texts, or legal clearance.
+THIRD-PARTY-NOTICES.txt and third-party-index.json describe collected upstream license and notice files under third-party/.
+Collection is heuristic; missing text and warnings require manual review. No legal clearance or Packsmith license grant is implied.
 See the repository README and docs/ROADMAP.md for verification status.
 "@ | Set-Content -LiteralPath (Join-Path $payload "README.txt") -Encoding UTF8
     $zip = Join-Path $stage "$base.zip"
@@ -129,11 +143,14 @@ See the repository README and docs/ROADMAP.md for verification status.
     if ((Get-FileHash -LiteralPath $extracted -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.executable.sha256) {
         throw "ZIP executable readback mismatch"
     }
-    foreach ($name in @("manifest.json", "README.txt", "Cargo.lock", "dependency-inventory.json")) {
+    foreach ($name in @("manifest.json", "README.txt", "Cargo.lock", "dependency-inventory.json", "third-party-index.json", "THIRD-PARTY-NOTICES.txt")) {
         if ((Get-FileHash -LiteralPath (Join-Path $payload $name)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $check $name)).Hash) {
             throw "ZIP metadata readback mismatch: $name"
         }
     }
+    Test-DependencyNotices -Payload $check
+    if ($notices.package_count -ne $dependencies.Count) { throw "Notice inventory dependency count mismatch" }
+    Write-Host "Collected $($notices.notice_file_count) notice files; $($notices.packages_without_collected_text) packages without text; $($notices.packages_with_collection_warnings) packages with collection warnings"
     $verifiedInventory = Get-Content -LiteralPath (Join-Path $check "dependency-inventory.json") -Raw | ConvertFrom-Json
     if ($verifiedInventory.dependency_count -ne $dependencies.Count -or @($verifiedInventory.dependencies).Count -ne $dependencies.Count) {
         throw "Inventory count mismatch"
