@@ -19,7 +19,7 @@ cargo test --locked
 cargo run --release --locked
 ```
 
-현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #138까지 컴파일, 사용자 설정 테스트, Release 빌드, 실행 파일 버전 검증 및 ZIP 패키징을 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. CI #492에서 성공한 잠금 파일을 복원하여 모든 CI 및 로컬 빌드 명령에 --locked를 다시 적용했습니다. 대상별 의존성 목록은 빌드/개발 의존성을 포함할 수 있습니다. PR #116에서 잠금 빌드 및 목록 패키징을 검증했습니다. 신규 라이선스 원문 수집은 패키지 내부 파일의 제한된 자동 탐색이며 누락·경고 항목을 기록합니다. 실제 고지 의무 및 내장 네이티브 코드의 전체 라이선스 검토는 별도 작업입니다. 고지 파일 패키징도 PR #117에서 통과했습니다. 서명된 설치 프로그램 또는 공개 릴리스는 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
+현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #139까지 컴파일, 사용자 설정 테스트, Release 빌드, 실행 파일 버전 검증 및 ZIP 패키징을 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. CI #492에서 성공한 잠금 파일을 복원하여 모든 CI 및 로컬 빌드 명령에 --locked를 다시 적용했습니다. 대상별 의존성 목록은 빌드/개발 의존성을 포함할 수 있습니다. PR #116에서 잠금 빌드 및 목록 패키징을 검증했습니다. 신규 라이선스 원문 수집은 패키지 내부 파일의 제한된 자동 탐색이며 누락·경고 항목을 기록합니다. 실제 고지 의무 및 내장 네이티브 코드의 전체 라이선스 검토는 별도 작업입니다. 고지 파일 패키징도 PR #117에서 통과했습니다. 서명된 설치 프로그램 또는 공개 릴리스는 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
 
 ## 사용자 설정
 
@@ -87,9 +87,13 @@ Minecraft를 완전히 종료하고 같은 대상 버전으로 다시 비교·�
 
 명시적인 네이티브 스모크 실행에서 시작 단계와 그래픽 컨텍스트 생성, 첫 UI 프레임, 편집 단계 및 프레임버퍼 검사, 종료와 보고서 저장 단계가 .trace.txt에 기록됩니다. 일반 사용자 실행에는 이 추적 파일을 만들지 않습니다. Windows 스크립트는 성공/실패 상태 JSON과 제한된 진단 파일을 dist/native-gui-diagnostic에 보존합니다. 일반 Windows CI의 GUI 실행 시도는 호스팅 환경의 그래픽 지원 여부가 확인되지 않아 비필수 진단 단계로 운영하며, Windows-Native-Diagnostic 산출물의 status.json에서 실제 성공 여부를 별도로 확인해야 합니다. 수동 Windows GUI 워크플로는 실패를 그대로 실패로 처리합니다. Linux 실제 GUI 및 입력 검증은 필수 검사로 유지합니다. 물리 Windows 데스크톱, 실제 GPU 출력 및 Minecraft 실행의 검증 결과는 아닙니다.
 
-### Windows 소프트웨어 OpenGL 검증 (CI 검증 대기)
+### Windows 소프트웨어 OpenGL 검증 (CI #729 통과)
 
 CI #720의 기본 Windows 그래픽 환경에서는 `egui_glow requires opengl 2.0+` 오류가 발생했습니다. 이를 구분하기 위해 별도 필수 CI 단계에서 `./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe -SoftwareGl`을 실행합니다. Mesa llvmpipe 26.2.4의 고정 릴리스 아카이브 및 DLL SHA-256을 확인한 뒤 임시 폴더에 복사한 실행 파일 옆에만 DLL을 배치합니다. 해시는 공개 [런타임 잠금 파일](https://github.com/marcschier/openusd-dotnet/blob/main/eng/mesa-wgl-test-runtime.lock.json)에서 확인했으며 실제 다운로드 검증은 신규 CI에서 수행합니다. 실제 GL 렌더러 이름에 llvmpipe가 포함되고 기존 편집 및 프레임버퍼 검사를 통과해야 성공합니다. Windows-Software-GL-Diagnostic 산출물을 별도로 보존합니다. 시스템 드라이버·배포 패키지는 변경하지 않으며 기존 시스템 GL 진단과 Linux 필수 검사를 유지합니다. 물리 GPU, Windows 실제 입력 및 Minecraft 게임 실행 검증을 대체하지 않습니다.
+
+### Windows 실제 입력 검증 (CI 검증 대기)
+
+CI #729에서 Mesa llvmpipe OpenGL 4.6, 프레임버퍼 표본 색상 104개, 편집 단계 10개 및 정상 종료를 확인했습니다. 시스템 OpenGL 진단은 여전히 실패했습니다. 신규 Windows 필수 소프트웨어 렌더링 검사에서는 `-SoftwareGl -InputSmoke` 옵션으로 Win32 SendInput을 사용합니다. 앱이 제공하는 위젯 중심 좌표와 고정된 8단계 명령을 사용하여 라이브러리 클릭, 검색, 셰이더 열기, 편집, 닫기 방지, 취소, Ctrl+S 및 디스크 저장 확인, 정상 닫기를 검사합니다. 대상 창의 포커스, PID, 클라이언트 범위 및 가림 여부를 검증하며 실제 입력 결과는 신규 CI에서 확인해야 합니다. 입력 옵션은 GitHub 호스팅 테스트 환경 전용이며 일반 사용자 데스크톱에서는 실행하지 않습니다. 기존 Linux 입력 검증 및 시스템 OpenGL 진단은 유지합니다.
 
 ## VS Code 개발 및 디버깅
 
