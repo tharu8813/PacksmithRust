@@ -833,27 +833,24 @@ mod tests {
     #[test]
     fn keyboard_enter_activates_focused_action_only() {
         let ctx = egui::Context::default();
-        let mut first_id = None;
-        let mut clicks = (false, false);
-        let mut frame = |events: Vec<egui::Event>, enabled: bool, focus: bool| {
+        let frame = |events: Vec<egui::Event>, enabled: bool, focus: bool| {
+            let mut clicks = (false, false);
             let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))), ..Default::default() };
             let _ = ctx.run(raw, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let a = ui.add_enabled(enabled, Action::primary("first"));
                     let b = ui.add(Action::secondary("second"));
-                    first_id = Some(a.id);
                     if focus { a.request_focus(); }
                     clicks = (a.clicked(), b.clicked());
                 });
             });
             clicks
         };
-        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let enter = |pressed| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Default::default() };
         assert_eq!(frame(vec![], true, true), (false, false));
-        assert_eq!(frame(vec![enter()], true, false), (true, false));
-        assert_eq!(frame(vec![], false, false), (false, false));
-        assert_eq!(frame(vec![enter()], false, false), (false, false));
-        assert!(first_id.is_some());
+        assert_eq!(frame(vec![enter(true)], true, false), (true, false));
+        assert_eq!(frame(vec![enter(false)], false, false), (false, false));
+        assert_eq!(frame(vec![enter(true)], false, false), (false, false));
     }
 
     #[test]
