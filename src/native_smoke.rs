@@ -23,6 +23,13 @@ pub(crate) fn start_trace(shared:&Shared,path:&Path)->Result<()>{
 pub(crate) fn stage(shared:&Shared,label:&'static str){
     if let Ok(mut e)=shared.lock(){if let Some(file)=&mut e.trace{let _=writeln!(file,"{label}");let _=file.sync_data();}}
 }
+pub(crate) fn graphics_info(shared:&Shared,renderer:&str,version:&str){
+    let bounded=|s:&str|s.chars().take(256).map(|c|if c.is_control(){' '}else{c}).collect::<String>();
+    if let Ok(mut e)=shared.lock(){if let Some(file)=&mut e.trace{
+        let _=writeln!(file,"gl_renderer={}\ngl_version={}",bounded(renderer),bounded(version));
+        let _=file.sync_data();
+    }}
+}
 pub(crate) struct Smoke{
     started:Instant,frames:u32,requested:bool,shared:Shared,workflow:crate::native_editor_smoke::Workflow,input:Option<crate::native_input_smoke::Input>,capture_error:Option<String>,failed:bool,
 }
