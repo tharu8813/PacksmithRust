@@ -17,7 +17,12 @@ jobs:
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: Windows-Native-Smoke
-          path: dist/native-smoke.json
-          if-no-files-found: error
+          path: |
+            dist/native-gui-diagnostic/status.json
+            dist/native-gui-diagnostic/native-smoke.json
+            dist/native-gui-diagnostic/native-smoke.trace.txt
+            dist/native-gui-diagnostic/native-smoke.error.txt
+          if-no-files-found: warn
