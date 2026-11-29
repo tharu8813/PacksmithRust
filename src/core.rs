@@ -180,11 +180,29 @@ fn pack_bound(v:&Value,upper:bool)->Result<(u32,u32)>{
     if major==0{bail!("Pack major version must be positive");}
     Ok((major,minor))
 }
+// Legacy inclusive ranges support the three documented representations.
+fn legacy_pack_range(value:&Value)->Result<(u32,u32)>{
+    let number=|v:&Value|v.as_u64().filter(|&n|n>0&&n<=i32::MAX as u64).map(|n|n as u32).context("Legacy pack format must be a positive 32-bit integer");
+    let (lo,hi)=if let Some(a)=value.as_array(){
+        match a.as_slice(){[lo,hi]=>(number(lo)?,number(hi)?),_=>bail!("supported_formats array must have two bounds")}
+    }else if let Some(o)=value.as_object(){
+        (number(o.get("min_inclusive").context("Missing min_inclusive")?)?,number(o.get("max_inclusive").context("Missing max_inclusive")?)?)
+    }else{
+        let n=number(value)?;(n,n)
+    };
+    if lo>hi{bail!("Reversed supported_formats range");}
+    Ok((lo,hi))
+}
 pub(crate) fn validate_pack_metadata(value:&Value)->Result<()>{
     let p=value.get("pack").and_then(Value::as_object).context("Missing pack object")?;
     if p.get("description").is_none_or(Value::is_null){bail!("Missing pack description");}
     let legacy=p.get("pack_format");
     if let Some(v)=legacy{if !v.as_u64().is_some_and(|n|n>0&&n<=i32::MAX as u64){bail!("Invalid pack_format");}}
+    if let Some(value)=p.get("supported_formats"){
+        let (lo,hi)=legacy_pack_range(value).context("Invalid supported_formats")?;
+        let major=legacy.and_then(Value::as_u64).context("supported_formats requires pack_format")?;
+        if !(lo as u64..=hi as u64).contains(&major){bail!("supported_formats must contain pack_format");}
+    }
     match (p.get("min_format"),p.get("max_format")){
         (None,None)=>{
             let major=legacy.and_then(Value::as_u64).context("Missing pack_format or modern format range")?;
@@ -599,7 +617,7 @@ impl Project {
         }
         let meta: Value = read_json(&incoming.join("pack.mcmeta"))
             .context("ZIP must have pack.mcmeta at root")?;
-        if !meta["pack"].is_object() { bail!("Invalid pack.mcmeta"); }
+        validate_pack_metadata(&meta).context("Invalid imported pack.mcmeta")?;
 
         // Build the complete merged pack before touching the live directory.
         // A conflicting directory, unreadable source, or full disk leaves it intact.
@@ -810,6 +828,29 @@ mod import_transaction_tests {
         assert!(!import_backup(&p.dir).exists());
     }
     #[test]
+    fn invalid_imported_version_range_preserves_live_pack(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="assets/a/lang/en_us.json";p.save(n,b"{}").unwrap();
+        let before=fs::read(p.pack().join("pack.mcmeta")).unwrap();
+        let z=t.path().join("invalid.zip");
+        for metadata in [
+            br#"{"pack":{"description":"x","pack_format":46,"supported_formats":[47,64]}}"#.as_slice(),
+            br#"{"pack":{"description":"x","min_format":[97,2],"max_format":[97,1]}}"#.as_slice(),
+            br#"{"pack":{"description":"x","pack_format":15,"supported_formats":null}}"#.as_slice(),
+        ]{
+            archive(&z,&[("pack.mcmeta",metadata),(n,b"{\"changed\":true}")]);
+            assert!(p.import_zip(&z).is_err());
+            assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(),before);
+            assert_eq!(fs::read(p.pack().join(n)).unwrap(),b"{}");
+            assert!(!import_backup(&p.dir).exists());
+        }
+        // Valid multi-version declarations remain byte-for-byte unchanged.
+        let valid=br#"{"pack":{"description":"x","pack_format":46,"supported_formats":{"min_inclusive":15,"max_inclusive":64}}}"#;
+        archive(&z,&[("pack.mcmeta",valid)]);
+        p.import_zip(&z).unwrap();
+        assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(),valid);
+    }
+    #[test]
     fn import_conflict_leaves_live_pack_unchanged() {
         let t = tempfile::tempdir().unwrap();
         let p = fixture(&t);
@@ -885,6 +926,26 @@ mod modern_pack_metadata_tests{
             json!({"description":"x","min_format":46,"max_format":97}),
             json!({"description":"x","min_format":97,"max_format":97,"supported_formats":[97,97]}),
         ]{assert!(validate_pack_metadata(&json!({"pack":p.clone()})).is_err(),"{p}");}
+    }
+    #[test]fn legacy_supported_formats_are_inclusive_and_contain_primary(){
+        for range in [json!(46),json!([15,46]),json!([46,64]),json!({"min_inclusive":15,"max_inclusive":64})]{
+            validate_pack_metadata(&json!({"pack":{"description":"x","pack_format":46,"supported_formats":range}})).unwrap();
+        }
+        for range in [json!(null),json!("46"),json!(46.5),json!(-1),json!(0),json!(2147483648u64),json!(45),json!([47,64]),json!([64,15]),json!([46]),json!([15,46,64]),json!({"min_inclusive":15}),json!({"min_inclusive":64,"max_inclusive":15}),json!({"min_inclusive":47,"max_inclusive":64})]{
+            let v=json!({"pack":{"description":"x","pack_format":46,"supported_formats":range}});
+            assert!(validate_pack_metadata(&v).is_err(),"{v}");
+            let mixed=json!({"pack":{"description":"x","pack_format":46,"supported_formats":v["pack"]["supported_formats"],"min_format":15,"max_format":[97,1]}});
+            assert!(validate_pack_metadata(&mixed).is_err(),"{mixed}");
+        }
+    }
+    #[test]fn invalid_legacy_export_preserves_existing_zip(){
+        let t=tempfile::tempdir().unwrap();
+        let v=Vanilla::open(&t.path().join("cache"),"1.21.4").unwrap();
+        let p=Project::create(t.path().join("project"),"Legacy".into(),v,(46,0)).unwrap();
+        let out=t.path().join("pack.zip");p.export(&out).unwrap();
+        let before=fs::read(&out).unwrap();
+        p.save("pack.mcmeta",br#"{"pack":{"description":"x","pack_format":46,"supported_formats":[47,64]}}"#).unwrap();
+        assert!(p.export(&out).is_err());assert_eq!(fs::read(&out).unwrap(),before);
     }
     #[test]fn invalid_modern_export_preserves_existing_zip(){
         let t=tempfile::tempdir().unwrap();
