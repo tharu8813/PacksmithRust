@@ -27,6 +27,7 @@ public static class PacksmithSmokeInput {
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int x,int y);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT point);
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll", SetLastError=true)] static extern uint SendInput(uint n, INPUT[] input, int size);
     static void Send(INPUT item) {
@@ -94,12 +95,30 @@ public static class PacksmithSmokeInput {
             Start-Sleep -Milliseconds 40
         }
     }
+    function Show-PointerState([int]$Step) {
+        $state = Join-Path $InputDirectory "pointer-state-$Step.txt"
+        if (Test-Path -LiteralPath $state -PathType Leaf) {
+            if ((Get-Item -LiteralPath $state).Length -le 4096) { Write-Host "App hit-test: $(Get-Content -LiteralPath $state -Raw)" }
+        }
+    }
+    function Wait-Pointer([int]$Step) {
+        $ack = Join-Path $InputDirectory "pointer-$Step.txt"
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
+            Assert-Focus
+            if ($wait.Elapsed.TotalSeconds -gt 4) { Show-PointerState $Step; throw "Widget pointer hit-test not acknowledged at step $Step" }
+            Start-Sleep -Milliseconds 50
+        }
+        if ((Get-Item -LiteralPath $ack).Length -ne 5 -or (Get-Content -LiteralPath $ack -Raw) -cne "ready") { throw "Invalid pointer acknowledgment" }
+        Assert-Focus
+        Write-Host "Widget pointer hit-test acknowledged at step $Step"
+    }
     function Wait-TextFocus([int]$Step) {
         $ack = Join-Path $InputDirectory "focus-$Step.txt"
         $wait = [Diagnostics.Stopwatch]::StartNew()
         while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
             Assert-Focus
-            if ($wait.Elapsed.TotalSeconds -gt 4) { throw "Text widget focus not acknowledged at input step $Step" }
+            if ($wait.Elapsed.TotalSeconds -gt 4) { Show-PointerState $Step; throw "Text widget focus not acknowledged at input step $Step" }
             Start-Sleep -Milliseconds 50
         }
         Assert-Focus
@@ -144,6 +163,13 @@ public static class PacksmithSmokeInput {
                 if ([PacksmithSmokeInput]::GetAncestor([PacksmithSmokeInput]::WindowFromPoint($point),2) -ne $window) { throw "Widget is obscured by another window" }
                 Assert-Focus
                 if (-not [PacksmithSmokeInput]::SetCursorPos($point.X,$point.Y)) { throw "Pointer positioning failed" }
+                # Do not enqueue the mouse press until egui has processed
+                # the actual move in a rendered frame and hit-tested the widget.
+                Wait-Pointer $step
+                $actual = New-Object PacksmithSmokeInput+POINT
+                if (-not [PacksmithSmokeInput]::GetCursorPos([ref]$actual) -or [Math]::Abs($actual.X-$point.X) -gt 2 -or [Math]::Abs($actual.Y-$point.Y) -gt 2) { throw "Cursor moved before click" }
+                if ([PacksmithSmokeInput]::GetAncestor([PacksmithSmokeInput]::WindowFromPoint($actual),2) -ne $window) { throw "Widget became obscured before click" }
+                Assert-Focus
                 [PacksmithSmokeInput]::Mouse($false)
                 try { Start-Sleep -Milliseconds 100 } finally { [PacksmithSmokeInput]::Mouse($true) }
                 Start-Sleep -Milliseconds 150
