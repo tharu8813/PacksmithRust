@@ -13,15 +13,15 @@ pub(crate) fn publish(stage:&tempfile::TempDir,destination:&Path,target:&str,can
     let rp=stage.path().join("resourcepacks");fs::create_dir(&rp)?;
     fs::rename(&pack,rp.join(PACK_NAME))?;
     let guide=format!("Packsmith manual compatibility test\nTarget Minecraft Java version: {target}\nUse a NEW launcher installation with this directory as Game Directory.\nSelect the exact target version, launch manually, enable packsmith-review in Resource Packs, and reload resources (F3+T).\nCreate a disposable test world if needed. Never copy an existing world here for this test.\nClose the game and inspect logs/latest.log in Packsmith. A clean log does not prove compatibility.\n");
+    let mut file=tempfile::NamedTempFile::new_in(stage.path())?;
+    use std::io::Write;
+    file.write_all(guide.as_bytes())?;file.as_file().sync_all()?;
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     fs::create_dir(destination).context("Test game directory already exists or cannot be reserved")?;
     if let Err(e)=fs::rename(&rp,destination.join("resourcepacks")){
         let _=fs::remove_dir(destination);
         return Err(e).context("Could not publish test resourcepacks");
     }
-    let mut file=tempfile::NamedTempFile::new_in(stage.path())?;
-    use std::io::Write;
-    file.write_all(guide.as_bytes())?;file.as_file().sync_all()?;
     file.persist_noclobber(destination.join("PACKSMITH-TEST.txt")).with_context(||format!("Test pack retained at {}; instructions could not be published",destination.display()))?;
     Ok(())
 }
@@ -47,6 +47,10 @@ fn scan(text:&str)->LogReview{
     r
 }
 fn read_log(root:&Path)->Result<LogReview>{
+    let meta=fs::symlink_metadata(root)?;
+    if !meta.is_dir()||meta.file_type().is_symlink(){bail!("Unexpected linked game directory");}
+    #[cfg(windows)]
+    {use std::os::windows::fs::MetadataExt;if meta.file_attributes()&0x400!=0{bail!("Unexpected reparse-point game directory");}}
     let dir=root.canonicalize()?;
     let logs=dir.join("logs");
     let path=logs.join("latest.log");
