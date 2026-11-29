@@ -154,3 +154,46 @@ fn failed_import_and_invalid_export_preserve_existing_data(){
     assert_eq!(snapshot(&reopened),original);assert_eq!(reopened.read(LANG,&cancel).unwrap(),br#"{"ok":"saved"}"#);
     assert!(reopened.export(&reopened.pack().join("inside.zip")).is_err());
 }
+
+fn edited_shader(name:&str)->Doc{
+    let mut doc=Doc::new(name.into(),b"#version 150\nvoid main(){}\n".to_vec()).unwrap();
+    if let Content::Shader{code,..}=&mut doc.content{code.push_str("// batch edit\n");}else{panic!("Expected shader");}
+    doc
+}
+#[test]
+fn save_all_dirty_tabs_persists_only_modified_documents(){
+    let t=tempfile::tempdir().unwrap();let(_,p)=fixture(t.path());
+    let mut lang=Doc::new(LANG.into(),p.read(LANG,&AtomicBool::new(false)).unwrap()).unwrap();
+    if let Content::Json{value,..}=&mut lang.content{value["block.test.demo"]=json!("Batch edit");}else{panic!("Expected JSON");}
+    let clean=Doc::new(PARENT.into(),p.read(PARENT,&AtomicBool::new(false)).unwrap()).unwrap();
+    let mut docs=vec![lang,clean,edited_shader(SHADER)];
+    let (saved,result)=super::persist_dirty_documents(&p,&mut docs);
+    result.unwrap();assert_eq!(saved,2);assert!(docs.iter().all(|d|!d.dirty()));
+    assert_eq!(fs::read(p.pack().join(LANG)).unwrap(),docs[0].saved);
+    assert_eq!(fs::read(p.pack().join(SHADER)).unwrap(),docs[2].saved);
+    assert!(!p.has_override(PARENT).unwrap());
+    let (saved,result)=super::persist_dirty_documents(&p,&mut docs);
+    result.unwrap();assert_eq!(saved,0);
+}
+#[test]
+fn save_all_stops_at_failed_file_and_preserves_unsaved_edits(){
+    let t=tempfile::tempdir().unwrap();let(_,p)=fixture(t.path());
+    let blocked="assets/test/shaders/core/blocked.fsh";
+    let later="assets/test/shaders/core/later.fsh";
+    let blocked_path=p.pack().join(blocked);
+    fs::create_dir_all(&blocked_path).unwrap();fs::write(blocked_path.join("keep.txt"),b"keep").unwrap();
+    let mut docs=vec![edited_shader(SHADER),edited_shader(blocked),edited_shader(later)];
+    let pending:Vec<_>=docs.iter().map(|d|d.encode().unwrap()).collect();
+    let (saved,result)=super::persist_dirty_documents(&p,&mut docs);
+    assert_eq!(saved,1);assert!(format!("{:#}",result.unwrap_err()).contains(blocked));
+    assert!(!docs[0].dirty());assert!(docs[1].dirty()&&docs[2].dirty());
+    assert_eq!(docs[1].encode().unwrap(),pending[1]);assert_eq!(docs[2].encode().unwrap(),pending[2]);
+    assert_eq!(fs::read(p.pack().join(SHADER)).unwrap(),pending[0]);
+    assert_eq!(fs::read(blocked_path.join("keep.txt")).unwrap(),b"keep");
+    assert!(!p.pack().join(later).exists());
+    fs::remove_dir_all(blocked_path).unwrap();
+    let (saved,result)=super::persist_dirty_documents(&p,&mut docs);
+    result.unwrap();assert_eq!(saved,2);assert!(docs.iter().all(|d|!d.dirty()));
+    assert_eq!(fs::read(p.pack().join(blocked)).unwrap(),pending[1]);
+    assert_eq!(fs::read(p.pack().join(later)).unwrap(),pending[2]);
+}
