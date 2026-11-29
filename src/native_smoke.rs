@@ -59,7 +59,8 @@ impl Smoke{
         if self.frames==1{stage(&self.shared,"first_ui_frame");}
         if self.started.elapsed()>Duration::from_secs(30){
             self.failed=true;
-            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}, input step {}",self.workflow.completed(),self.input_steps()));}
+            let detail=self.input.as_ref().map(|i|i.diagnostic()).unwrap_or_default();
+            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}, input step {} ({detail})",self.workflow.completed(),self.input_steps()));}
             // The outer runner also enforces a hard process timeout if a dirty guard blocks close.
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
