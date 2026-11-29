@@ -7,22 +7,29 @@ use std::{io::Write,path::{Path,PathBuf},sync::{Arc,Mutex},time::{Duration,Insta
 #[derive(Debug,Serialize)]
 pub(crate) struct Report{
     schema_version:u32,app_version:&'static str,frames:u32,width:usize,height:usize,
-    sampled_distinct_colors:usize,editor_steps:u32,clean_exit:bool,
+    sampled_distinct_colors:usize,editor_steps:u32,input_steps:u32,clean_exit:bool,
 }
 #[derive(Default)]
 pub(crate) struct Evidence{report:Option<Report>,failure:Option<String>}
 pub(crate) type Shared=Arc<Mutex<Evidence>>;
 pub(crate) struct Smoke{
-    started:Instant,frames:u32,requested:bool,shared:Shared,workflow:crate::native_editor_smoke::Workflow,failed:bool,
+    started:Instant,frames:u32,requested:bool,shared:Shared,workflow:crate::native_editor_smoke::Workflow,input:Option<crate::native_input_smoke::Input>,capture_error:Option<String>,failed:bool,
 }
 impl Smoke{
-    pub(crate) fn new(shared:Shared)->Self{Self{started:Instant::now(),frames:0,requested:false,shared,workflow:Default::default(),failed:false}}
+    pub(crate) fn new(shared:Shared,input:Option<crate::native_input_smoke::Input>)->Self{Self{started:Instant::now(),frames:0,requested:false,shared,workflow:Default::default(),input,capture_error:None,failed:false}}
+    pub(crate) fn input_active(&self)->bool{!self.failed&&self.workflow.completed()==crate::native_editor_smoke::STEPS&&self.input.as_ref().is_some_and(|i|i.active())}
+    fn input_steps(&self)->u32{self.input.as_ref().map_or(0,|i|i.completed())}
+    pub(crate) fn capture(&mut self,target:&str,response:&egui::Response){
+        if !self.input_active(){return;}
+        if let Some(input)=&mut self.input{if let Err(e)=input.capture(target,response){self.capture_error=Some(format!("{e:#}"));}}
+    }
     pub(crate) fn exited(&self){if let Ok(mut r)=self.shared.lock(){if let Some(r)=r.report.as_mut(){r.clean_exit=true;}}}
     pub(crate) fn drive(&mut self,app:&mut crate::App,ctx:&egui::Context){
         if self.failed{return;}
-        if let Err(e)=self.workflow.drive(app,ctx){
+        let result=if let Some(error)=self.capture_error.take(){Err(anyhow::anyhow!("Input target: {error}"))}else if self.workflow.completed()<crate::native_editor_smoke::STEPS{self.workflow.drive(app,ctx)}else if let Some(input)=&mut self.input{input.drive(app)}else{Ok(())};
+        if let Err(e)=result{
             self.failed=true;
-            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Editor workflow step {}: {e:#}",self.workflow.completed()));}
+            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Editor workflow step {}, input step {}: {e:#}",self.workflow.completed(),self.input_steps()));}
             // Fixture only: allow close without leaving a dirty-test window behind.
             app.confirm_close=None;app.error=None;app.docs.clear();app.active=None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -33,7 +40,7 @@ impl Smoke{
         self.frames=self.frames.saturating_add(1);
         if self.started.elapsed()>Duration::from_secs(30){
             self.failed=true;
-            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}",self.workflow.completed()));}
+            if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}, input step {}",self.workflow.completed(),self.input_steps()));}
             // The outer runner also enforces a hard process timeout if a dirty guard blocks close.
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
         }
@@ -45,12 +52,12 @@ impl Smoke{
             if let Some(image)=screenshot{
                 if let Ok((width,height,colors))=inspect(&image){
                     if let Ok(mut report)=self.shared.lock(){
-                        report.report=Some(Report{schema_version:1,app_version:env!("CARGO_PKG_VERSION"),frames:self.frames,width,height,sampled_distinct_colors:colors,editor_steps:self.workflow.completed(),clean_exit:false});
+                        report.report=Some(Report{schema_version:1,app_version:env!("CARGO_PKG_VERSION"),frames:self.frames,width,height,sampled_distinct_colors:colors,editor_steps:self.workflow.completed(),input_steps:self.input_steps(),clean_exit:false});
                     }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
             }
-        }else if self.frames>=3&&self.workflow.completed()==crate::native_editor_smoke::STEPS{
+        }else if self.frames>=3&&self.workflow.completed()==crate::native_editor_smoke::STEPS&&!self.input_active(){
             self.requested=true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -90,6 +97,7 @@ pub(crate) fn finish(shared:&Shared,path:&Path)->Result<()>{
     if let Some(error)=&evidence.failure{bail!("{error}");}
     let report=evidence.report.as_ref().context("No valid native framebuffer readback")?;
     if report.editor_steps!=crate::native_editor_smoke::STEPS{bail!("Incomplete native editor workflow");}
+    if report.input_steps!=0&&report.input_steps!=crate::native_input_smoke::STEPS{bail!("Incomplete native input workflow");}
     if !report.clean_exit{bail!("Native exit callback not observed");}
     let mut tmp=tempfile::NamedTempFile::new_in(path.parent().context("Missing report directory")?)?;
     tmp.write_all(&serde_json::to_vec_pretty(report)?)?;tmp.as_file().sync_all()?;
@@ -119,7 +127,7 @@ mod tests{
     #[test]fn no_report_without_readback_and_no_overwrite(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");let shared=Shared::default();
         assert!(finish(&shared,&path).is_err());assert!(!path.exists());
-        shared.lock().unwrap().report=Some(Report{schema_version:1,app_version:"test",frames:12,width:960,height:640,sampled_distinct_colors:20,editor_steps:crate::native_editor_smoke::STEPS,clean_exit:true});
+        shared.lock().unwrap().report=Some(Report{schema_version:1,app_version:"test",frames:12,width:960,height:640,sampled_distinct_colors:20,editor_steps:crate::native_editor_smoke::STEPS,input_steps:0,clean_exit:true});
         finish(&shared,&path).unwrap();
         let bytes=std::fs::read(&path).unwrap();assert!(finish(&shared,&path).is_err());assert_eq!(std::fs::read(path).unwrap(),bytes);
     }
