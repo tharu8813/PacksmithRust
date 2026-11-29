@@ -245,6 +245,15 @@ impl Panel{
                     egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
                     if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
                 });
+                let sound=&s.sound;
+                ui.label(format!("사운드 문서 {}개 · 이벤트 {}개 · OGG 참조 {}개 · 이벤트 참조 {}개",sound.documents,sound.events,sound.files,sound.event_links));
+                ui.label(format!("사운드 누락 {}건 · 잘못된 항목 {}개 · 순환 연결 {}건 · 불완전 {}건",sound.missing,sound.invalid,sound.cycles,sound.incomplete));
+                ui.weak("팩 이벤트 및 연결된 대상 바닐라 이벤트 기준 · 다른 팩/게임 재생/OGG 디코딩 미검증");
+                if sound.missing+sound.invalid+sound.cycles+sound.incomplete>0{ui.colored_label(Color32::YELLOW,"사운드 수동 검토 필요");}
+                ui.collapsing("마지막 ZIP 사운드 검사 상세",|ui|{
+                    egui::ScrollArea::vertical().id_salt("migration-sound-audit").max_height(220.).show(ui,|ui|{for issue in &sound.issues{ui.weak(issue);}});
+                    if sound.omitted>0{ui.weak(format!("추가 사운드 진단 {}개 생략",sound.omitted));}
+                });
             }
         });
         if self.export.is_some(){return None;}
