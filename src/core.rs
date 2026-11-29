@@ -408,6 +408,22 @@ impl Project {
     pub fn overrides(&self)->Result<BTreeSet<String>> {animation_pair::check_clear(&self.dir)?;let base=self.pack();let mut names=BTreeSet::new(); if !base.exists(){return Ok(names)} for e in WalkDir::new(&base).follow_links(false){let e=e?;if e.file_type().is_file(){let n=e.path().strip_prefix(&base)?.to_string_lossy().replace('\\',"/"); joined(&base,&n)?; names.insert(n);}} Ok(names)}
     pub fn local(&self,n:&str)->Option<PathBuf>{animation_pair::check_clear(&self.dir).ok()?;let p=joined(&self.pack(),n).ok()?;if p.is_file(){Some(p)}else{self.vanilla.local(n)}}
     pub fn read(&self,n:&str,cancel:&AtomicBool)->Result<Vec<u8>>{animation_pair::check_clear(&self.dir)?;let p=joined(&self.pack(),n)?; Ok(fs::read(if p.is_file(){p}else{self.vanilla.get(n,cancel)?})?)}
+    /// Reject links and non-UTF8 paths instead of silently omitting them from full exports.
+    pub(crate) fn migration_export_names(&self,cancel:&AtomicBool)->Result<BTreeSet<String>>{
+        check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
+        let base=self.pack();let mut names=BTreeSet::new();
+        for e in WalkDir::new(&base).follow_links(false){
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            let e=e?;let m=fs::symlink_metadata(e.path())?;
+            if link_like(&m){bail!("Linked pack path is not supported");}
+            if m.is_dir(){continue;}
+            if !m.is_file(){bail!("Non-regular pack entry");}
+            let n=e.path().strip_prefix(&base)?.to_str().context("Non-UTF8 pack path")?.replace('\\',"/");
+            safe_path(&n)?;names.insert(n);
+            if names.len()>200_000{bail!("Pack path limit");}
+        }
+        Ok(names)
+    }
     /// Bound full saved-pack content fingerprint; never read vanilla or follow linked paths.
     pub(crate) fn migration_stamp(&self,names:&BTreeSet<String>,cancel:&AtomicBool)->Result<String>{
         check_import_backup(&self.dir)?;animation_pair::check_clear(&self.dir)?;
