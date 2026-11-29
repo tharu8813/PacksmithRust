@@ -180,18 +180,56 @@ fn pack_bound(v:&Value,upper:bool)->Result<(u32,u32)>{
     if major==0{bail!("Pack major version must be positive");}
     Ok((major,minor))
 }
-// Legacy inclusive ranges support the three documented representations.
+// Legacy inclusive ranges (supported_formats and overlay formats) use the same syntax.
 fn legacy_pack_range(value:&Value)->Result<(u32,u32)>{
     let number=|v:&Value|v.as_u64().filter(|&n|n>0&&n<=i32::MAX as u64).map(|n|n as u32).context("Legacy pack format must be a positive 32-bit integer");
     let (lo,hi)=if let Some(a)=value.as_array(){
-        match a.as_slice(){[lo,hi]=>(number(lo)?,number(hi)?),_=>bail!("supported_formats array must have two bounds")}
+        match a.as_slice(){[lo,hi]=>(number(lo)?,number(hi)?),_=>bail!("Legacy format range array must have two bounds")}
     }else if let Some(o)=value.as_object(){
         (number(o.get("min_inclusive").context("Missing min_inclusive")?)?,number(o.get("max_inclusive").context("Missing max_inclusive")?)?)
     }else{
         let n=number(value)?;(n,n)
     };
-    if lo>hi{bail!("Reversed supported_formats range");}
+    if lo>hi{bail!("Reversed legacy format range");}
     Ok((lo,hi))
+}
+// A modern pack must declare modern bounds for every overlay. The legacy
+// formats field is required on ALL entries if ANY overlay targets an old
+// resource-pack format, independently of the top-level pack's lower bound.
+fn validate_overlay_metadata(value:&Value,modern:bool)->Result<()>{
+    let Some(overlays)=value.get("overlays") else{return Ok(());};
+    let entries=overlays.as_object().context("overlays must be an object")?
+        .get("entries").and_then(Value::as_array).context("overlays.entries must be an array")?;
+    let mut requires_legacy=!modern;
+    for (index,entry) in entries.iter().enumerate(){
+        let result=(||->Result<()>{
+            let e=entry.as_object().context("Overlay entry must be an object")?;
+            let directory=e.get("directory").and_then(Value::as_str).context("Missing overlay directory")?;
+            if directory.is_empty()||!directory.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_-".contains(&b)){
+                bail!("Invalid overlay directory name");
+            }
+            // Packsmith additionally requires portable, safe filesystem paths.
+            safe_path(directory)?;
+            if let Some(formats)=e.get("formats"){legacy_pack_range(formats).context("Invalid overlay formats")?;}
+            match (e.get("min_format"),e.get("max_format")){
+                (Some(min),Some(max))=>{
+                    let lo=pack_bound(min,false)?;let hi=pack_bound(max,true)?;
+                    if lo>hi{bail!("Reversed overlay format range");}
+                    requires_legacy|=lo.0<65;
+                }
+                (None,None) if !modern=>{},
+                _=>bail!("Both overlay min_format and max_format are required"),
+            }
+            Ok(())
+        })();
+        result.with_context(||format!("overlays.entries[{index}]"))?;
+    }
+    for (index,entry) in entries.iter().enumerate(){
+        let has_legacy=entry.get("formats").is_some();
+        if requires_legacy&&!has_legacy{bail!("overlays.entries[{index}]: legacy formats required on every overlay");}
+        if !requires_legacy&&has_legacy{bail!("overlays.entries[{index}]: modern-only overlays must not declare formats");}
+    }
+    Ok(())
 }
 pub(crate) fn validate_pack_metadata(value:&Value)->Result<()>{
     let p=value.get("pack").and_then(Value::as_object).context("Missing pack object")?;
@@ -217,6 +255,7 @@ pub(crate) fn validate_pack_metadata(value:&Value)->Result<()>{
         }
         _=>bail!("Both min_format and max_format are required"),
     }
+    validate_overlay_metadata(value,p.contains_key("min_format"))?;
     Ok(())
 }
 pub fn metadata(format:(u32,u32),name:&str)->Value {if format.0>=65 {json!({"pack":{"description":name,"min_format":[format.0,format.1],"max_format":[format.0,format.1]}})}else{json!({"pack":{"description":name,"pack_format":format.0}})}}
@@ -851,6 +890,31 @@ mod import_transaction_tests {
         assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(),valid);
     }
     #[test]
+    fn invalid_overlay_import_and_export_preserve_existing_data(){
+        let t=tempfile::tempdir().unwrap();let p=fixture(&t);
+        let n="overlay_new/assets/a/lang/en_us.json";
+        let valid=br#"{"pack":{"description":"x","pack_format":15,"supported_formats":[15,64]},"overlays":{"entries":[{"directory":"overlay_new","formats":[18,64]}]}}"#;
+        let invalid=br#"{"pack":{"description":"x","pack_format":15},"overlays":{"entries":[{"directory":"../escape","formats":[64,18]}]}}"#;
+        let z=t.path().join("in.zip");
+        archive(&z,&[("pack.mcmeta",valid),(n,b"{}")]);
+        p.import_zip(&z).unwrap();
+        assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(),valid);
+        let out=t.path().join("out.zip");p.export(&out).unwrap();
+        let before=fs::read(&out).unwrap();
+        {
+            let mut exported=ZipArchive::new(fs::File::open(&out).unwrap()).unwrap();
+            let mut bytes=Vec::new();exported.by_name(n).unwrap().read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes,b"{}");
+        }
+        archive(&z,&[("pack.mcmeta",invalid),(n,b"{\"changed\":true}")]);
+        assert!(p.import_zip(&z).is_err());
+        assert_eq!(fs::read(p.pack().join("pack.mcmeta")).unwrap(),valid);
+        assert_eq!(fs::read(p.pack().join(n)).unwrap(),b"{}");
+        assert!(!import_backup(&p.dir).exists());
+        p.save("pack.mcmeta",invalid).unwrap();
+        assert!(p.export(&out).is_err());assert_eq!(fs::read(&out).unwrap(),before);
+    }
+    #[test]
     fn import_conflict_leaves_live_pack_unchanged() {
         let t = tempfile::tempdir().unwrap();
         let p = fixture(&t);
@@ -946,6 +1010,44 @@ mod modern_pack_metadata_tests{
         let before=fs::read(&out).unwrap();
         p.save("pack.mcmeta",br#"{"pack":{"description":"x","pack_format":46,"supported_formats":[47,64]}}"#).unwrap();
         assert!(p.export(&out).is_err());assert_eq!(fs::read(&out).unwrap(),before);
+    }
+    #[test]fn overlay_metadata_legacy_shapes_and_safe_names(){
+        let pack=json!({"description":"x","pack_format":46});
+        let check=|entries:Value|validate_pack_metadata(&json!({"pack":pack,"overlays":{"entries":entries}}));
+        for formats in [json!(46),json!([18,64]),json!({"min_inclusive":18,"max_inclusive":64})]{
+            check(json!([{"directory":"overlay_46-new","formats":formats}])).unwrap();
+        }
+        check(json!([])).unwrap();
+        for directory in ["","../escape","a/b","a\\b","A","a.b","a b","con"]{
+            assert!(check(json!([{"directory":directory,"formats":46}])).is_err(),"{directory}");
+        }
+        for entries in [json!(null),json!({}),json!([null]),json!([{"directory":"a"}]),json!([{"directory":"a","formats":[64,18]}]),json!([{"directory":"a","formats":46,"min_format":46}])]{
+            assert!(check(entries.clone()).is_err(),"{entries}");
+        }
+        for overlays in [json!(null),json!([]),json!({})]{
+            assert!(validate_pack_metadata(&json!({"pack":pack,"overlays":overlays})).is_err());
+        }
+    }
+    #[test]fn overlay_metadata_modern_and_mixed_global_rule(){
+        let pack=json!({"description":"x","min_format":[65,0],"max_format":[97,1]});
+        let check=|entries:Value|validate_pack_metadata(&json!({"pack":pack,"overlays":{"entries":entries}}));
+        let modern=json!({"directory":"modern","min_format":[65,0],"max_format":97});
+        let modern_legacy=json!({"directory":"modern","min_format":[65,0],"max_format":97,"formats":[65,97]});
+        let old=json!({"directory":"old","min_format":46,"max_format":[65,0],"formats":[46,65]});
+        check(json!([modern])).unwrap();
+        // An old overlay forces legacy fields on all entries, regardless of order.
+        check(json!([old,modern_legacy])).unwrap();
+        check(json!([modern_legacy,old])).unwrap();
+        for entries in [
+            json!([modern_legacy]),
+            json!([old,modern]),
+            json!([modern,old]),
+            json!([{"directory":"old","min_format":46,"max_format":64}]),
+            json!([{"directory":"a","formats":97}]),
+            json!([{"directory":"a","min_format":[97,2],"max_format":[97,1]}]),
+            json!([{"directory":"a","min_format":[97,-1],"max_format":97}]),
+            json!([{"directory":"a","min_format":97}]),
+        ]{assert!(check(entries.clone()).is_err(),"{entries}");}
     }
     #[test]fn invalid_modern_export_preserves_existing_zip(){
         let t=tempfile::tempdir().unwrap();
