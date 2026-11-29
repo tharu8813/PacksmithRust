@@ -152,11 +152,23 @@ fn run(p:&Project,target:&str,overrides:&BTreeSet<String>,progress:&AtomicUsize,
 }
 struct Pending{rx:mpsc::Receiver<Result<Report>>,cancel:Arc<AtomicBool>,progress:Arc<AtomicUsize>}
 struct PendingExport{rx:mpsc::Receiver<Result<crate::migration_preflight::ExportSummary>>,cancel:Arc<AtomicBool>,project:bool,game_test:bool}
+// Historical log review is deliberately independent of the migration report.
+struct GameReviewSession{
+    root:std::path::PathBuf,
+    target:String,
+    stale:bool,
+    view:crate::migration_game_test::View,
+}
+impl GameReviewSession{
+    fn new(root:std::path::PathBuf,target:String)->Self{
+        Self{root,target,stale:false,view:Default::default()}
+    }
+}
 #[derive(Default)]
-pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<Arc<crate::migration_preflight::ExportSummary>>,project_name:String,game_name:String,game_view:crate::migration_game_test::View,integrity_view:crate::migration_output_diff::IntegrityView,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
+pub struct Panel{target:String,report:Option<Arc<Report>>,pending:Option<Pending>,export:Option<PendingExport>,export_notice:Option<String>,export_summary:Option<Arc<crate::migration_preflight::ExportSummary>>,project_name:String,game_name:String,game_review:Option<GameReviewSession>,integrity_view:crate::migration_output_diff::IntegrityView,diff_view:crate::migration_output_diff::View,report_notice:Option<String>,error:Option<String>,search:String,filter:Option<Change>,modified_only:bool,page:usize,renames_only:bool,atlas_view:crate::atlas_migration::View,json_view:crate::json_migration::View,item_schema_view:crate::item_schema_migration::View,metadata_view:crate::pack_format_migration::View,preflight_view:crate::migration_preflight::View}
 impl Drop for Panel{fn drop(&mut self){self.clear();}}
 impl Panel{
-    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.project_name.clear();self.game_name.clear();self.game_view=Default::default();self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
+    pub fn clear(&mut self){if let Some(p)=self.export.take(){p.cancel.store(true,Ordering::Relaxed);}self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.project_name.clear();self.game_name.clear();if let Some(session)=&mut self.game_review{session.stale=true;}self.diff_view=Default::default();self.report_notice=None;if let Some(p)=self.pending.take(){p.cancel.store(true,Ordering::Relaxed);}self.report=None;self.error=None;self.page=0;self.atlas_view=Default::default();self.json_view=Default::default();self.item_schema_view=Default::default();self.metadata_view=Default::default();self.preflight_view=Default::default();}
     fn start(&mut self,ui:&Ui,p:&Project,entries:&[Entry])->Result<()>{
         if self.pending.is_some(){bail!("Comparison running");}
         let lease=Lease::acquire().context("Previous comparison stopping")?;
@@ -186,7 +198,7 @@ impl Panel{
             let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,output,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
-        self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.diff_view=Default::default();self.game_view=Default::default();self.report_notice=None;Ok(())
+        self.export=Some(PendingExport{rx,cancel,project,game_test});self.export_notice=None;self.export_summary=None;self.integrity_view=Default::default();self.diff_view=Default::default();self.report_notice=None;Ok(())
     }
     fn poll_export(&mut self){
         let Some(p)=&self.export else{return;};
@@ -194,7 +206,10 @@ impl Panel{
         let project=p.project;let game_test=p.game_test;self.export=None;
         let kind=if game_test{"게임 테스트 환경"}else if project{"새 프로젝트"}else{"검토용 ZIP"};
         match result{
-            Ok(summary)=>{self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(Arc::new(summary));}
+            Ok(summary)=>{
+                if summary.game_test{self.game_review=Some(GameReviewSession::new(summary.path.clone(),summary.target_version.clone()));}
+                self.export_notice=Some(format!("{kind} 생성 완료 · {}개 파일",summary.files));self.export_summary=Some(Arc::new(summary));
+            }
             Err(e)=>{self.export_notice=Some(format!("{kind} 생성 실패: {e:#}"));self.export_summary=None;self.integrity_view=Default::default();}
         }
     }
@@ -204,6 +219,20 @@ impl Panel{
             ui.spinner();ui.label(if job.game_test{"저장된 원본 검사 및 게임 테스트 환경 생성 중"}else if job.project{"저장된 원본 검사 및 새 프로젝트 생성 중"}else{"저장된 원본 검사 및 검토용 ZIP 생성 중"});
             if ui.button("취소").clicked(){job.cancel.store(true,Ordering::Relaxed);}
             ui.ctx().request_repaint_after(Duration::from_millis(100));return None;
+        }
+        // Always render the historical review, even when the comparison
+        // report has been invalidated by an edit. Never reuse stale export data.
+        if self.game_review.is_some(){
+            let mut forget=false;
+            ui.collapsing("수동 게임 호환성 검토 · 마지막 테스트 환경",|ui|{
+                ui.weak("현재 프로젝트 세션에서 생성한 마지막 테스트 환경입니다. 새 테스트 환경 생성 성공 시 교체됩니다.");
+                if let Some(session)=&mut self.game_review{
+                    if session.stale{ui.colored_label(Color32::YELLOW,"프로젝트 갱신 이후의 이전 테스트 기록 · 수정 내용은 테스트 팩에 반영되지 않았습니다. 새 비교/테스트가 필요합니다.");}
+                    if ui.button("이 테스트 기록 닫기 (파일 유지)").clicked(){forget=true;}
+                    if !forget{open=session.view.show(ui,&session.root,&session.target,&p.meta.version,entries);}
+                }
+            });
+            if forget{self.game_review=None;}
         }
         ui.weak("준비된 바닐라 캐시끼리 읽기 전용 비교 · 팩 수정본은 별도 표시 · 미저장 변경 제외");
         ui.horizontal_wrapped(|ui|{
@@ -222,7 +251,7 @@ impl Panel{
         });
         if self.pending.is_some()||WORKER.load(Ordering::Acquire){ui.ctx().request_repaint_after(Duration::from_millis(100));}
         if let Some(e)=&self.error{ui.colored_label(Color32::YELLOW,e);}
-        let Some(r)=self.report.clone() else{return None;};
+        let Some(r)=self.report.clone() else{return open;};
         if let Some(path)=ui.collapsing("통합 마이그레이션 사전 검사",|ui|self.preflight_view.show(ui,&r.preflight)).body_returned.flatten(){
             self.search=path;self.page=0;self.filter=None;self.renames_only=false;self.modified_only=false;
         }
@@ -260,7 +289,7 @@ impl Panel{
                 let a=&s.audit;
                 ui.label(format!("마지막 생성 {}: {}",if s.game_test{"게임 테스트 환경"}else if s.project{"프로젝트"}else{"ZIP"},s.path.display()));
                 if s.project{ui.weak("프로젝트 열기 메뉴에서 위 폴더를 선택하면 대상 버전으로 편집할 수 있습니다.");}
-                if s.game_test{ui.collapsing("수동 게임 호환성 검토",|ui|{if let Some(n)=self.game_view.show(ui,&s.path,&s.target_version,&p.meta.version,entries){open=Some(n);}});}
+                if s.game_test{ui.weak("게임 로그는 상단의 마지막 테스트 환경에서 확인하세요.");}
                 ui.collapsing("출력 파일 무결성 검사",|ui|self.integrity_view.show(ui,s));
                 ui.collapsing("실제 변환 전후 파일 비교",|ui|self.diff_view.show(ui,&s.diff));
                 ui.label(format!("생성 시점 수동 검토 행 {}개 · 실제 게임 호환성 보증 아님",s.review_count));
@@ -366,6 +395,27 @@ impl Panel{
 mod tests{
     use super::*;
     fn names(v:&[&str])->BTreeSet<String>{v.iter().map(|n|format!("assets/minecraft/{n}")).collect()}
+    #[test]fn game_review_survives_invalidation_but_not_new_panel(){
+        let mut panel=Panel::default();
+        let root=std::path::PathBuf::from("isolated-test");
+        panel.game_review=Some(GameReviewSession::new(root.clone(),"26.3".into()));
+        panel.export_notice=Some("old output".into());
+        panel.report_notice=Some("old report".into());
+        panel.project_name="old name".into();
+        let (_tx,rx)=mpsc::channel();
+        let flag=Arc::new(AtomicBool::new(false));
+        panel.pending=Some(Pending{rx,cancel:flag.clone(),progress:Arc::new(AtomicUsize::new(0))});
+        panel.clear();
+        let session=panel.game_review.as_ref().unwrap();
+        assert_eq!(session.root,root);assert_eq!(session.target,"26.3");assert!(session.stale);
+        assert!(flag.load(Ordering::Relaxed)&&panel.pending.is_none());
+        assert!(panel.report.is_none()&&panel.export_summary.is_none()&&panel.export_notice.is_none()&&panel.report_notice.is_none());
+        assert!(panel.project_name.is_empty());
+        panel.game_review=Some(GameReviewSession::new(root.join("new"),"1.21.9".into()));
+        assert!(!panel.game_review.as_ref().unwrap().stale);
+        panel=Panel::default();
+        assert!(panel.game_review.is_none());
+    }
     #[test]fn classifies_paths_and_marks_overrides(){
         let a=names(&["old","same","changed","unknown"]);let b=names(&["new","same","changed","unknown"]);let o=names(&["custom","old","new"]);
         let (rows,counts)=compare(&a,&b,&o,|right,n|{
