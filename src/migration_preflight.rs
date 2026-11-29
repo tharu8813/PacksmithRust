@@ -138,6 +138,12 @@ fn validate_maps(input:&Inputs,maps:&[Mapping])->Result<Vec<Output>>{
     Ok(out)
 }
 impl Plan{
+    // Candidate discovery is a hint, never permission to write or skip validation.
+    pub(crate) fn can_offer_candidate(&self,source:&str,target:&str)->bool{
+        self.inputs.as_ref().is_some_and(|input|
+            input.source.contains(source)&&!input.target.contains(source)&&!input.source.contains(target)
+            &&validate_maps(input,&[Mapping{source:source.into(),target:target.into()}]).is_ok())
+    }
     pub(crate) fn bind_snapshot(&mut self,source:&str,target:&str,stamp:Option<&str>){
         let (Some(stamp),Some(input))=(stamp,self.inputs.as_ref())else{return;};
         let mut h=Sha1::new();
@@ -191,8 +197,25 @@ pub(crate) fn run(overrides:&BTreeSet<String>,source:&BTreeSet<String>,target:&B
     Ok(p)
 }
 #[derive(Default)]
-pub(crate) struct View{filter:Option<Status>,search:String,page:usize,excluded:BTreeSet<usize>,evaluated:Option<Plan>,dirty:bool,decision_search:String,decision_page:usize,error:Option<String>,mappings:Vec<Mapping>,map_source:String,map_target:String,notice:Option<String>}
+pub(crate) struct View{filter:Option<Status>,search:String,page:usize,excluded:BTreeSet<usize>,evaluated:Option<Plan>,dirty:bool,decision_search:String,decision_page:usize,error:Option<String>,mappings:Vec<Mapping>,map_source:String,map_target:String,notice:Option<String>,candidate_notice:Option<String>}
 impl View{
+    fn add_mapping(&mut self,input:&Inputs,source:String,target:String)->Result<()>{
+        let mut next=self.mappings.clone();next.push(Mapping{source,target});
+        validate_maps(input,&next)?;
+        self.mappings=next;self.dirty=true;self.error=None;Ok(())
+    }
+    pub(crate) fn select_candidate(&mut self,p:&Plan,source:&str,target:&str){
+        let result=(||{
+            if !p.can_offer_candidate(source,target){bail!("Candidate no longer eligible");}
+            let input=p.inputs.as_ref().context("Missing comparison inputs")?;
+            self.add_mapping(input,source.into(),target.into())
+        })();
+        self.candidate_notice=Some(match result{
+            Ok(())=>format!("복사 매핑 추가: {source} → {target} · 통합 사전 검사에서 선택 기준 재검사 필요"),
+            Err(e)=>format!("복사 매핑 추가 실패: {e:#}"),
+        });
+    }
+    pub(crate) fn candidate_notice(&self)->Option<&str>{self.candidate_notice.as_deref()}
     pub(crate) fn show(&mut self,ui:&mut Ui,p:&Plan)->Option<String>{
         let mut open=None;
         ui.weak("저장된 전체 팩 목록 기준 · 선택 계획은 이 화면에서만 관리 · 개별 조각 ZIP 선택과 독립");
@@ -202,9 +225,9 @@ impl View{
                 ui.label("원본 경로");ui.text_edit_singleline(&mut self.map_source);
                 ui.label("대상 경로");ui.text_edit_singleline(&mut self.map_target);
                 if ui.button("복사 매핑 추가").clicked(){
-                    let mut next=self.mappings.clone();next.push(Mapping{source:self.map_source.trim().into(),target:self.map_target.trim().into()});
-                    match validate_maps(input,&next){
-                        Ok(_)=>{self.mappings=next;self.dirty=true;self.map_source.clear();self.map_target.clear();self.error=None;},
+                    let source=self.map_source.trim().to_owned();let target=self.map_target.trim().to_owned();
+                    match self.add_mapping(input,source,target){
+                        Ok(())=>{self.map_source.clear();self.map_target.clear();},
                         Err(e)=>self.error=Some(format!("{e:#}")),
                     }
                 }
@@ -359,6 +382,23 @@ mod tests{
         assert!(save_plan(&path,"stamp",&BTreeSet::new(),&maps).is_err());
         assert!(load_plan(&path,"other",&input).is_err());
         let (saved,_)=load_plan(&path,"stamp",&input).unwrap();assert_eq!(saved.mappings,maps);
+    }
+    #[test]fn candidate_selection_uses_validated_draft(){
+        let old="assets/minecraft/textures/blocks/a.png";let new="assets/minecraft/textures/block/a.png";
+        let mut plan=Plan{inputs:Some(Inputs{overrides:set(&["pack.mcmeta",old]),source:set(&[old]),target:set(&[new]),changed:BTreeSet::new(),unknown:BTreeSet::new(),groups:vec![],metadata_ok:true}),..Default::default()};
+        let mut view=View::default();
+        assert!(plan.can_offer_candidate(old,new));
+        view.select_candidate(&plan,old,new);
+        assert!(view.dirty);assert_eq!(view.mappings.len(),1);
+        view.dirty=false;view.select_candidate(&plan,old,new);
+        assert!(!view.dirty);assert_eq!(view.mappings.len(),1);
+        plan.inputs.as_mut().unwrap().overrides.insert(format!("{old}.mcmeta"));
+        assert!(!plan.can_offer_candidate(old,new));
+        let mut fresh=View::default();fresh.select_candidate(&plan,old,new);
+        assert!(!fresh.dirty);assert!(fresh.mappings.is_empty());
+        plan.inputs.as_mut().unwrap().overrides.remove(&format!("{old}.mcmeta"));
+        plan.inputs.as_mut().unwrap().overrides.insert(new.into());
+        assert!(!plan.can_offer_candidate(old,new));
     }
     #[test]fn foreign_override_conflict_blocks_source_and_destination(){
         let n="assets/minecraft/textures/a.png";let d="assets/minecraft/textures/b.png";

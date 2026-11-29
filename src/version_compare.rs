@@ -207,7 +207,8 @@ impl Panel{
         ui.horizontal_wrapped(|ui|{for c in Change::ALL{ui.label(format!("{} {}",c.label(),r.counts[c.index()]));}});
         let unique=r.renames.by_source.values().filter(|s|s.unique).count();
         ui.weak(format!("이동 후보 {}개 경로 · 유일 해시 후보 {} · 해시 확인 실패 {} · 추가 읽기 {} MiB",r.renames.by_source.len(),unique,r.renames.unknown,r.renames.read.div_ceil(1024*1024)));
-        ui.weak("후보는 바닐라 기준 추정이며 실제 이름 변경을 보증하지 않습니다. 파일 이동 없음.");
+        ui.weak("후보는 바닐라 기준 추정이며 실제 이름 변경을 보증하지 않습니다. 파일 이동 없음. 복사 매핑 추가 후 통합 사전 검사에서 재검사하세요.");
+        if let Some(n)=self.preflight_view.candidate_notice(){ui.label(n);}
         ui.horizontal_wrapped(|ui|{
             let mut changed=ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("경로 검색")).changed();
             changed|=ui.checkbox(&mut self.modified_only,"팩 수정본만").changed();changed|=ui.checkbox(&mut self.renames_only,"이동 후보만").changed();
@@ -240,6 +241,11 @@ impl Panel{
                             ui.horizontal_wrapped(|ui|{
                                 ui.label(c.evidence.label());ui.label(&c.path);
                                 if c.occupied{ui.colored_label(Color32::YELLOW,"대상 경로에 팩 수정본 존재");}
+                                if row.modified&&!c.occupied&&r.preflight.can_offer_candidate(&row.name,&c.path)
+                                    &&ui.small_button("복사 매핑 추가").clicked(){
+                                    self.preflight_view.select_candidate(&r.preflight,&row.name,&c.path);
+                                    ui.ctx().request_repaint();
+                                }
                             });
                         }
                         if s.total>s.candidates.len(){ui.weak(format!("외 {}개 후보 생략",s.total-s.candidates.len()));}
