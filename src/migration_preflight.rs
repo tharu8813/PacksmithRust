@@ -1069,9 +1069,14 @@ mod tests{
             let path=root.join(name);std::fs::create_dir_all(path.parent().unwrap()).unwrap();std::fs::write(path,b"keep").unwrap();
         }
         p.save(asset,br#"{"changed":true}"#).unwrap();
+        let cancelled_stage=tempfile::tempdir_in(t.path()).unwrap();
+        std::fs::create_dir(cancelled_stage.path().join("pack")).unwrap();
+        std::fs::write(cancelled_stage.path().join("pack/pack.mcmeta"),b"{}").unwrap();
         flag.store(true,Ordering::Relaxed);
-        assert!(refresh_game_pack(&tempfile::tempdir().unwrap(),root,&old,&flag).is_err());
+        assert!(refresh_game_pack(&cancelled_stage,root,&old,&flag).is_err());
         flag.store(false,Ordering::Relaxed);
+        old.verify_disk(&flag).unwrap();
+        assert!(!std::fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".packsmith-review-backup-")));
         let updated=std::sync::Arc::new(run(Destination::GameRefresh{previous:old.clone()}).unwrap());
         assert_eq!(updated.path,*root);updated.verify_disk(&flag).unwrap();
         assert_eq!(std::fs::read(pack.join(asset)).unwrap(),br#"{"changed":true}"#);
