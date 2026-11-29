@@ -65,6 +65,21 @@ jobs:
             dist/PacksmithStudio-*-windows-x64-setup.exe.sha256
             dist/release-verification.json
           if-no-files-found: error
+      - name: Attempt Windows native GUI (diagnostic, non-gating)
+        continue-on-error: true
+        shell: pwsh
+        run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe
+      - name: Retain Windows native GUI diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Native-Diagnostic
+          path: |
+            dist/native-gui-diagnostic/status.json
+            dist/native-gui-diagnostic/native-smoke.json
+            dist/native-gui-diagnostic/native-smoke.trace.txt
+            dist/native-gui-diagnostic/native-smoke.error.txt
+          if-no-files-found: warn
   gl-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
