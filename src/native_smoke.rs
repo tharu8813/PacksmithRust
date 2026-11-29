@@ -15,6 +15,7 @@ pub(crate) struct Smoke{
 }
 impl Smoke{
     pub(crate) fn new(shared:Shared)->Self{Self{started:Instant::now(),frames:0,requested:false,shared}}
+    pub(crate) fn exited(&self){if let Ok(mut r)=self.shared.lock(){if let Some(r)=r.as_mut(){r.clean_exit=true;}}}
     pub(crate) fn tick(&mut self,ctx:&egui::Context){
         self.frames=self.frames.saturating_add(1);
         if self.started.elapsed()>Duration::from_secs(30){
@@ -61,7 +62,7 @@ pub(crate) fn report_path()->Result<Option<PathBuf>>{
 pub(crate) fn finish(shared:&Shared,path:&Path)->Result<()>{
     let mut report=shared.lock().map_err(|_|anyhow::anyhow!("Smoke report lock poisoned"))?;
     let report=report.as_mut().context("No valid native framebuffer readback")?;
-    report.clean_exit=true;
+    if !report.clean_exit{bail!("Native exit callback not observed");}
     let mut tmp=tempfile::NamedTempFile::new_in(path.parent().context("Missing report directory")?)?;
     tmp.write_all(&serde_json::to_vec_pretty(report)?)?;tmp.as_file().sync_all()?;
     tmp.persist_noclobber(path)?;Ok(())
@@ -80,7 +81,7 @@ mod tests{
     #[test]fn no_report_without_readback_and_no_overwrite(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("report.json");let shared=Shared::default();
         assert!(finish(&shared,&path).is_err());assert!(!path.exists());
-        *shared.lock().unwrap()=Some(Report{schema_version:1,app_version:"test",frames:4,width:960,height:640,sampled_distinct_colors:20,clean_exit:false});
+        *shared.lock().unwrap()=Some(Report{schema_version:1,app_version:"test",frames:4,width:960,height:640,sampled_distinct_colors:20,clean_exit:true});
         finish(&shared,&path).unwrap();
         let bytes=std::fs::read(&path).unwrap();assert!(finish(&shared,&path).is_err());assert_eq!(std::fs::read(path).unwrap(),bytes);
     }
