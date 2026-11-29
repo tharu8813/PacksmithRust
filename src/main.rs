@@ -11,21 +11,29 @@ const ACCENT:Color32=Color32::from_rgb(97,218,178);
 const MUTED:Color32=Color32::from_rgb(140,157,175);
 const PAGE:usize=72;
 const APP_VERSION:&str=env!("CARGO_PKG_VERSION");
-fn main(){if let Err(e)=run(){eprintln!("{e:#}");std::process::exit(1);}}
-fn run()->Result<()> {
-    let report_path=native_smoke::report_path()?;
+fn main(){
+    let result=native_smoke::report_path().and_then(|path|{
+        let result=run(path.clone());
+        if let (Some(path),Err(error))=(&path,&result){
+            let _=native_smoke::write_failure(path,error);
+        }
+        result
+    });
+    if let Err(e)=result{eprintln!("{e:#}");std::process::exit(1);}
+}
+fn run(report_path:Option<PathBuf>)->Result<()> {
     // The explicit smoke mode never reads or writes the ordinary user cache.
     let isolated=if report_path.is_some(){Some(tempfile::tempdir()?)}else{None};
     let root=isolated.as_ref().map(|t|t.path().join("appdata")).unwrap_or_else(core::root);
     diagnostics::init(&root);
     let settings=user_settings::Store::load(&root);
     let shared=native_smoke::Shared::default();
-    let smoke=report_path.as_ref().map(|_|native_smoke::Smoke::new(shared.clone()));
+    let smoke_shared=report_path.as_ref().map(|_|shared.clone());
     let icon=egui::IconData{rgba:brand_icon::rgba(64),width:64,height:64};
     let options=eframe::NativeOptions{depth_buffer:24,viewport:egui::ViewportBuilder::default().with_inner_size(settings.prefs.window_size).with_min_inner_size([960.0,640.0]).with_maximized(settings.prefs.maximized).with_icon(icon),..Default::default()};
     let result=eframe::run_native(&format!("Packsmith Studio | v{APP_VERSION}"),options,Box::new(move|cc|{
         let mut app=App::new(&cc.egui_ctx,settings,root);
-        app.native_smoke=smoke;Ok(Box::new(app))
+        app.native_smoke=smoke_shared.map(native_smoke::Smoke::new);Ok(Box::new(app))
     }));
     if let Err(e)=result{diagnostics::startup_failed();bail!("Native application failed: {e}");}
     diagnostics::finish();
