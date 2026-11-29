@@ -236,12 +236,12 @@ impl Pixel{
                     ui.add(egui::DragValue::new(&mut self.outline_width).range(1..=16).prefix("윤곽 ").suffix(" px"));
                 }
                 ui_kit::divider(ui);
-                if ui.add_enabled(!self.undo.is_empty(),Action::ghost("").icon("⟲").small()).on_hover_text("실행 취소 (Ctrl+Z)").clicked(){changed|=self.restore(false);}
-                if ui.add_enabled(!self.redo.is_empty(),Action::ghost("").icon("⟳").small()).on_hover_text("다시 실행 (Ctrl+Y)").clicked(){changed|=self.restore(true);}
+                if ui.add_enabled(!self.undo.is_empty(),Action::ghost("").icon("⟲").accessible_name("실행 취소").small()).on_hover_text("실행 취소 (Ctrl+Z)").clicked(){changed|=self.restore(false);}
+                if ui.add_enabled(!self.redo.is_empty(),Action::ghost("").icon("⟳").accessible_name("다시 실행").small()).on_hover_text("다시 실행 (Ctrl+Y)").clicked(){changed|=self.restore(true);}
                 ui_kit::divider(ui);
-                if ui.add(Action::ghost("").icon("−").small()).on_hover_text("축소").clicked(){self.zoom=(self.zoom/1.25).max(0.25);}
+                if ui.add(Action::ghost("").icon("−").accessible_name("축소").small()).on_hover_text("축소").clicked(){self.zoom=(self.zoom/1.25).max(0.25);}
                 ui.add(egui::DragValue::new(&mut self.zoom).range(0.25..=40.).speed(0.1).fixed_decimals(1).suffix("×")).on_hover_text("배율");
-                if ui.add(Action::ghost("").icon("✚").small()).on_hover_text("확대").clicked(){self.zoom=(self.zoom*1.25).min(40.);}
+                if ui.add(Action::ghost("").icon("✚").accessible_name("확대").small()).on_hover_text("확대").clicked(){self.zoom=(self.zoom*1.25).min(40.);}
                 ui.toggle_value(&mut self.grid,"# 격자").on_hover_text("픽셀 격자 표시 (6× 이상)");
             });
             if pixel_shapes::is_shape(self.tool){ui.label(RichText::new("Shift 비율/각도 고정 · 드래그 후 적용 · Esc 취소").size(11.).color(ui_kit::MUTED));}
