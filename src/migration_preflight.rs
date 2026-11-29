@@ -564,20 +564,36 @@ fn refresh_game_pack(stage:&tempfile::TempDir,root:&Path,previous:&ExportSummary
     // From this point onward finish the swap or attempt rollback, regardless
     // of cancellation. Keep the old pack outside auto-deleting TempDir.
     let backup=backup.keep();
+    swap_game_pack(&pack,&staged,&backup,|from,to|fs::rename(from,to))?;
+    Ok(backup)
+}
+// Check immediately before each rename, including rollback. This prevents
+// replacing a known occupied path, but is not an atomic no-replace primitive:
+// callers must close Minecraft and avoid concurrent external modifications.
+fn rename_to_vacant(from:&Path,to:&Path,rename:&mut impl FnMut(&Path,&Path)->std::io::Result<()>)->std::io::Result<()>{
+    match std::fs::symlink_metadata(to){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>rename(from,to),
+        Err(e)=>Err(e),
+        Ok(_)=>Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists,"Destination already occupied")),
+    }
+}
+fn swap_game_pack(pack:&Path,staged:&Path,backup:&Path,mut rename:impl FnMut(&Path,&Path)->std::io::Result<()>)->Result<()>{
+    use std::fs;
     let old=backup.join("pack");
-    if let Err(e)=fs::rename(&pack,&old){
-        let _=fs::remove_dir(&backup);
+    if let Err(e)=rename_to_vacant(pack,&old,&mut rename){
+        let _=fs::remove_dir(backup);
         return Err(e).context("Could not back up existing test pack");
     }
-    if let Err(e)=fs::rename(&staged,&pack){
-        if matches!(fs::symlink_metadata(&pack),Err(ref missing) if missing.kind()==std::io::ErrorKind::NotFound)
-            &&fs::rename(&old,&pack).is_ok(){
-            let _=fs::remove_dir(&backup);
-            return Err(e).context("Test pack replacement failed; previous pack restored");
+    if let Err(publish_error)=rename_to_vacant(staged,pack,&mut rename){
+        match rename_to_vacant(&old,pack,&mut rename){
+            Ok(())=>{
+                let _=fs::remove_dir(backup);
+                return Err(publish_error).context("Test pack replacement failed; previous pack restored");
+            }
+            Err(restore_error)=>bail!("Test pack replacement failed: {publish_error}; rollback failed: {restore_error}; previous pack retained at {}",old.display()),
         }
-        bail!("Test pack replacement failed: {e}; previous pack retained at {}",old.display());
     }
-    Ok(backup)
+    Ok(())
 }
 pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,output:Destination,cancel:&AtomicBool)->Result<ExportSummary>{
     let path=output.path()?;
@@ -1085,6 +1101,67 @@ mod tests{
         std::fs::write(pack.join(asset),b"external").unwrap();
         assert!(run(Destination::GameRefresh{previous:updated}).is_err());
         assert_eq!(std::fs::read(pack.join(asset)).unwrap(),b"external");
+    }
+    // Real temporary directories, with failures injected at the rename
+    // boundary. No platform-specific file locking or permission assumptions.
+    fn swap_fixture(root:&Path)->(std::path::PathBuf,std::path::PathBuf,std::path::PathBuf){
+        let pack=root.join("resourcepacks/packsmith-review");
+        let staged=root.join("staged");
+        let backup=root.join("backup");
+        for dir in [&pack,&staged,&backup]{std::fs::create_dir_all(dir).unwrap();}
+        std::fs::write(pack.join("pack.mcmeta"),b"old").unwrap();
+        std::fs::write(pack.join("old-only"),b"old resource").unwrap();
+        std::fs::write(staged.join("pack.mcmeta"),b"new").unwrap();
+        std::fs::write(root.join("options.txt"),b"keep").unwrap();
+        (pack,staged,backup)
+    }
+    fn injected_failure()->std::io::Error{std::io::Error::new(std::io::ErrorKind::PermissionDenied,"injected rename failure")}
+    #[test]fn game_pack_backup_failure_keeps_original(){
+        let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
+        let mut calls=0;
+        let result=swap_game_pack(&pack,&staged,&backup,|_,_|{calls+=1;Err(injected_failure())});
+        assert!(result.unwrap_err().to_string().contains("Could not back up"));assert_eq!(calls,1);
+        assert_eq!(std::fs::read(pack.join("old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(staged.join("pack.mcmeta")).unwrap(),b"new");
+        assert!(!backup.exists());assert_eq!(std::fs::read(t.path().join("options.txt")).unwrap(),b"keep");
+    }
+    #[test]fn game_pack_publish_failure_restores_exact_old_pack(){
+        let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
+        let mut calls=0;
+        let result=swap_game_pack(&pack,&staged,&backup,|from,to|{
+            calls+=1;if calls==2{Err(injected_failure())}else{std::fs::rename(from,to)}
+        });
+        assert!(result.unwrap_err().to_string().contains("previous pack restored"));assert_eq!(calls,3);
+        assert_eq!(std::fs::read(pack.join("pack.mcmeta")).unwrap(),b"old");
+        assert_eq!(std::fs::read(pack.join("old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(staged.join("pack.mcmeta")).unwrap(),b"new");
+        assert!(!backup.exists());assert_eq!(std::fs::read(t.path().join("options.txt")).unwrap(),b"keep");
+    }
+    #[test]fn game_pack_rollback_failure_keeps_backup_and_reports_path(){
+        let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
+        let mut calls=0;
+        let result=swap_game_pack(&pack,&staged,&backup,|from,to|{
+            calls+=1;if calls>=2{Err(injected_failure())}else{std::fs::rename(from,to)}
+        });
+        let error=result.unwrap_err().to_string();
+        assert!(error.contains("rollback failed"));assert!(error.contains(&backup.join("pack").display().to_string()));assert_eq!(calls,3);
+        assert!(!pack.exists());
+        assert_eq!(std::fs::read(backup.join("pack/pack.mcmeta")).unwrap(),b"old");
+        assert_eq!(std::fs::read(backup.join("pack/old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(t.path().join("options.txt")).unwrap(),b"keep");
+    }
+    #[test]fn game_pack_occupied_destination_never_replaces_known_path(){
+        let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
+        let mut calls=0;
+        let result=swap_game_pack(&pack,&staged,&backup,|from,to|{
+            calls+=1;std::fs::rename(from,to)?;
+            if calls==1{std::fs::create_dir(&pack)?;}
+            Ok(())
+        });
+        assert!(result.unwrap_err().to_string().contains("rollback failed"));assert_eq!(calls,1);
+        assert!(pack.is_dir());assert_eq!(std::fs::read_dir(&pack).unwrap().count(),0);
+        assert_eq!(std::fs::read(backup.join("pack/old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(staged.join("pack.mcmeta")).unwrap(),b"new");
     }
     #[test]fn new_project_stage_opens_with_target_and_exact_bytes(){
         let dir=tempfile::tempdir().unwrap();let dest=dir.path().join("converted");let flag=AtomicBool::new(false);
