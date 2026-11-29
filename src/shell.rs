@@ -644,7 +644,7 @@ impl App {
                     smoke.capture("search", &response);
                 }
                 reset |= response.changed();
-                if !self.search.is_empty() && ui.add(Action::ghost("").icon("✖").small()).on_hover_text("검색어 지우기").clicked() {
+                if !self.search.is_empty() && ui.add(Action::ghost("").icon("✖").accessible_name("검색어 지우기").small()).on_hover_text("검색어 지우기").clicked() {
                     self.search.clear();
                     reset = true;
                 }
@@ -739,11 +739,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{count}{unit}")).strong().color(SOFT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(self.page < max_page, Action::secondary("").icon("›").small()).on_hover_text("다음 페이지").clicked() {
+                if ui.add_enabled(self.page < max_page, Action::secondary("").icon("›").accessible_name("다음 페이지").small()).on_hover_text("다음 페이지").clicked() {
                     self.page += 1;
                 }
                 ui.label(RichText::new(format!("{} / {}", self.page + 1, max_page + 1)).color(MUTED));
-                if ui.add_enabled(self.page > 0, Action::secondary("").icon("‹").small()).on_hover_text("이전 페이지").clicked() {
+                if ui.add_enabled(self.page > 0, Action::secondary("").icon("‹").accessible_name("이전 페이지").small()).on_hover_text("이전 페이지").clicked() {
                     self.page -= 1;
                 }
             });
@@ -1390,5 +1390,7 @@ fn recent_row(ui: &mut egui::Ui, path: &std::path::Path, appear: f32) -> egui::R
         p.galley(Pos2::new(path_x, body.center().y - pg.size().y / 2.0), pg, FAINT);
         p.text(Pos2::new(body.right() - 22.0 + 4.0 * h, body.center().y), Align2::CENTER_CENTER, "→", FontId::proportional(15.0), MUTED.lerp_to_gamma(ACCENT, h));
     }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), path.display().to_string()));
+    ui_kit::paint_focus(ui, &response, 10);
     response.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
