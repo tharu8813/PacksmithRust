@@ -203,12 +203,66 @@ const AUDIT_FILE_LIMIT:usize=2*1024*1024;
 const AUDIT_BYTE_LIMIT:usize=64*1024*1024;
 const AUDIT_EDGE_LIMIT:usize=200_000;
 const AUDIT_ISSUE_LIMIT:usize=256;
+const ALIAS_FIELD_LIMIT:usize=100_000;
+const ALIAS_WORK_LIMIT:usize=1_000_000;
+const ALIAS_DEPTH:usize=128;
+#[derive(Default)]
+struct AliasModel{
+    parent:Option<String>,textures:BTreeMap<String,String>,faces:Option<BTreeSet<String>>,incomplete:bool,
+}
+fn model_path(name:&str)->bool{
+    name.strip_prefix("assets/").and_then(|n|n.split_once('/')).is_some_and(|(_,tail)|tail.starts_with("models/")&&tail.ends_with(".json"))
+}
+fn alias_field_budget(fields:&mut usize,key:&str,value:&str)->bool{
+    if *fields>=ALIAS_FIELD_LIMIT||key.len()>1024||value.len()>1024{return false;}
+    *fields+=1;true
+}
+fn alias_model(value:&serde_json::Value,fields:&mut usize)->AliasModel{
+    let mut m=AliasModel::default();
+    if let Some(parent)=value.get("parent"){
+        match parent.as_str(){
+            Some(id) if id=="builtin/generated"||id=="builtin/entity"||id=="minecraft:builtin/generated"||id=="minecraft:builtin/entity"=>{},
+            Some(id)=>{m.parent=crate::references::target(id,"models","json");if m.parent.is_none(){m.incomplete=true;}},
+            None=>m.incomplete=true,
+        }
+    }
+    if let Some(textures)=value.get("textures"){
+        if let Some(map)=textures.as_object(){
+            for (key,v) in map{
+                let Some(s)=v.as_str()else{m.incomplete=true;continue;};
+                if !alias_field_budget(fields,key,s){m.incomplete=true;break;}
+                m.textures.insert(key.clone(),s.into());
+            }
+        }else{m.incomplete=true;}
+    }
+    if let Some(elements)=value.get("elements"){
+        if let Some(elements)=elements.as_array(){
+            if !elements.is_empty(){
+                let mut aliases=BTreeSet::new();
+                'faces: for e in elements{
+                    let Some(faces)=e["faces"].as_object()else{m.incomplete=true;continue;};
+                    for face in faces.values(){
+                        let Some(s)=face["texture"].as_str()else{m.incomplete=true;continue;};
+                        if let Some(key)=s.strip_prefix('#'){
+                            if !alias_field_budget(fields,key,""){m.incomplete=true;break 'faces;}
+                            aliases.insert(key.into());
+                        }
+                    }
+                }
+                m.faces=Some(aliases);
+            }
+        }else{m.incomplete=true;}
+    }
+    m
+}
 #[derive(Default)]
 pub(crate) struct ReferenceAudit{
     pub checked:usize,pub edges:usize,pub missing:usize,pub invalid:usize,
     pub skipped:usize,pub truncated:usize,pub omitted:usize,pub issues:Vec<String>,
     pub vanilla_checked:usize,pub vanilla_unreadable:usize,pub deferred:usize,pub parent_cycles:usize,
+    pub alias_contexts:usize,pub alias_missing:usize,pub alias_cycles:usize,pub alias_incomplete:usize,
     read:usize,pending:BTreeSet<String>,parents:BTreeMap<String,String>,
+    alias_models:BTreeMap<String,AliasModel>,alias_roots:BTreeSet<String>,alias_fields:usize,
 }
 impl ReferenceAudit{
     fn note(&mut self,msg:String){
@@ -225,6 +279,7 @@ impl ReferenceAudit{
             Ok(v) if v.is_object()=>v,
             _=>{self.invalid+=1;self.note(format!("{name}: JSON 객체 읽기 실패"));return Ok(());}
         };
+        if model_path(name){self.alias_models.insert(name.into(),alias_model(&value,&mut self.alias_fields));}
         let links=crate::references::direct(name,&value);
         for link in links{
             if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
@@ -233,6 +288,10 @@ impl ReferenceAudit{
             }
             self.edges+=1;
             if link.role=="부모 모델"{self.parents.insert(name.into(),link.target.clone());}
+            else if model_path(&link.target)&&known.contains(&link.target)&&!self.alias_roots.contains(&link.target){
+                if self.alias_roots.len()<AUDIT_DOC_LIMIT{self.alias_roots.insert(link.target.clone());}
+                else{self.alias_incomplete+=1;self.note("텍스처 별칭 참조 대상 한도 초과".into());}
+            }
             if !known.contains(&link.target){
                 self.missing+=1;self.note(format!("{name}: {} → {} · 최종 팩/대상 바닐라에 경로 없음",link.role,link.target));
             }else if crate::references::supported(&link.target)&&!self.pending.contains(&link.target){
@@ -261,6 +320,67 @@ impl ReferenceAudit{
             }
         }
         if self.deferred>0{self.note("간접 참조 검사 한도로 일부 경로가 생략됨".into());}
+        Ok(())
+    }
+    // Evaluate aliases in each effective child context. Parent templates can
+    // intentionally omit keys supplied by children, so unbound keys are review hints.
+    fn check_aliases(&mut self,pack:&BTreeSet<String>,cancel:&AtomicBool)->Result<()>{
+        let models=std::mem::take(&mut self.alias_models);
+        let mut roots=std::mem::take(&mut self.alias_roots);
+        roots.extend(pack.iter().filter(|n|model_path(n)).cloned());
+        let mut work=0usize;
+        for (i,root) in roots.iter().enumerate(){
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            if work>=ALIAS_WORK_LIMIT||i>=AUDIT_DOC_LIMIT{
+                self.alias_incomplete+=roots.len()-i;self.note("텍스처 별칭 검사 작업 한도 초과".into());break;
+            }
+            self.alias_contexts+=1;
+            let mut current=root.as_str();let mut chain=BTreeSet::new();let mut effective=BTreeMap::<&str,&str>::new();let mut faces=None;
+            let mut complete=true;
+            loop{
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                if chain.len()>=ALIAS_DEPTH||work>=ALIAS_WORK_LIMIT||!chain.insert(current){complete=false;break;}
+                work+=1;
+                let Some(m)=models.get(current)else{complete=false;break;};
+                if m.incomplete{complete=false;break;}
+                if faces.is_none(){faces=m.faces.as_ref();}
+                for (k,v) in &m.textures{
+                    if work>=ALIAS_WORK_LIMIT{complete=false;break;}
+                    work+=1;effective.entry(k.as_str()).or_insert(v.as_str());
+                }
+                if !complete{break;}
+                let Some(parent)=&m.parent else{break;};current=parent;
+            }
+            if !complete{
+                self.alias_incomplete+=1;self.note(format!("{root}: 부모/텍스처 정보 불완전 · 별칭 검사 생략"));continue;
+            }
+            let mut starts=BTreeSet::<&str>::new();
+            for (k,v) in &effective{if v.starts_with('#'){starts.insert(*k);}}
+            if let Some(faces)=faces{starts.extend(faces.iter().map(String::as_str));}
+            let mut done=BTreeSet::<&str>::new();
+            let mut missing=BTreeSet::<&str>::new();
+            let mut exhausted=false;
+            for start in starts{
+                let mut key=start;let mut seen=BTreeSet::<&str>::new();
+                loop{
+                    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                    if work>=ALIAS_WORK_LIMIT{exhausted=true;break;}
+                    work+=1;
+                    if done.contains(key){break;}
+                    if !seen.insert(key){
+                        self.alias_cycles+=1;self.note(format!("{root}: 텍스처 별칭 순환 · #{key}"));break;
+                    }
+                    let Some(value)=effective.get(key)else{
+                        if missing.insert(key){self.alias_missing+=1;self.note(format!("{root}: #{key} 미정의 · 부모 템플릿은 자식에서 제공할 수 있음"));}
+                        break;
+                    };
+                    if let Some(next)=value.strip_prefix('#'){key=next;}else{break;}
+                }
+                done.extend(seen);
+                if exhausted{break;}
+            }
+            if exhausted{self.alias_incomplete+=1;self.note(format!("{root}: 별칭 해석 작업 한도 초과"));}
+        }
         Ok(())
     }
     // Minecraft model inheritance has at most one parent per model. Use an
@@ -348,6 +468,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         Ok(bytes)
     })?;
     audit.check_parent_cycles(cancel)?;
+    audit.check_aliases(&pack_paths,cancel)?;
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
@@ -596,6 +717,30 @@ mod tests{
         audit.inspect("assets/minecraft/sounds.json",b"not json",&known,&cancel).unwrap();
         assert_eq!(audit.checked,2);
         cancel.store(true,Ordering::Relaxed);assert!(audit.inspect(name,b"{}",&known,&cancel).is_err());
+    }
+    #[test]fn texture_alias_inherits_faces_and_child_bindings(){
+        let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";
+        let known=set(&[a,b]);let cancel=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
+        audit.inspect(a,br#"{"parent":"block/b","textures":{"side":"block/stone"}}"#,&known,&cancel).unwrap();
+        audit.inspect(b,br##"{"textures":{"all":"#side"},"elements":[{"faces":{"north":{"texture":"#all"}}}]}"##,&known,&cancel).unwrap();
+        audit.check_aliases(&set(&[a]),&cancel).unwrap();
+        assert_eq!(audit.alias_contexts,1);assert_eq!(audit.alias_missing,0);assert_eq!(audit.alias_cycles,0);
+    }
+    #[test]fn texture_alias_reports_cycle_and_missing_once_per_context(){
+        let a="assets/minecraft/models/block/a.json";let known=set(&[a]);let cancel=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
+        audit.inspect(a,br##"{"textures":{"a":"#b","b":"#a","c":"#missing","d":"#missing"},"elements":[{"faces":{"north":{"texture":"#missing"}}}]}"##,&known,&cancel).unwrap();
+        audit.check_aliases(&known,&cancel).unwrap();assert_eq!(audit.alias_cycles,1);assert_eq!(audit.alias_missing,1);assert_eq!(audit.alias_incomplete,0);
+    }
+    #[test]fn texture_alias_incomplete_parent_is_not_missing(){
+        let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";
+        let known=set(&[a,b]);let cancel=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
+        audit.inspect(a,br##"{"parent":"block/b","textures":{"a":"#unknown"}}"##,&known,&cancel).unwrap();
+        audit.check_aliases(&set(&[a]),&cancel).unwrap();assert_eq!(audit.alias_missing,0);assert_eq!(audit.alias_incomplete,1);
+    }
+    #[test]fn texture_alias_field_budget_and_builtin_parent(){
+        let mut fields=ALIAS_FIELD_LIMIT;
+        let m=alias_model(&serde_json::json!({"textures":{"a":"block/a"}}),&mut fields);assert!(m.incomplete);
+        let m=alias_model(&serde_json::json!({"parent":"minecraft:builtin/generated"}),&mut fields);assert!(!m.incomplete);assert!(m.parent.is_none());
     }
     #[test]fn transitive_audit_respects_override_and_finds_parent_cycles(){
         let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";let c="assets/minecraft/models/block/c.json";
