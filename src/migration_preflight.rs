@@ -251,6 +251,12 @@ impl Stage{
             Self::Project(dir)=>Sink::Project(dir.path()),
         }
     }
+    fn verify(&self,diff:&crate::migration_output_diff::Diff,cancel:&AtomicBool)->Result<Option<crate::migration_output_diff::ArchiveStamp>>{
+        match self{
+            Self::Zip(file)=>{diff.verify_staged_zip(file.reopen()?,cancel)?;Ok(Some(crate::migration_output_diff::ArchiveStamp::read(file.path(),cancel)?))}
+            Self::Project(dir)=>{diff.verify_tree(&dir.path().join("pack"),cancel)?;Ok(None)}
+        }
+    }
     fn publish(self,destination:&Path,target:&str,name:Option<&str>,cancel:&AtomicBool)->Result<()>{
         match self{
             Self::Zip(file)=>{
@@ -506,9 +512,16 @@ impl ReferenceAudit{
 }
 pub(crate) struct ExportSummary{
     pub files:usize,pub path:std::path::PathBuf,pub project:bool,pub game_test:bool,pub audit:ReferenceAudit,pub sound:crate::migration_sound_audit::Audit,pub shader:crate::migration_shader_audit::Audit,
-    pub diff:crate::migration_output_diff::Diff,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,pub target_version:String,source_stamp:String,
+    pub diff:crate::migration_output_diff::Diff,archive_stamp:Option<crate::migration_output_diff::ArchiveStamp>,pub review_count:usize,review_rows:Vec<ReviewRow>,source_version:String,pub target_version:String,source_stamp:String,
 }
 impl ExportSummary{
+    pub(crate) fn verify_disk(&self,cancel:&AtomicBool)->Result<()>{
+        if let Some(stamp)=self.archive_stamp{return stamp.verify(&self.path,cancel);}
+        let pack=if self.game_test{
+            crate::core::joined(&self.path,&format!("resourcepacks/{}",crate::migration_game_test::PACK_NAME))?
+        }else{crate::core::joined(&self.path,"pack")?};
+        self.diff.verify_tree(&pack,cancel)
+    }
     pub(crate) fn save_report(&self,p:&crate::core::Project,path:&Path)->Result<()>{
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
         if parent.starts_with(p.dir.canonicalize()?){bail!("Choose a report outside the original project");}
@@ -523,6 +536,7 @@ impl ExportSummary{
             "counts":{"added":self.diff.counts[0],"changed":self.diff.counts[1],"unchanged":self.diff.counts[2],"removed":0},
             "before_bytes":self.diff.before_bytes,"after_bytes":self.diff.after_bytes,
             "rows":sample,"omitted_rows":self.diff.len().saturating_sub(sample.len()),
+            "staged_readback_verified":true,"archive_stamp":self.archive_stamp,
             "manual_review":{"count":self.review_count,"rows":self.review_rows,"omitted":self.review_count.saturating_sub(self.review_rows.len())},
             "references":{"checked":a.checked,"edges":a.edges,"missing":a.missing,"invalid":a.invalid,"skipped":a.skipped,"truncated":a.truncated,"vanilla_read":a.vanilla_checked,"vanilla_unreadable":a.vanilla_unreadable,"deferred":a.deferred,"parent_cycles":a.parent_cycles,"alias_contexts":a.alias_contexts,"alias_missing":a.alias_missing,"alias_cycles":a.alias_cycles,"alias_incomplete":a.alias_incomplete,"issues":a.issues,"omitted":a.omitted},
             "sound":{"documents":s.documents,"events":s.events,"files":s.files,"event_links":s.event_links,"missing":s.missing,"invalid":s.invalid,"cycles":s.cycles,"incomplete":s.incomplete,"issues":s.issues,"omitted":s.omitted},
@@ -624,6 +638,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         let mut bytes=Vec::new();file.take(limit as u64+1).read_to_end(&mut bytes)?;
         if bytes.len()>limit{bail!("Target shader read limit");}Ok(bytes)
     })?;
+    let archive_stamp=stage.verify(&diff,cancel)?;
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
@@ -634,7 +649,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
             Stage::Zip(_)=>bail!("Expected staged game test pack"),
         }
     }else{stage.publish(&destination,target_version,name,cancel)?;}
-    Ok(ExportSummary{files:count,path:destination,project:project_output,game_test,audit,sound,shader,diff,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
+    Ok(ExportSummary{files:count,path:destination,project:project_output,game_test,audit,sound,shader,diff,archive_stamp,review_count:request.review_count,review_rows:request.review_rows,source_version:p.meta.version.clone(),target_version:target_version.into(),source_stamp:request.stamp})
 }
 #[cfg(test)]
 fn evaluate(input:&Inputs,excluded:&BTreeSet<usize>)->Result<Plan>{evaluate_maps(input,excluded,&[])}
@@ -956,6 +971,7 @@ mod tests{
             let destination=if game{Destination::GameTest{parent:t.path().to_owned(),name:"game-test".into()}}else if project{Destination::Project{parent:t.path().to_owned(),name:"converted".into()}}else{Destination::Zip(t.path().join("converted.zip"))};
             let summary=export_combined(&p,target,request,&Default::default(),&Default::default(),&Default::default(),&metadata,destination,&flag).unwrap();
             assert_eq!(summary.diff.counts,[1,1,1]);assert_eq!(summary.files,3);
+            summary.verify_disk(&flag).unwrap();
             if game{assert!(summary.game_test);assert_eq!(std::fs::read(summary.path.join("resourcepacks").join(crate::migration_game_test::PACK_NAME).join(new)).unwrap(),b"exact copied bytes");}
             else if project{assert_eq!(std::fs::read(summary.path.join("pack").join(new)).unwrap(),b"exact copied bytes");}
             else{
@@ -967,6 +983,8 @@ mod tests{
             let data:serde_json::Value=serde_json::from_slice(&std::fs::read(report).unwrap()).unwrap();
             assert_eq!(data["counts"]["added"],1);assert_eq!(data["manual_review"]["count"],1);assert_eq!(data["target_version"],target);
             assert!(summary.save_report(&p,&p.dir.join("report.json")).is_err());
+            let changed=if game{summary.path.join("resourcepacks").join(crate::migration_game_test::PACK_NAME).join(new)}else if project{summary.path.join("pack").join(new)}else{summary.path.clone()};
+            std::fs::write(changed,b"changed").unwrap();assert!(summary.verify_disk(&flag).is_err());
         }
         assert_eq!(p.migration_stamp(&names,&flag).unwrap(),stamp);
     }
