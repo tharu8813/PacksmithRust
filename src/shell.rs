@@ -374,7 +374,8 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.with_layout(Layout::top_down(Align::Min), |ui| match &self.project {
                         Some(p) => {
-                            project_name_label(ui, &p.meta.name, ui.available_width());
+                            let max_name_width = ui.available_width();
+                            project_name_label(ui, &p.meta.name, max_name_width);
                             ui.label(RichText::new(format!("Minecraft {}", p.meta.version)).size(11.5).color(MUTED));
                             let modified = self.entries.iter().filter(|e| e.modified).count();
                             ui.horizontal(|ui| {
