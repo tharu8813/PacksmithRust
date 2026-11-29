@@ -66,6 +66,7 @@ jobs:
             dist/release-verification.json
           if-no-files-found: error
       - name: Attempt Windows native GUI (diagnostic, non-gating)
+        id: system_gl
         continue-on-error: true
         shell: pwsh
         run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe
@@ -81,6 +82,7 @@ jobs:
             dist/native-gui-diagnostic/native-smoke.error.txt
           if-no-files-found: warn
       - name: Verify Windows native GUI with isolated Mesa llvmpipe
+        id: software_gl
         shell: pwsh
         run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe -SoftwareGl -InputSmoke
       - name: Retain Windows software GL evidence
@@ -94,6 +96,33 @@ jobs:
             dist/windows-software-gl-diagnostic/native-smoke.trace.txt
             dist/windows-software-gl-diagnostic/native-smoke.error.txt
           if-no-files-found: warn
+      - name: Summarize Windows native GUI checks
+        if: always()
+        shell: pwsh
+        env:
+          SYSTEM_GL_OUTCOME: ${{ steps.system_gl.outcome }}
+          SOFTWARE_GL_OUTCOME: ${{ steps.software_gl.outcome }}
+        run: |
+          $system = $env:SYSTEM_GL_OUTCOME
+          $software = $env:SOFTWARE_GL_OUTCOME
+          if (-not $system) { $system = "not run" }
+          if (-not $software) { $software = "not run" }
+          $lines = @(
+            "## Windows native GUI verification",
+            "",
+            "| Check | Actual outcome | Required |",
+            "| --- | --- | --- |",
+            "| System OpenGL | $system | No (diagnostic only) |",
+            "| Isolated Mesa llvmpipe + native input | $software | Yes |",
+            "",
+            "A system OpenGL failure is retained as diagnostic evidence. It is not a hardware compatibility pass.",
+            "The required Mesa check still fails the job on error. See the two diagnostic artifacts for the individual reports."
+          )
+          if ($system -eq "failure") {
+            $lines += ""
+            $lines += "System OpenGL failed. Review Windows-Native-Diagnostic; the Mesa result is separate and does not resolve hardware compatibility."
+          }
+          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
   gl-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
