@@ -182,7 +182,7 @@ impl Panel{
         let p=p.clone();let ctx=ui.ctx().clone();let (tx,rx)=mpsc::channel();
         let cancel=Arc::new(AtomicBool::new(false));let flag=cancel.clone();
         std::thread::Builder::new().name("migration-export".into()).spawn(move||{
-            let result=crate::migration_preflight::export_combined(&p,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,&path,&flag);
+            let result=crate::migration_preflight::export_combined(&p,&r.target,request,&r.atlas,&r.json,&r.item_schema,&r.metadata,&path,&flag);
             drop(lease);let _=tx.send(result);ctx.request_repaint();
         })?;
         self.export=Some(PendingExport{rx,cancel});self.export_notice=None;self.export_summary=None;Ok(())
@@ -235,9 +235,10 @@ impl Panel{
             if let Some(s)=&self.export_summary{
                 let a=&s.audit;
                 ui.label(format!("마지막 생성 ZIP: {}",s.path.display()));
-                ui.weak("최종 출력 JSON의 직접 참조 경로 검사 · 대상 바닐라 카탈로그 기준 · 게임 검증 아님 · 결과는 마지막 ZIP에만 해당");
+                ui.weak("최종 출력 JSON 및 로컬 대상 바닐라 간접 참조 검사 · 부모 모델 순환 확인 · 게임 검증 아님 · 결과는 마지막 ZIP에만 해당");
                 ui.label(format!("JSON {}개 · 참조 {}개 · 누락 {}개 · 읽기 실패 {}개 · 미검사 {}개 · 일부 검사 {}개",a.checked,a.edges,a.missing,a.invalid,a.skipped,a.truncated));
-                if a.missing+a.invalid+a.skipped+a.truncated>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
+                ui.label(format!("대상 바닐라 읽기 {}개 · 읽기 실패 {}개 · 간접 검사 생략 {}건 · 부모 모델 순환 {}개",a.vanilla_checked,a.vanilla_unreadable,a.deferred,a.parent_cycles));
+                if a.missing+a.invalid+a.skipped+a.truncated+a.vanilla_unreadable+a.deferred+a.parent_cycles>0{ui.colored_label(Color32::YELLOW,"수동 검토 또는 검사 한도 확인 필요");}
                 ui.collapsing("마지막 ZIP 참조 검사 상세",|ui|{
                     egui::ScrollArea::vertical().id_salt("migration-export-audit").max_height(220.).show(ui,|ui|{for issue in &a.issues{ui.weak(issue);}});
                     if a.omitted>0{ui.weak(format!("추가 진단 {}개 생략",a.omitted));}
