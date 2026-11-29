@@ -10,14 +10,14 @@ const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
@@ -31,7 +31,10 @@ impl Input{
         if target!=expected{return Ok(());}
         let center=response.rect.center()*response.ctx.pixels_per_point();
         ensure!(center.x.is_finite()&&center.y.is_finite()&&center.x>=0.&&center.y>=0.,"Invalid widget center");
-        let command=Command{step:self.stage,action,x:center.x.round()as i32,y:center.y.round()as i32};
+        let xy=(center.x.round()as i32,center.y.round()as i32);
+        // The modal can reposition after its first layout pass.
+        if self.last_center!=Some(xy){self.last_center=Some(xy);return Ok(());}
+        let command=Command{step:self.stage,action,x:xy.0,y:xy.1};
         let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
         tmp.write_all(&serde_json::to_vec(&command)?)?;tmp.as_file().sync_all()?;
         tmp.persist_noclobber(self.dir.join(format!("step-{}.json",self.stage)))?;
@@ -61,7 +64,7 @@ impl Input{
             7=>app.docs.len()==1&&app.confirm_close.is_none()&&!app.any_dirty()&&app.docs.iter().all(|d|d.name!=SHADER),
             _=>false,
         };
-        if advance{self.stage+=1;self.issued=false;}
+        if advance{self.stage+=1;self.issued=false;self.last_center=None;}
         Ok(())
     }
 }
