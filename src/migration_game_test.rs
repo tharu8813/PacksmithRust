@@ -79,6 +79,63 @@ fn candidate_ids(message:&str)->Vec<String>{
     }
     ids
 }
+// Only exact catalog entries can become navigation targets. IDs can refer
+// to several different resource types or to the *target* game version.
+fn resource_paths(id:&str,k:Kind)->Vec<String>{
+    let Some((ns,tail))=id.split_once(':')else{return vec![];};
+    if ns.is_empty()||tail.is_empty()||id.len()>240
+        ||!ns.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_.-".contains(&b))
+        ||!tail.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b"_./-".contains(&b))
+        ||tail.split('/').any(|p|p.is_empty()||p=="."||p=="..")
+        ||matches!(ns,"http"|"https"|"file"){return vec![];}
+    let mut out=std::collections::BTreeSet::new();
+    let mut add=|relative:&str|{let n=format!("assets/{ns}/{relative}");if crate::core::safe_path(&n).is_ok(){out.insert(n);}};
+    let qualified=["textures/","models/","blockstates/","items/","shaders/","sounds/","atlases/","font/","lang/","particles/"].iter().any(|p|tail.starts_with(p))||tail=="sounds.json";
+    if qualified{add(tail);}
+    let mut with_suffix=|prefix:&str,suffix:&str|{
+        let relative=tail.strip_prefix(prefix).unwrap_or(tail);
+        let relative=if relative.ends_with(suffix){relative.to_owned()}else{format!("{relative}{suffix}")};
+        add(&format!("{prefix}{relative}"));
+    };
+    match k{
+        Kind::Texture=>{
+            with_suffix("textures/",".png");
+            with_suffix("textures/",".png.mcmeta");
+            with_suffix("atlases/",".json");
+        }
+        Kind::Model=>{
+            with_suffix("models/",".json");
+            with_suffix("blockstates/",".json");
+            with_suffix("items/",".json");
+            // A model error can also mention its missing texture.
+            with_suffix("textures/",".png");
+        }
+        Kind::Shader=>{
+            for suffix in [".vsh",".fsh",".glsl",".json",".vert",".frag"]{
+                with_suffix("shaders/",suffix);
+            }
+            // Older log messages use bare core/include program names.
+            if !tail.contains('/'){
+                for prefix in ["shaders/core/","shaders/include/"]{
+                    for suffix in [".vsh",".fsh",".glsl",".json"]{with_suffix(prefix,suffix);}
+                }
+            }
+        }
+        Kind::Sound=>{
+            with_suffix("sounds/",".ogg");
+            // Event IDs refer to a namespace registry, not necessarily an OGG.
+            add("sounds.json");
+        }
+        Kind::Metadata|Kind::OtherResource|Kind::Other=>{}
+    }
+    out.into_iter().collect()
+}
+fn matching_entries<'a>(f:&Finding,catalog:&std::collections::BTreeMap<&str,&'a crate::catalog::Entry>)->Vec<&'a crate::catalog::Entry>{
+    let mut names=std::collections::BTreeSet::new();
+    for id in &f.ids{names.extend(resource_paths(id,f.kind));}
+    if f.kind==Kind::Metadata&&f.message.to_ascii_lowercase().contains("pack.mcmeta"){names.insert("pack.mcmeta".into());}
+    names.iter().filter_map(|name|catalog.get(name.as_str()).copied()).collect()
+}
 fn scan(text:&str)->LogReview{
     let mut r=LogReview::default();
     for (i,line) in text.lines().enumerate(){
@@ -132,7 +189,8 @@ fn read_log(root:&Path)->Result<LogReview>{
 #[derive(Default)]
 pub(crate) struct View{review:Option<LogReview>,notice:Option<String>,filter:Option<Kind>,errors_only:bool,latest_reload_only:bool}
 impl View{
-    pub(crate) fn show(&mut self,ui:&mut Ui,root:&Path,target:&str){
+    pub(crate) fn show(&mut self,ui:&mut Ui,root:&Path,target:&str,source:&str,entries:&[crate::catalog::Entry])->Option<String>{
+        let mut open=None;
         ui.strong(format!("수동 게임 테스트 · Minecraft Java {target}"));
         ui.label(format!("게임 디렉터리: {}",root.display()));
         ui.weak("1. 공식 런처에서 새 설치 설정을 만들고 대상 버전과 위 게임 디렉터리를 지정하세요.");
@@ -156,6 +214,8 @@ impl View{
                 ui.checkbox(&mut self.errors_only,"ERROR/FATAL만");
                 ui.add_enabled(r.reloads>0,egui::Checkbox::new(&mut self.latest_reload_only,"마지막 리로드 이후만"));
             });
+            ui.weak(format!("파일 연결은 현재 원본 프로젝트 ({source}) 카탈로그 기준입니다. 대상 게임 ({target})의 파일이나 생성한 테스트 팩을 직접 열지 않습니다. 후보는 원인 확정이 아닙니다."));
+            let catalog:std::collections::BTreeMap<_,_>=entries.iter().map(|e|(e.name.as_str(),e)).collect();
             let mut shown=0;
             egui::ScrollArea::vertical().id_salt("game-test-log").max_height(300.).show(ui,|ui|{
                 for f in &r.findings{
@@ -166,12 +226,26 @@ impl View{
                         ui.label(&f.message);
                         if !f.ids.is_empty(){ui.weak(format!("리소스 ID 후보: {}",f.ids.join(", ")));}
                         ui.weak(f.kind.hint());
+                        let matches=matching_entries(f,&catalog);
+                        if matches.is_empty(){
+                            if !f.ids.is_empty()||f.kind==Kind::Metadata{ui.weak("현재 프로젝트 카탈로그에 연결 가능한 파일 없음 · 대상 버전 차이 또는 누락 가능");}
+                        }else{
+                            ui.weak(format!("현재 프로젝트 파일 후보 {}개 · 직접 선택",matches.len()));
+                            for e in matches.iter().take(12){
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.label(if e.modified{"수정본"}else{"바닐라"});
+                                    if ui.small_button(&e.name).on_hover_text("현재 원본 프로젝트의 리소스 편집기 열기").clicked(){open=Some(e.name.clone());}
+                                });
+                            }
+                            if matches.len()>12{ui.weak(format!("추가 파일 후보 {}개 생략",matches.len()-12));}
+                        }
                     });
                 }
             });
             if shown==0{ui.weak("표시할 후보 없음 · 호환성 성공을 의미하지 않음");}
             if r.omitted>0{ui.weak(format!("추가 로그 후보 {}줄 생략 · 필터 결과도 불완전할 수 있음",r.omitted));}
         }
+        open
     }
 }
 #[cfg(test)]
@@ -208,6 +282,30 @@ mod tests{
         assert_eq!(r.findings[2].ids,vec!["demo:block/a.png"]);
         assert_eq!(r.findings[2].reload,2);assert_eq!(r.counts[Kind::Shader.index()],1);
         assert!(candidate_ids("https://example.com file:/tmp/data demo:../outside").is_empty());
+    }
+    #[test]fn navigation_matches_only_catalog_and_keeps_ambiguous_candidates(){
+        let t=tempfile::tempdir().unwrap();
+        let v=crate::core::Vanilla::open(t.path(),"1.20.1").unwrap();
+        let p=crate::core::Project::create(t.path().join("project"),"test".into(),v,(15,0)).unwrap();
+        for name in ["assets/demo/models/block/stone.json","assets/demo/textures/block/stone.png","assets/demo/shaders/core/test.fsh","assets/demo/sounds.json","assets/demo/sounds/test.ogg"]{p.save(name,b"{}").unwrap();}
+        let entries=crate::catalog::build(&p).unwrap();
+        let index=entries.iter().map(|e|(e.name.as_str(),e)).collect();
+        let r=scan(concat!(
+            "[Render thread/WARN]: Missing model demo:block/stone\n",
+            "[Render thread/ERROR]: Shader demo:core/test.fsh failed\n",
+            "[Render thread/WARN]: Sound demo:test missing\n",
+            "[Render thread/ERROR]: Invalid pack.mcmeta\n",
+            "[Render thread/WARN]: Missing texture demo:missing\n"
+        ));
+        let names=|i:usize|matching_entries(&r.findings[i],&index).iter().map(|e|e.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(0),vec!["assets/demo/models/block/stone.json","assets/demo/textures/block/stone.png"]);
+        assert_eq!(names(1),vec!["assets/demo/shaders/core/test.fsh"]);
+        assert_eq!(names(2),vec!["assets/demo/sounds.json","assets/demo/sounds/test.ogg"]);
+        assert_eq!(names(3),vec!["pack.mcmeta"]);
+        assert!(names(4).is_empty());
+        for bad in ["demo:../x","demo:/x","../x:a","demo:abc//def","https:example","demo:C:/x","demo:con"]{
+            assert!(resource_paths(bad,Kind::Texture).is_empty(),"{bad}");
+        }
     }
     #[test]fn log_is_heuristic_and_bounded(){
         let t=tempfile::tempdir().unwrap();fs::create_dir(t.path().join("logs")).unwrap();
