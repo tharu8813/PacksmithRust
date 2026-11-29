@@ -1,5 +1,5 @@
-//! X11 CI input handshake. Publishes only known widget centers; the external
-//! driver sends actual OS pointer and keyboard events in a private Xvfb.
+//! Native CI input handshake. Publishes known widget centers and text focus
+//! acknowledgments; external drivers send real OS input on disposable desktops.
 use crate::{App,Content};
 use anyhow::{ensure,Context,Result};
 use eframe::egui;
@@ -10,25 +10,37 @@ const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false,last_center:None}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
+    pub(crate) fn diagnostic(&self)->String{format!("issued={}, text_focus={}, search_len={}, expected_prefix={}",self.issued,self.focused,self.search_len,self.search_prefix)}
     pub(crate) fn capture(&mut self,target:&str,response:&egui::Response)->Result<()>{
-        if self.issued||!response.enabled(){return Ok(());}
+        if !response.enabled(){return Ok(());}
         let (expected,action)=match self.stage{
             0=>("library","click"),1=>("search","search"),2=>("shader-resource","click"),
             3=>("shader-text","edit"),4=>("close","click"),5=>("cancel","click"),
             6=>("close","save"),7=>("close","click"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
+        if self.issued{
+            if matches!(self.stage,1|3)&&response.has_focus()&&!self.focused{
+                // Acknowledge egui focus, not just foreground OS window.
+                // No content is written, and no programmatic focus is requested.
+                let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
+                tmp.write_all(b"focused")?;tmp.as_file().sync_all()?;
+                tmp.persist_noclobber(self.dir.join(format!("focus-{}.txt",self.stage)))?;
+                self.focused=true;
+            }
+            return Ok(());
+        }
         let center=response.rect.center()*response.ctx.pixels_per_point();
         ensure!(center.x.is_finite()&&center.y.is_finite()&&center.x>=0.&&center.y>=0.,"Invalid widget center");
         let xy=(center.x.round()as i32,center.y.round()as i32);
@@ -41,6 +53,7 @@ impl Input{
         self.issued=true;Ok(())
     }
     pub(crate) fn drive(&mut self,app:&App)->Result<()>{
+        self.search_len=app.search.chars().count();self.search_prefix="test.fsh".starts_with(&app.search);
         ensure!(app.error.is_none(),"Unexpected input workflow error: {:?}",app.error);
         if !self.issued||app.pending.is_some()||!self.active(){return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
@@ -64,7 +77,7 @@ impl Input{
             7=>app.docs.len()==1&&app.confirm_close.is_none()&&!app.any_dirty()&&app.docs.iter().all(|d|d.name!=SHADER),
             _=>false,
         };
-        if advance{self.stage+=1;self.issued=false;self.last_center=None;}
+        if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;}
         Ok(())
     }
 }
