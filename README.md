@@ -19,7 +19,7 @@ cargo test
 cargo run --release
 ```
 
-현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #114까지 컴파일, 460개 테스트, Release 빌드 및 EXE 산출물 업로드를 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. 신규 패키징은 CI 검증 대기 상태이며 서명된 설치 프로그램 또는 공개 릴리스가 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
+현재 소스 미리보기입니다. Cargo.lock을 포함하며 Windows CI에서 PR #114까지 컴파일, 460개 테스트, Release 빌드 및 EXE 산출물 업로드를 확인했습니다. Windows GUI 실행, 실제 GPU 출력 및 Mojang 다운로드는 별도 검증이 필요합니다. CI 산출물은 Actions에서 확인할 수 있습니다. 기존 Cargo.lock에 오디오 의존성이 반영되지 않아 최초 cargo check에서 잠금 파일을 갱신한 뒤 테스트·배포 빌드는 --locked로 실행합니다. CI는 해석된 Cargo.lock도 별도 산출물로 보존합니다. 신규 패키징은 CI 검증 대기 상태이며 서명된 설치 프로그램 또는 공개 릴리스가 아닙니다. [배포 개발 계획](docs/ROADMAP.md)을 참고하세요.
 
 ## VS Code 개발 및 디버깅
 
