@@ -127,13 +127,14 @@ Status vocabulary: **source implemented** means code was written, not that it co
 - Merged (PR #106, Windows and Mesa GL CI passed): bounded final-output typed direct reference audit against final pack paths and target vanilla catalog, last-ZIP diagnostics. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #107, Windows and Mesa GL CI passed): bounded offline traversal of referenced target vanilla JSON, final-pack override precedence, iterative model-parent cycle detection and incomplete-scan diagnostics. See docs/MIGRATION_PREFLIGHT.md.
 - Merged (PR #108, Windows and Mesa GL CI passed): bounded effective model texture alias resolution, inherited face aliases, missing/cycle/incomplete review diagnostics. See docs/MIGRATION_PREFLIGHT.md.
-- Source implemented (CI pending): bounded layered sound-event audit, file/event references, iterative cycle diagnostics and incomplete offline documents. See docs/MIGRATION_PREFLIGHT.md.
+- Merged (PR #109, Windows and Mesa GL CI passed): bounded layered sound-event audit, file/event references, iterative cycle diagnostics and incomplete offline documents. See docs/MIGRATION_PREFLIGHT.md.
+- Source implemented (CI pending): bounded shader import and legacy vertex/fragment stage dependency audit, offline target traversal, cycle warnings and final ZIP diagnostics. See docs/MIGRATION_PREFLIGHT.md.
 - Planned: Windows hardware GUI integration, measured performance; layered-pack sound event semantics and integration validation, historical checkpoint management; version-specific game verification and measured scene rebuild performance; explicit migration mapping selection, resource conversion, conflict resolution, safe publication and pack comparison.
 
 ## R4 - Distribution
 - Planned: signed Windows installer, app icon, settings persistence, crash reports, integration smoke tests, Minecraft integration, accessibility, dependency notices, update system.
 
-## Initial regression tests (Windows CI passed through PR #108)
+## Initial regression tests (Windows CI passed through PR #109)
 - core: path rejection, resource pack version metadata, overlay and ZIP round trip.
 - catalog: resource categorization.
 - shader: basic brackets/comments and import path resolution.
