@@ -13,6 +13,18 @@ impl Draft{
     pub(crate) fn blocked(&self)->Option<&str>{self.blocked.as_deref()}
     pub(crate) fn notes(&self)->impl Iterator<Item=&str>{self.notes.iter().map(String::as_str)}
 }
+pub(crate) fn support_notice(value:&Value,target:Option<(u32,u32)>)->(String,Color32){
+    use core::DeclaredSupport::*;
+    let format=target.map(|(major,minor)|format!("{major}.{minor}")).unwrap_or_else(||"알 수 없음".into());
+    let (message,color)=match core::declared_pack_support(value,target){
+        Ok(Included)=>("선언 범위에 포함 · 실제 게임 호환성 미검증".to_owned(),crate::ui_kit::ACCENT),
+        Ok(Outside)=>("선언 범위 밖 · 버전 불일치".into(),Color32::YELLOW),
+        Ok(MissingDeclaration)=>("대상 세대의 포맷 선언 없음 · 수동 검토 필요".into(),Color32::YELLOW),
+        Ok(UnknownTarget)=>("대상 포맷을 확인할 수 없음".into(),Color32::YELLOW),
+        Err(e)=>(format!("메타데이터 구조 오류: {e:#}"),Color32::YELLOW),
+    };
+    (format!("대상 포맷 {format} · {message}"),color)
+}
 fn convert(value:&Value,target:Option<(u32,u32)>)->Result<(Value,Vec<String>)>{
     let f=target.context("대상 바닐라의 리소스팩 포맷을 알 수 없음")?;
     if f.0==0||(f.0<65&&f.1!=0){bail!("지원하지 않는 대상 포맷");}
@@ -46,10 +58,13 @@ fn build(bytes:&[u8],target:Option<(u32,u32)>)->Draft{
         let raw=bytes.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(bytes);
         let value:Value=serde_json::from_slice(raw)?;
         d.before=Some(serde_json::to_string_pretty(&value)?);
+        d.notes.push(format!("변환 전: {}",support_notice(&value,target).0));
         let (after,notes)=convert(&value,target)?;
+        core::validate_pack_metadata(&after)?;
+        d.notes.push(format!("변환 후: {}",support_notice(&after,target).0));
         let output=serde_json::to_vec_pretty(&after)?;
         if output.len()as u64>LIMIT{bail!("변환 메타데이터 크기 한도 초과");}
-        d.notes=notes;d.after=Some(output);Ok(())
+        d.notes.extend(notes);d.after=Some(output);Ok(())
     })();
     if let Err(e)=result{d.blocked=Some(format!("{e:#}"));}d
 }
@@ -110,6 +125,15 @@ mod tests{
         assert!(convert(&json!({"pack":{"pack_format":64}}),Some((69,0))).is_err());
         assert!(convert(&json!({"pack":{"description":"x"},"overlays":{"entries":[]}}),Some((69,0))).is_err());
         assert!(build(b"not JSON",Some((69,0))).after.is_none());
+    }
+    #[test]fn draft_reports_support_before_and_after_even_when_blocked(){
+        let d=build(br#"{"pack":{"description":"x","pack_format":46}}"#,Some((97,1)));
+        assert!(d.available());
+        assert!(d.notes().any(|s|s.contains("변환 전:")&&s.contains("선언 없음")));
+        assert!(d.notes().any(|s|s.contains("변환 후:")&&s.contains("선언 범위에 포함")));
+        let d=build(br#"{"pack":{"description":"x","pack_format":46},"overlays":{"entries":[]}}"#,Some((97,1)));
+        assert!(!d.available());
+        assert!(d.notes().any(|s|s.contains("변환 전:")));
     }
     #[test]fn bounded_export_is_no_clobber(){
         let d=build(br#"{"pack":{"description":"x","pack_format":15}}"#,Some((69,2)));

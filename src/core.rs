@@ -258,6 +258,33 @@ pub(crate) fn validate_pack_metadata(value:&Value)->Result<()>{
     validate_overlay_metadata(value,p.contains_key("min_format"))?;
     Ok(())
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum DeclaredSupport{
+    Included,Outside,UnknownTarget,MissingDeclaration,
+}
+// Compare only the format declaration understood by the selected generation.
+// Do not infer runtime compatibility, or silently widen a legacy range.
+pub(crate) fn declared_pack_support(value:&Value,target:Option<(u32,u32)>)->Result<DeclaredSupport>{
+    validate_pack_metadata(value)?;
+    use DeclaredSupport::*;
+    let Some((major,minor))=target.filter(|&(major,minor)|major>0&&major<=i32::MAX as u32&&minor<=i32::MAX as u32&&(major>=65||minor==0)) else{return Ok(UnknownTarget);};
+    let p=&value["pack"];
+    let included=if major>=65{
+        let (Some(lo),Some(hi))=(p.get("min_format"),p.get("max_format"))else{return Ok(MissingDeclaration);};
+        (pack_bound(lo,false)?..=pack_bound(hi,true)?).contains(&(major,minor))
+    }else{
+        let Some(primary)=p.get("pack_format").and_then(Value::as_u64)else{return Ok(MissingDeclaration);};
+        // supported_formats was introduced in resource format 18; older
+        // clients only recognize the primary integer declaration.
+        if major>=18{
+            if let Some(range)=p.get("supported_formats"){
+                let (lo,hi)=legacy_pack_range(range)?;
+                (lo..=hi).contains(&major)
+            }else{primary==major as u64}
+        }else{primary==major as u64}
+    };
+    Ok(if included{Included}else{Outside})
+}
 pub fn metadata(format:(u32,u32),name:&str)->Value {if format.0>=65 {json!({"pack":{"description":name,"min_format":[format.0,format.1],"max_format":[format.0,format.1]}})}else{json!({"pack":{"description":name,"pack_format":format.0}})}}
 // Keep the backup outside the temporary staging directory so a process crash
 // or a failed rollback cannot cause its automatic deletion.
@@ -1048,6 +1075,33 @@ mod modern_pack_metadata_tests{
             json!([{"directory":"a","min_format":[97,-1],"max_format":97}]),
             json!([{"directory":"a","min_format":97}]),
         ]{assert!(check(entries.clone()).is_err(),"{entries}");}
+    }
+    #[test]fn declared_support_uses_target_generation_and_exact_minor(){
+        use DeclaredSupport::*;
+        let legacy=json!({"pack":{"description":"x","pack_format":46,"supported_formats":[15,64]}});
+        for (target,expected) in [((15,0),Outside),((18,0),Included),((46,0),Included),((64,0),Included),((65,0),MissingDeclaration)]{
+            assert_eq!(declared_pack_support(&legacy,Some(target)).unwrap(),expected);
+        }
+        let modern=json!({"pack":{"description":"x","min_format":[65,1],"max_format":[97,1]}});
+        for (target,expected) in [((64,0),MissingDeclaration),((65,0),Outside),((65,1),Included),((97,1),Included),((97,2),Outside)]{
+            assert_eq!(declared_pack_support(&modern,Some(target)).unwrap(),expected);
+        }
+        let mixed=json!({"pack":{"description":"x","pack_format":15,"supported_formats":[15,97],"min_format":15,"max_format":[97,1]}});
+        for (target,expected) in [((15,0),Included),((18,0),Included),((97,1),Included),((97,2),Outside)]{
+            assert_eq!(declared_pack_support(&mixed,Some(target)).unwrap(),expected);
+        }
+        let shorthand=json!({"pack":{"description":"x","min_format":97,"max_format":[97]}});
+        assert_eq!(declared_pack_support(&shorthand,Some((97,900))).unwrap(),Included);
+    }
+    #[test]fn declared_support_distinguishes_unknown_and_invalid_metadata(){
+        use DeclaredSupport::*;
+        let valid=metadata((46,0),"x");
+        for target in [None,Some((0,0)),Some((46,1)),Some((u32::MAX,0))]{
+            assert_eq!(declared_pack_support(&valid,target).unwrap(),UnknownTarget);
+        }
+        assert!(declared_pack_support(&json!({"pack":{"description":"x","pack_format":46,"supported_formats":[47,64]}}),None).is_err());
+        assert_eq!(declared_pack_support(&valid,Some((46,0))).unwrap(),Included);
+        assert_eq!(declared_pack_support(&valid,Some((47,0))).unwrap(),Outside);
     }
     #[test]fn invalid_modern_export_preserves_existing_zip(){
         let t=tempfile::tempdir().unwrap();
