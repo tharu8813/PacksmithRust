@@ -75,7 +75,14 @@ fn check(version:&str,expected_format:(u32,u32))->Result<()>{
     }
     ensure!(files.len()==2&&files.get(TEXTURE)==Some(&edited),"Unexpected exported entries");
     let pack:Value=serde_json::from_slice(files.get("pack.mcmeta").context("Missing root pack.mcmeta")?)?;
-    ensure!(pack["pack"]["pack_format"]==json!(expected_format.0),"Export pack format mismatch");
+    core::validate_pack_metadata(&pack)?;
+    if expected_format.0>=65{
+        let bound=json!([expected_format.0,expected_format.1]);
+        ensure!(pack["pack"]["min_format"]==bound&&pack["pack"]["max_format"]==bound,"Modern export pack format mismatch");
+        ensure!(pack["pack"].get("pack_format").is_none()&&pack["pack"].get("supported_formats").is_none(),"Unexpected legacy fields in modern pack");
+    }else{
+        ensure!(pack["pack"]["pack_format"]==json!(expected_format.0),"Export pack format mismatch");
+    }
     let imported=Project::create(temp.path().join("imported"),"Imported".into(),Vanilla::open(&cache,version)?,expected_format)?;
     imported.import_zip(&out)?;
     ensure!(imported.read(TEXTURE,&cancel)?==edited,"ZIP roundtrip mismatch");
@@ -90,3 +97,10 @@ fn mojang_1_20_1()->Result<()>{check("1.20.1",(15,0))}
 #[test]
 #[ignore = "Requires live Mojang servers; run explicitly"]
 fn mojang_1_21_4()->Result<()>{check("1.21.4",(46,0))}
+
+#[test]
+#[ignore = "Requires live Mojang servers; run explicitly"]
+fn mojang_1_21_9()->Result<()>{check("1.21.9",(69,0))}
+#[test]
+#[ignore = "Requires live Mojang servers; run explicitly"]
+fn mojang_26_3()->Result<()>{check("26.3",(97,1))}
