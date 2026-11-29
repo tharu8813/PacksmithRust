@@ -42,8 +42,8 @@ fn settings_menu(&mut self,ui:&mut egui::Ui){
         }
     });
     ui.menu_button("설정",|ui|{
-        ui.checkbox(&mut self.grid,"리소스 카드 보기");
-        ui.checkbox(&mut self.group_mode,"리소스 그룹 보기");
+        if ui.checkbox(&mut self.grid,"리소스 카드 보기").changed(){self.page=0;}
+        if ui.checkbox(&mut self.group_mode,"리소스 그룹 보기").changed(){self.page=0;self.selected_group=None;}
         ui.checkbox(&mut self.new.full,"외부 에셋 전체 다운로드");
         ui.checkbox(&mut self.new.show_snapshots,"스냅샷 버전 표시");
         if ui.button("보기 및 다운로드 기본값 복원").clicked(){
