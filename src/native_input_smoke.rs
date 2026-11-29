@@ -5,7 +5,7 @@ use anyhow::{ensure,Context,Result};
 use eframe::egui;
 use serde::Serialize;
 use std::{io::Write,path::PathBuf};
-pub(crate) const STEPS:u32=22;
+pub(crate) const STEPS:u32=28;
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 const LANG:&str="assets/smoke/lang/en_us.json";
@@ -13,6 +13,10 @@ const BATCH_LANG:&str="Saved by native batch shortcut";
 const BATCH_SHADER:&str="// batch shortcut smoke";
 const RECOVERY_LANG:&[u8]=br#"{"block.smoke.test":"Recovered fixture"}"#;
 const SHORTCUT_LANG:&str="Saved after shortcut close cancellation";
+const PANEL_PNG:&str="assets/smoke/textures/block/native_panel.png";
+const PANEL_SHADER:&str="assets/smoke/shaders/core/native_panel.fsh";
+const PANEL_SOURCE:&str="#version 150\nvoid main(){\n";
+const PANEL_COLOR:[u8;4]=[21,72,143,255];
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
 pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>,resize_requested:bool,compact_ready:bool,tab_seen:bool,viewport_size:egui::Vec2}
@@ -38,7 +42,9 @@ impl Input{
             12 if self.compact_ready=>("library","click"),13=>("keyboard-document","keyboard-tab"),
             14=>("close","next-tab"),15=>("library","previous-tab"),
             16|17=>("json-inspector","click"),18=>("close","close-tab"),19=>("cancel","click"),
-            20=>("close","save"),21=>("close","close-tab"),_=>return Ok(()),
+            20=>("close","save"),21=>("close","close-tab"),
+            22|23=>("pixel-inspector","click"),24=>("close","close-tab"),
+            25|26=>("shader-diagnostics","click"),27=>("close","close-tab"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
         if self.issued{
@@ -46,7 +52,7 @@ impl Input{
             // mouse. OS cursor positioning alone is not a frame acknowledgment.
             // This observes real events; it never sets focus or alters input.
             #[cfg(windows)]
-            if !matches!(self.stage,6|8|13|14|15|18|20|21){
+            if !matches!(self.stage,6|8|13|14|15|18|20|21|24|27){
                 let scale=response.ctx.pixels_per_point();
                 let pointer=response.ctx.input(|i|i.pointer.hover_pos()).map(|p|((p.x*scale).round()as i32,(p.y*scale).round()as i32));
                 let near=pointer.zip(self.last_center).is_some_and(|(p,c)|p.0.abs_diff(c.0)<=4&&p.1.abs_diff(c.1)<=4);
@@ -162,6 +168,45 @@ impl Input{
             value["block.smoke.test"]=serde_json::json!(SHORTCUT_LANG);
             ensure!(app.docs[0].dirty(),"Shortcut fixture not dirty");
         }
+        // Fresh isolated documents, prepared only after the original 22
+        // stages. The toggle and close actions must come from OS input.
+        if matches!(self.stage,22|25)&&!self.issued&&app.docs.is_empty(){
+            let project=app.project.as_ref().context("Missing panel fixture project")?;
+            let name=if self.stage==22{
+                let mut png=std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(8,8,image::Rgba(PANEL_COLOR)))
+                    .write_to(&mut png,image::ImageFormat::Png)?;
+                project.save(PANEL_PNG,&png.into_inner())?;
+                PANEL_PNG
+            }else{
+                project.save(PANEL_SHADER,PANEL_SOURCE.as_bytes())?;
+                PANEL_SHADER
+            };
+            app.refresh()?;
+            app.open_resource(name.into(),ctx);
+            return Ok(());
+        }
+        if matches!(self.stage,22|23|24){
+            ensure!(app.docs.len()<=1,"Unexpected pixel fixture tabs");
+            if let Some(d)=app.docs.first(){
+                ensure!(d.name==PANEL_PNG&&!d.dirty(),"Pixel panel changed document state");
+                let Content::Pixel(pixel)=&d.content else{anyhow::bail!("Expected pixel fixture");};
+                ensure!(pixel.image.dimensions()==(8,8)&&pixel.image.pixels().all(|p|p.0==PANEL_COLOR),"Pixel panel changed image");
+            }
+        }
+        let diagnostic_visible=ctx.data(|data|data.get_temp::<bool>(egui::Id::new((&PANEL_SHADER.to_owned(),"shader_diagnostics_visible")))).unwrap_or(true);
+        if matches!(self.stage,25|26|27){
+            ensure!(app.docs.len()<=1,"Unexpected shader fixture tabs");
+            if let Some(d)=app.docs.first(){
+                ensure!(d.name==PANEL_SHADER&&!d.dirty(),"Shader panel changed document state");
+                let Content::Shader{code,diagnostics,check_dirty,..}=&d.content else{anyhow::bail!("Expected shader fixture");};
+                ensure!(code==PANEL_SOURCE,"Shader panel changed source");
+                if !*check_dirty{
+                    let expected=crate::shader::basic(PANEL_SHADER,PANEL_SOURCE);
+                    ensure!(!expected.is_empty()&&diagnostics.len()==expected.len()&&diagnostics.iter().zip(&expected).all(|(a,b)|a.file==b.file&&a.line==b.line&&a.message==b.message),"Shader diagnostics lost or changed");
+                }
+            }
+        }
         if !self.issued{return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
         let shader=doc.filter(|d|d.name==SHADER);
@@ -229,6 +274,10 @@ impl Input{
                 }else{false}
             }
             21=>app.docs.is_empty()&&app.active.is_none()&&app.confirm_close.is_none()&&!app.any_dirty(),
+            22=>!app.pixel_inspector_open&&doc.is_some_and(|d|d.name==PANEL_PNG&&!d.dirty()),
+            23=>app.pixel_inspector_open&&doc.is_some_and(|d|d.name==PANEL_PNG&&!d.dirty()),
+            24|27=>app.docs.is_empty()&&app.active.is_none()&&app.confirm_close.is_none()&&!app.any_dirty(),
+            25|26=>diagnostic_visible==(self.stage==26)&&doc.is_some_and(|d|d.name==PANEL_SHADER&&!d.dirty()&&matches!(&d.content,Content::Shader{check_dirty:false,diagnostics,..} if !diagnostics.is_empty())),
             _=>false,
         };
         if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;self.pointer_ready=false;self.observations=0;self.last_observation=None;}
