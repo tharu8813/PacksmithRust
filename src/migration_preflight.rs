@@ -207,7 +207,8 @@ const AUDIT_ISSUE_LIMIT:usize=256;
 pub(crate) struct ReferenceAudit{
     pub checked:usize,pub edges:usize,pub missing:usize,pub invalid:usize,
     pub skipped:usize,pub truncated:usize,pub omitted:usize,pub issues:Vec<String>,
-    read:usize,
+    pub vanilla_checked:usize,pub vanilla_unreadable:usize,pub deferred:usize,pub parent_cycles:usize,
+    read:usize,pending:BTreeSet<String>,parents:BTreeMap<String,String>,
 }
 impl ReferenceAudit{
     fn note(&mut self,msg:String){
@@ -231,23 +232,75 @@ impl ReferenceAudit{
                 self.truncated+=1;self.note(format!("{name}: 일부 참조 검사 생략"));break;
             }
             self.edges+=1;
+            if link.role=="부모 모델"{self.parents.insert(name.into(),link.target.clone());}
             if !known.contains(&link.target){
                 self.missing+=1;self.note(format!("{name}: {} → {} · 최종 팩/대상 바닐라에 경로 없음",link.role,link.target));
+            }else if crate::references::supported(&link.target)&&!self.pending.contains(&link.target){
+                if self.pending.len()<AUDIT_DOC_LIMIT{self.pending.insert(link.target);}
+                else{self.deferred+=1;}
             }
+        }
+        Ok(())
+    }
+    // Pack JSON has already been inspected from its exact final bytes. Never fall
+    // back to vanilla when an override was invalid or skipped.
+    fn follow_vanilla(&mut self,pack:&BTreeSet<String>,known:&BTreeSet<String>,cancel:&AtomicBool,mut load:impl FnMut(&str)->Result<Vec<u8>>)->Result<()>{
+        let mut seen=BTreeSet::new();
+        while let Some(name)=self.pending.pop_first(){
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            if pack.contains(&name)||seen.contains(&name){continue;}
+            if seen.len()>=AUDIT_DOC_LIMIT||self.checked>=AUDIT_DOC_LIMIT||self.edges>=AUDIT_EDGE_LIMIT||self.read>=AUDIT_BYTE_LIMIT{
+                self.deferred+=1+self.pending.iter().filter(|n|!pack.contains(*n)&&!seen.contains(*n)).count();
+                self.pending.clear();break;
+            }
+            seen.insert(name.clone());
+            match load(&name){
+                Ok(bytes)=>{self.vanilla_checked+=1;self.inspect(&name,&bytes,known,cancel)?;}
+                Err(e)=>{self.vanilla_unreadable+=1;self.note(format!("{name}: 대상 바닐라 로컬 JSON 읽기 실패 · {e:#}"));}
+            }
+        }
+        if self.deferred>0{self.note("간접 참조 검사 한도로 일부 경로가 생략됨".into());}
+        Ok(())
+    }
+    // Minecraft model inheritance has at most one parent per model. Use an
+    // iterative walk, not recursion, and do not flag legacy override self-links.
+    fn check_parent_cycles(&mut self,cancel:&AtomicBool)->Result<()>{
+        let parents=std::mem::take(&mut self.parents);
+        let mut done=BTreeSet::<&str>::new();
+        for root in parents.keys(){
+            if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+            let mut positions=BTreeMap::<&str,usize>::new();let mut chain=Vec::<&str>::new();let mut current=root.as_str();
+            loop{
+                if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+                if done.contains(current){break;}
+                if let Some(&start)=positions.get(current){
+                    self.parent_cycles+=1;
+                    let cycle=&chain[start..];let mut sample=cycle.iter().take(4).copied().collect::<Vec<_>>().join(" → ");
+                    if cycle.len()>4{sample.push_str(" → …");}
+                    self.note(format!("부모 모델 순환 참조 ({}개 모델): {sample} → {current}",cycle.len()));
+                    break;
+                }
+                let Some(next)=parents.get(current)else{break;};
+                positions.insert(current,chain.len());chain.push(current);current=next.as_str();
+            }
+            done.extend(chain);
         }
         Ok(())
     }
 }
 pub(crate) struct ExportSummary{pub files:usize,pub path:std::path::PathBuf,pub audit:ReferenceAudit}
-pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<ExportSummary>{
+pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,request:ExportRequest,atlas:&atlas_migration::Draft,json:&json_migration::Draft,items:&item_schema_migration::Draft,metadata:&pack_format_migration::Draft,path:&Path,cancel:&AtomicBool)->Result<ExportSummary>{
     let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?;
     let project=p.dir.canonicalize()?;
     if parent.starts_with(&project){bail!("Choose a destination outside the original project");}
     let destination=parent.join(path.file_name().context("Missing ZIP filename")?);
     if std::fs::symlink_metadata(&destination).is_ok(){bail!("Destination already exists");}
     if p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{bail!("Saved pack changed; compare again");}
+    let vanilla=crate::core::Vanilla::open(&p.vanilla.cache,target_version)?;
+    if vanilla.ready.files!=request.target{bail!("Target vanilla catalog changed; compare again");}
+    let mut pack_paths=request.names.clone();pack_paths.extend(request.outputs.iter().map(|o|o.path.clone()));
     let mut known=request.target;
-    known.extend(request.names.iter().cloned());known.extend(request.outputs.iter().map(|o|o.path.clone()));
+    known.extend(pack_paths.iter().cloned());
     let mut audit=ReferenceAudit::default();
     let mut by_source:BTreeMap<&str,Vec<&Output>>=BTreeMap::new();
     for o in &request.outputs{by_source.entry(o.source.as_str()).or_default().push(o);}
@@ -284,6 +337,16 @@ pub(crate) fn export_combined(p:&crate::core::Project,request:ExportRequest,atla
         }
         zip.finish()?;
     }
+    audit.follow_vanilla(&pack_paths,&known,cancel,|name|{
+        let path=vanilla.local(name).context("Offline target resource unavailable")?;
+        let file=std::fs::File::open(path)?;
+        let meta=file.metadata()?;
+        if !meta.is_file()||meta.len()>AUDIT_FILE_LIMIT as u64{bail!("Target JSON file limit");}
+        let mut bytes=Vec::new();file.take(AUDIT_FILE_LIMIT as u64+1).read_to_end(&mut bytes)?;
+        if bytes.len()>AUDIT_FILE_LIMIT{bail!("Target JSON read limit");}
+        Ok(bytes)
+    })?;
+    audit.check_parent_cycles(cancel)?;
     if format!("{:x}",hash.finalize())!=request.stamp||p.migration_export_names(cancel)?!=request.names||p.migration_stamp(&request.names,cancel)?!=request.stamp{
         bail!("Saved pack changed during export; compare again");
     }
@@ -532,6 +595,34 @@ mod tests{
         audit.inspect("assets/minecraft/sounds.json",b"not json",&known,&cancel).unwrap();
         assert_eq!(audit.checked,2);
         cancel.store(true,Ordering::Relaxed);assert!(audit.inspect(name,b"{}",&known,&cancel).is_err());
+    }
+    #[test]fn transitive_audit_respects_override_and_finds_parent_cycles(){
+        let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";let c="assets/minecraft/models/block/c.json";
+        let pack=set(&[a,c]);let known=set(&[a,b,c]);let flag=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
+        audit.inspect(a,br#"{"parent":"block/b"}"#,&known,&flag).unwrap();
+        audit.inspect(c,br#"{"overrides":[{"model":"block/c"}]}"#,&known,&flag).unwrap();
+        audit.follow_vanilla(&pack,&known,&flag,|name|{
+            assert_eq!(name,b);
+            Ok(br#"{"parent":"block/a","textures":{"a":"block/missing"}}"#.to_vec())
+        }).unwrap();
+        audit.check_parent_cycles(&flag).unwrap();
+        assert_eq!(audit.vanilla_checked,1);assert_eq!(audit.missing,1);assert_eq!(audit.parent_cycles,1);
+    }
+    #[test]fn parent_cycle_count_is_unique_and_handles_self_parent(){
+        let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";let c="assets/minecraft/models/block/c.json";let d="assets/minecraft/models/block/d.json";
+        let known=set(&[a,b,c,d]);let flag=AtomicBool::new(false);let mut audit=ReferenceAudit::default();
+        for (name,bytes) in [(a,br#"{"parent":"block/b"}"#),(b,br#"{"parent":"block/a"}"#),(c,br#"{"parent":"block/a"}"#),(d,br#"{"parent":"block/d"}"#)]{
+            audit.inspect(name,bytes,&known,&flag).unwrap();
+        }
+        audit.check_parent_cycles(&flag).unwrap();assert_eq!(audit.parent_cycles,2);
+    }
+    #[test]fn transitive_audit_reports_uncached_and_cancel(){
+        let a="assets/minecraft/models/block/a.json";let b="assets/minecraft/models/block/b.json";
+        let flag=AtomicBool::new(false);let known=set(&[a,b]);let mut audit=ReferenceAudit::default();
+        audit.inspect(a,br#"{"parent":"block/b"}"#,&known,&flag).unwrap();
+        audit.follow_vanilla(&set(&[a]),&known,&flag,|_|bail!("not cached")).unwrap();
+        assert_eq!(audit.vanilla_unreadable,1);
+        flag.store(true,Ordering::Relaxed);assert!(audit.check_parent_cycles(&flag).is_err());
     }
     #[test]fn reference_audit_limits_are_visible(){
         let mut audit=ReferenceAudit{edges:AUDIT_EDGE_LIMIT-1,..Default::default()};
