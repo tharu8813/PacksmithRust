@@ -550,6 +550,32 @@ impl ExportSummary{
         tmp.persist_noclobber(&destination)?;Ok(())
     }
 }
+// A directory rename is not a reliable test of every descendant's sharing
+// mode. Probe DELETE access without deleting or writing anything on Windows.
+// Handles are released immediately; this is a conservative preflight, not
+// a lock held across publication or protection against concurrent changes.
+#[cfg(windows)]
+fn check_game_pack_delete_access(root:&Path,cancel:&AtomicBool)->Result<()>{
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE:u32=0x00010000;
+    const SHARE_ALL:u32=0x00000007;
+    const FILE_FLAG_BACKUP_SEMANTICS:u32=0x02000000;
+    const FILE_FLAG_OPEN_REPARSE_POINT:u32=0x00200000;
+    for (i,entry) in walkdir::WalkDir::new(root).follow_links(false).into_iter().enumerate(){
+        if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+        if i>=400_000{bail!("Test pack lock inspection traversal limit");}
+        let entry=entry?;
+        let m=std::fs::symlink_metadata(entry.path())?;
+        if crate::core::link_like(&m)||(!m.is_file()&&!m.is_dir()){bail!("Unexpected test pack entry");}
+        let relative=entry.path().strip_prefix(root)?;
+        let _handle=std::fs::OpenOptions::new()
+            .access_mode(DELETE).share_mode(SHARE_ALL)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(entry.path())
+            .with_context(||format!("Test pack entry cannot be renamed or deleted; close Minecraft and other programs, check permissions, then retry: {}",if relative.as_os_str().is_empty(){"pack root".into()}else{relative.display().to_string()}))?;
+    }
+    Ok(())
+}
 // Swap only the owned test pack. Keep the verified previous pack outside
 // resourcepacks in a unique backup directory, even on successful refresh.
 fn refresh_game_pack(stage:&tempfile::TempDir,root:&Path,previous:&ExportSummary,cancel:&AtomicBool)->Result<std::path::PathBuf>{
@@ -560,6 +586,8 @@ fn refresh_game_pack(stage:&tempfile::TempDir,root:&Path,previous:&ExportSummary
     if !staged.join("pack.mcmeta").is_file(){bail!("Missing staged pack metadata");}
     let backup=tempfile::Builder::new().prefix(".packsmith-review-backup-").tempdir_in(root)?;
     previous.verify_disk(cancel).context("Existing test pack differs from its previous export; refresh refused")?;
+    #[cfg(windows)]
+    check_game_pack_delete_access(&pack,cancel)?;
     if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
     // From this point onward finish the swap or attempt rollback, regardless
     // of cancellation. Keep the old pack outside auto-deleting TempDir.
@@ -1093,6 +1121,19 @@ mod tests{
         flag.store(false,Ordering::Relaxed);
         old.verify_disk(&flag).unwrap();
         assert!(!std::fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".packsmith-review-backup-")));
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Actual Windows handle: allow reads/writes by other handles,
+            // deny FILE_SHARE_DELETE. Byte verification must still succeed.
+            let locked=std::fs::OpenOptions::new().read(true).share_mode(3).open(pack.join(asset)).unwrap();
+            old.verify_disk(&flag).unwrap();
+            let err=run(Destination::GameRefresh{previous:old.clone()}).err().expect("locked pack refresh must fail");
+            assert!(format!("{err:#}").contains("Test pack entry cannot be renamed or deleted"),"{err:#}");
+            assert_eq!(std::fs::read(pack.join(asset)).unwrap(),b"{}");
+            assert!(!std::fs::read_dir(root).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".packsmith-review-backup-")));
+            drop(locked);
+        }
         let updated=std::sync::Arc::new(run(Destination::GameRefresh{previous:old.clone()}).unwrap());
         assert_eq!(updated.path,*root);updated.verify_disk(&flag).unwrap();
         assert_eq!(std::fs::read(pack.join(asset)).unwrap(),br#"{"changed":true}"#);
@@ -1116,6 +1157,26 @@ mod tests{
         (pack,staged,backup)
     }
     fn injected_failure()->std::io::Error{std::io::Error::new(std::io::ErrorKind::PermissionDenied,"injected rename failure")}
+    #[cfg(windows)]
+    #[test]fn game_pack_real_windows_directory_lock_and_retry(){
+        use std::os::windows::fs::OpenOptionsExt;
+        let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
+        // A directory handle that denies delete sharing blocks the real
+        // OS rename. Unlike injected tests, the rename below is unmodified.
+        let locked=std::fs::OpenOptions::new().read(true).share_mode(3)
+            .custom_flags(0x02000000).open(&pack).unwrap();
+        let error=swap_game_pack(&pack,&staged,&backup,|from,to|std::fs::rename(from,to)).unwrap_err();
+        assert!(format!("{error:#}").contains("Could not back up existing test pack"));
+        assert_eq!(std::fs::read(pack.join("old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(staged.join("pack.mcmeta")).unwrap(),b"new");
+        assert!(!backup.exists());
+        drop(locked);
+        std::fs::create_dir(&backup).unwrap();
+        swap_game_pack(&pack,&staged,&backup,|from,to|std::fs::rename(from,to)).unwrap();
+        assert_eq!(std::fs::read(pack.join("pack.mcmeta")).unwrap(),b"new");
+        assert_eq!(std::fs::read(backup.join("pack/old-only")).unwrap(),b"old resource");
+        assert_eq!(std::fs::read(t.path().join("options.txt")).unwrap(),b"keep");
+    }
     #[test]fn game_pack_backup_failure_keeps_original(){
         let t=tempfile::tempdir().unwrap();let (pack,staged,backup)=swap_fixture(t.path());
         let mut calls=0;
