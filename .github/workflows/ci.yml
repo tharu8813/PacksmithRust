@@ -36,9 +36,6 @@ jobs:
       - name: Verify executable metadata and package preview
         shell: pwsh
         run: ./scripts/package_windows.ps1
-      - name: Test native Windows GUI framebuffer and clean exit
-        shell: pwsh
-        run: ./scripts/test_native_gui.ps1
       - name: Compile unsigned x64 preview installer
         shell: pwsh
         run: ./scripts/build_installer.ps1
@@ -67,7 +64,6 @@ jobs:
             dist/PacksmithStudio-*-windows-x64-setup.exe
             dist/PacksmithStudio-*-windows-x64-setup.exe.sha256
             dist/release-verification.json
-            dist/native-smoke.json
           if-no-files-found: error
   gl-smoke:
     runs-on: ubuntu-latest
@@ -83,3 +79,37 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libegl1 libegl-mesa0 libgl1-mesa-dri glslang-tools
       - run: python -m pip install moderngl==5.12.0 glcontext==3.0.0
       - run: python scripts/pbr_gl_smoke.py
+  native-gui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      LIBGL_ALWAYS_SOFTWARE: "1"
+      WINIT_UNIX_BACKEND: x11
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare virtual desktop and software OpenGL
+        run: sudo apt-get update && sudo apt-get install -y xvfb xauth libgl1-mesa-dri libglx-mesa0 libegl-mesa0 libegl1 libgl1 libxkbcommon-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+      - run: cargo build --locked
+      - name: Verify actual native application framebuffer
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/packsmith-native-smoke.json"
+          timeout 60s xvfb-run -a -s "-screen 0 1600x1000x24" ./target/debug/packsmith-studio --native-smoke "$report" || {
+            if [ -f "${report%.json}.error.txt" ]; then cat "${report%.json}.error.txt"; fi
+            exit 1
+          }
+          python3 - "$report" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              r = json.load(f)
+          assert r["schema_version"] == 1 and r["clean_exit"] is True
+          assert r["frames"] >= 3 and r["width"] >= 320 and r["height"] >= 240
+          assert r["sampled_distinct_colors"] >= 8
+          print(r)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PacksmithStudio-Linux-Native-Smoke
+          path: ${{ runner.temp }}/packsmith-native-smoke.json
+          if-no-files-found: error
