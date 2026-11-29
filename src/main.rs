@@ -12,6 +12,48 @@ const ACCENT:Color32=Color32::from_rgb(97,218,178);
 const MUTED:Color32=Color32::from_rgb(140,157,175);
 const PAGE:usize=72;
 const APP_VERSION:&str=env!("CARGO_PKG_VERSION");
+ // Read modifiers recorded with the key event, not the end-of-frame state.
+ // A quick Ctrl+S may have released Ctrl before the next update.
+fn save_shortcut_pressed(events:&[egui::Event])->bool{
+    events.iter().any(|event|matches!(event,egui::Event::Key{
+        key:egui::Key::S,pressed:true,repeat:false,modifiers,.. 
+    } if modifiers.command&&!modifiers.shift&&!modifiers.alt))
+}
+#[cfg(test)]
+mod save_shortcut_tests{
+    use super::*;
+    fn key(key:egui::Key,pressed:bool,repeat:bool,modifiers:egui::Modifiers)->egui::Event{
+        egui::Event::Key{key,physical_key:None,pressed,repeat,modifiers}
+    }
+    #[test]
+    fn quick_save_survives_release_in_same_frame(){
+        let ctx=egui::Context::default();
+        let command=egui::Modifiers{ctrl:true,command:true,..Default::default()};
+        let raw=egui::RawInput{
+            modifiers:egui::Modifiers::NONE,
+            events:vec![key(egui::Key::S,true,false,command),key(egui::Key::S,false,false,egui::Modifiers::NONE)],
+            ..Default::default()
+        };
+        let _=ctx.run(raw,|ctx|{
+            assert!(!ctx.input(|i|i.modifiers.command));
+            assert!(ctx.input(|i|save_shortcut_pressed(&i.events)));
+        });
+    }
+    #[test]
+    fn save_ignores_plain_keys_releases_repeats_and_other_chords(){
+        let command=egui::Modifiers::COMMAND;
+        assert!(save_shortcut_pressed(&[key(egui::Key::S,true,false,command)]));
+        for event in [
+            key(egui::Key::S,true,false,egui::Modifiers::NONE),
+            key(egui::Key::S,false,false,command),
+            key(egui::Key::S,true,true,command),
+            key(egui::Key::A,true,false,command),
+            key(egui::Key::S,true,false,egui::Modifiers{shift:true,..command}),
+            key(egui::Key::S,true,false,egui::Modifiers{alt:true,..command}),
+        ]{assert!(!save_shortcut_pressed(&[event]));}
+    }
+}
+
 fn main(){
     let result=native_smoke::report_path().and_then(|path|{
         let result=run(path.clone());
@@ -539,7 +581,7 @@ if let Some(request)=item_preview_req{
 if let Some(n)=state_model_req{self.open_model_workbench(n,ctx);}else if let Some(n)=model_req{if self.docs.iter().any(|d|d.name==n){self.request_preview(n);}}else if let Some((n,value))=graph_req{if let Some(p)=self.project.clone(){let known=self.entries.iter().map(|e|e.name.clone()).collect();self.pending=Some(job("리소스 참조 분석",ctx,move|c,_|{let g=references::scan(&p,&n,&value,&known,&c)?;Ok(Outcome::ReferenceGraph(n,g))}));}}if let Some((n,src))=compile_req{if let (Some(p),Some(c))=(self.project.clone(),self.compiler.clone()){self.pending=Some(job("GLSL 컴파일 검사",ctx,move|_,_|{let d=shader::compile(&p,&n,&src,&c)?;Ok(Outcome::Compiler(n,d))}));}}
 }
 }
-impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.is_some()||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(100));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&ctx.input(|i|i.modifiers.command&&i.key_pressed(egui::Key::S)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
+impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.is_some()||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(100));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
 egui::TopBottomPanel::top("header").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{ui.label(RichText::new("PACKSMITH").size(22.0).strong().color(ACCENT));ui.label(RichText::new(format!("STUDIO / v{APP_VERSION}")).size(12.0).color(MUTED));ui.separator();ui.add_enabled_ui(!blocked,|ui|{ui.horizontal_wrapped(|ui|{if ui.button("새 프로젝트").clicked()&&self.project_switch_ok(){self.new=NewProject{full:self.new.full,show_snapshots:self.new.show_snapshots,..Default::default()};self.prepared=None;self.show_new=true;if self.versions.is_empty(){self.start_versions(ctx);}else{self.new.version=self.versions.iter().find(|v|v.kind=="release").map(|v|v.id.clone()).unwrap_or_default();}}if ui.button("프로젝트 열기").clicked()&&self.project_switch_ok(){if let Some(dir)=rfd::FileDialog::new().pick_folder(){let r=Project::open(dir,&self.cache).and_then(|p|self.set_project(p));self.report(r);}}self.settings_menu(ui);if ui.button("진단 / 오류 기록").clicked(){self.show_diagnostics=true;}let update_label=self.update_panel.available_version().map(|v|format!("업데이트 · v{v}")).unwrap_or_else(||"업데이트".into());if ui.button(update_label).clicked(){self.show_updates=true;}if let Some(p)=self.project.clone(){if ui.button("ZIP 가져오기").clicked()&&self.project_switch_ok(){if let Some(path)=rfd::FileDialog::new().add_filter("Resource Pack",&["zip"]).pick_file(){let p=p.clone();self.pending=Some(job("ZIP 가져오기",ctx,move|_,_|{p.import_zip(&path)?;Ok(Outcome::Imported)}));}}if ui.button("ZIP 내보내기").clicked()&&self.project_switch_ok(){if let Some(path)=rfd::FileDialog::new().set_file_name("resourcepack.zip").add_filter("Resource Pack",&["zip"]).save_file(){let p=p.clone();self.pending=Some(job("ZIP 내보내기",ctx,move|_,_|{p.export(&path)?;Ok(Outcome::Exported)}));}}ui.checkbox(&mut self.new.full,"외부 에셋 전체");if ui.button("현재 버전 캐시 갱신").clicked(){self.new.version=p.meta.version.clone();if self.versions.iter().any(|v|v.id==self.new.version){self.prepare(ctx,true);}else{self.start_versions(ctx);self.status="목록 갱신 후 다시 캐시 갱신을 누르세요.".into();}}}});});});});
 egui::TopBottomPanel::bottom("status").show(ctx,|ui|{ui.horizontal_wrapped(|ui|{if let Some(p)=&self.pending{ui.spinner();ui.label(&p.label);if !["ZIP 가져오기","ZIP 내보내기","GLSL 컴파일 검사"].contains(&p.label.as_str())&&ui.button("취소 요청").clicked(){p.cancel.store(true,Ordering::Relaxed);}}else{ui.colored_label(ACCENT,"●");ui.label(&self.status);}ui.separator();ui.label(format!("{} resources · {} tabs",self.entries.len(),self.docs.len()));if let Some(w)=&self.settings.warning{ui.colored_label(Color32::YELLOW,w).on_hover_text("settings.json 파일을 백업 또는 이름 변경한 뒤 재시작하면 기본 설정으로 다시 저장할 수 있습니다.");}});});
 egui::SidePanel::left("navigation").resizable(false).default_width(188.0).show(ctx,|ui|{ui.heading("WORKSPACE");ui.weak(self.project.as_ref().map(|p|p.meta.name.as_str()).unwrap_or("프로젝트 없음"));ui.separator();ui.add_enabled_ui(!blocked&&self.project.is_some(),|ui|{egui::ScrollArea::vertical().show(ui,|ui|{for c in Category::ALL{let count=self.entries.iter().filter(|e|match c{Category::All=>true,Category::Modified=>e.modified,Category::Recent=>self.recent.contains(&e.name),Category::Model=>e.name.contains("/models/"),_=>e.category==c}).count();if ui.selectable_label(self.active.is_none()&&self.category==c,format!("{}  ({count})",c.label())).clicked(){self.category=c;self.active=None;self.page=0;self.selected_group=None;}}});});});
