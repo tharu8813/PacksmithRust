@@ -39,8 +39,11 @@ jobs:
       - name: Test installer lifecycle on disposable runner
         shell: pwsh
         run: ./scripts/test_installer.ps1
-      - name: Ensure lockfile was not changed
-        run: git diff --exit-code -- Cargo.lock
+      - name: Test real version upgrade and installation repair
+        shell: pwsh
+        run: ./scripts/test_installer_upgrade.ps1
+      - name: Ensure application version and lockfile were not changed
+        run: git diff --exit-code -- Cargo.toml Cargo.lock
       - uses: actions/upload-artifact@v4
         with:
           name: PacksmithStudio-Windows
