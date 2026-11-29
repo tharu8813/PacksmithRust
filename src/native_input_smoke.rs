@@ -5,22 +5,23 @@ use anyhow::{ensure,Context,Result};
 use eframe::egui;
 use serde::Serialize;
 use std::{io::Write,path::PathBuf};
-pub(crate) const STEPS:u32=10;
+pub(crate) const STEPS:u32=12;
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 const LANG:&str="assets/smoke/lang/en_us.json";
 const BATCH_LANG:&str="Saved by native batch shortcut";
 const BATCH_SHADER:&str="// batch shortcut smoke";
+const RECOVERY_LANG:&[u8]=br#"{"block.smoke.test":"Recovered fixture"}"#;
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false,recovery_dir:None}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
@@ -31,7 +32,8 @@ impl Input{
             0=>("library","click"),1=>("search","search"),2=>("shader-resource","click"),
             3=>("shader-text","edit"),4=>("close","click"),5=>("cancel","click"),
             6=>("close","save"),7=>("close","click"),
-            8 if self.batch_ready=>("close","save-all"),9=>("close","click"),_=>return Ok(()),
+            8 if self.batch_ready=>("close","save-all"),9=>("close","click"),
+            10=>("import-recovery-cancel","click"),11=>("import-recovery-restore","click"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
         if self.issued{
@@ -99,6 +101,25 @@ impl Input{
             ensure!(app.docs.iter().all(|d|d.dirty()),"Batch fixture tabs not dirty");
             self.batch_ready=true;
         }
+        // A second isolated fixture simulates an interrupted ZIP import.
+        // Opening it invokes the normal recovery dialog; only the external
+        // driver may click the cancel/restore buttons.
+        if self.stage==10&&self.recovery_dir.is_none(){
+            ensure!(!app.any_dirty()&&app.import_recovery.is_none(),"Unexpected recovery setup state");
+            let dir=app.cache.join("native-recovery-project");
+            let vanilla=crate::core::Vanilla::open(&app.cache,"1.20.1")?;
+            let p=crate::core::Project::create(dir.clone(),"Native recovery".into(),vanilla,(15,0))?;
+            p.save(LANG,RECOVERY_LANG)?;
+            std::fs::rename(p.pack(),dir.join(".packsmith-import-backup"))?;
+            app.open_project_path(dir.clone())?;
+            ensure!(app.import_recovery.as_ref().is_some_and(|(path,state)|path==&dir&&*state==crate::core::ImportRecovery::MissingPack),"Missing recovery confirmation");
+            self.recovery_dir=Some(dir);
+        }
+        if self.stage==11&&!self.issued&&app.import_recovery.is_none(){
+            let dir=self.recovery_dir.as_ref().context("Missing recovery fixture")?.clone();
+            app.open_project_path(dir.clone())?;
+            ensure!(app.import_recovery.as_ref().is_some_and(|(path,state)|path==&dir&&*state==crate::core::ImportRecovery::MissingPack),"Recovery dialog did not reopen");
+        }
         if !self.issued{return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
         let shader=doc.filter(|d|d.name==SHADER);
@@ -126,6 +147,26 @@ impl Input{
                     ensure!(json["block.smoke.test"]==serde_json::json!(BATCH_LANG),"Save-all did not persist inactive JSON tab");
                     let code=std::fs::read_to_string(p.pack().join(SHADER))?;
                     ensure!(code.contains(MARKER)&&code.contains(BATCH_SHADER),"Save-all did not persist active shader tab");
+                    true
+                }else{false}
+            }
+            10=>{
+                if app.import_recovery.is_none(){
+                    let dir=self.recovery_dir.as_ref().context("Missing recovery fixture")?;
+                    ensure!(app.project.as_ref().is_some_and(|p|p.dir!=*dir)&&app.docs.len()==1&&!app.any_dirty(),"Cancel replaced current workspace");
+                    ensure!(!dir.join("pack").exists(),"Cancel restored without confirmation");
+                    ensure!(std::fs::read(dir.join(".packsmith-import-backup").join(LANG))?==RECOVERY_LANG,"Cancel changed backup");
+                    true
+                }else{false}
+            }
+            11=>{
+                if app.import_recovery.is_none(){
+                    let dir=self.recovery_dir.as_ref().context("Missing recovery fixture")?;
+                    ensure!(app.project.as_ref().is_some_and(|p|p.dir==*dir),"Restored project not opened");
+                    ensure!(!dir.join(".packsmith-import-backup").exists(),"Backup rename incomplete");
+                    ensure!(std::fs::read(dir.join("pack").join(LANG))?==RECOVERY_LANG,"Restored bytes differ");
+                    ensure!(app.docs.is_empty()&&app.active.is_none()&&!app.any_dirty(),"Restored workspace retained stale tabs");
+                    ensure!(app.entries.iter().any(|e|e.name==LANG&&e.modified),"Restored resource missing from catalog");
                     true
                 }else{false}
             }

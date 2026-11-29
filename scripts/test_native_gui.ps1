@@ -79,7 +79,7 @@ try {
     if (-not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Missing native readback report" }
     $r = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
     if ($r.schema_version -ne 1 -or $r.clean_exit -ne $true -or $r.frames -lt 3 -or $r.width -lt 320 -or $r.height -lt 240 -or $r.sampled_distinct_colors -lt 8 -or $r.editor_steps -ne 10) { throw "Invalid native smoke evidence" }
-    $expectedInputSteps = if ($InputSmoke) { 10 } else { 0 }
+    $expectedInputSteps = if ($InputSmoke) { 12 } else { 0 }
     if ($r.input_steps -ne $expectedInputSteps) { throw "Incomplete native input evidence" }
     if ($r.app_version -ne [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion) { throw "Smoke version mismatch" }
     if ($SoftwareGl) {

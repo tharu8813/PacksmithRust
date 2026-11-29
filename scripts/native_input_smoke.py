@@ -41,7 +41,7 @@ def run():
                 else:
                     time.sleep(0.1)
             xdo("windowfocus", "--sync", win)
-            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click")
+            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click", "click", "click")
             for step, action in enumerate(expected):
                 path = Path(tmp) / f"step-{step}.json"
                 while not path.is_file():
