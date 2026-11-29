@@ -118,6 +118,18 @@ fn install_fonts(ctx: &egui::Context) {
     }
 }
 
+/// Draw a high-contrast focus indicator inside the stable interaction rect.
+pub(crate) fn paint_focus(ui: &Ui, response: &Response, radius: u8) {
+    if response.enabled() && response.has_focus() && ui.is_rect_visible(response.rect) {
+        let rect = response.rect.shrink(1.5);
+        if rect.width() > 4.0 && rect.height() > 4.0 {
+            let painter = ui.painter();
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(4.0, CANVAS), StrokeKind::Inside);
+            painter.rect_stroke(rect, CornerRadius::same(radius), Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+        }
+    }
+}
+
 /// Eased 0..1 hover / selection transition.
 pub fn ease(ui: &Ui, id: Id, on: bool) -> f32 {
     ui.ctx().animate_bool_with_time_and_easing(id, on, SPEED, easing::cubic_out)
@@ -209,7 +221,7 @@ pub fn section_label(ui: &mut Ui, text: &str) {
 pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selected: bool) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
+    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, response.enabled(), selected, label));
     if ui.is_rect_visible(rect) {
         let h = ease(ui, response.id.with("h"), response.hovered() && response.enabled());
         let s = ease(ui, response.id.with("s"), selected);
@@ -232,6 +244,7 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, sele
             paint_pill_at(ui, Pos2::new(rect.right() - 8.0, rect.center().y), &compact(count), fg, bg);
         }
     }
+    paint_focus(ui, &response, 8);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -249,12 +262,12 @@ pub fn segmented<T: PartialEq + Clone>(ui: &mut Ui, id: impl std::hash::Hash, va
     for (i, (v, label)) in options.iter().enumerate() {
         let cell = Rect::from_min_size(Pos2::new(x, rect.top() + 3.0), Vec2::new(widths[i], height - 6.0));
         let response = ui.interact(cell, id.with(i), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-        response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, *value == *v, *label));
+        response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, response.enabled(), *value == *v, *label));
         if response.clicked() && *value != *v {
             *value = v.clone();
             changed = true;
         }
-        cells.push((cell, response.hovered()));
+        cells.push((cell, response));
         x += widths[i];
     }
     if ui.is_rect_visible(rect) {
@@ -268,10 +281,11 @@ pub fn segmented<T: PartialEq + Clone>(ui: &mut Ui, id: impl std::hash::Hash, va
             p.rect(hi, CornerRadius::same(7), RAISED, Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.45)), StrokeKind::Inside);
         }
         for (i, galley) in galleys.into_iter().enumerate() {
-            let (cell, hovered) = cells[i];
+            let (cell, response) = &cells[i];
             let selected = options[i].0 == *value;
-            let color = if selected { ACCENT } else if hovered { TEXT } else { MUTED };
+            let color = if selected { ACCENT } else if response.hovered() { TEXT } else { MUTED };
             p.galley(cell.center() - galley.size() / 2.0, galley, color);
+            paint_focus(ui, response, 7);
         }
     }
     changed
@@ -291,11 +305,12 @@ pub struct Action<'a> {
     tone: Tone,
     icon: Option<&'a str>,
     label: &'a str,
+    accessible_name: Option<&'a str>,
     small: bool,
 }
 impl<'a> Action<'a> {
     pub fn new(tone: Tone, label: &'a str) -> Self {
-        Self { tone, icon: None, label, small: false }
+        Self { tone, icon: None, label, accessible_name: None, small: false }
     }
     pub fn primary(label: &'a str) -> Self {
         Self::new(Tone::Primary, label)
@@ -311,6 +326,10 @@ impl<'a> Action<'a> {
     }
     pub fn icon(mut self, icon: &'a str) -> Self {
         self.icon = Some(icon);
+        self
+    }
+    pub fn accessible_name(mut self, name: &'a str) -> Self {
+        self.accessible_name = Some(name);
         self
     }
     pub fn small(mut self) -> Self {
@@ -331,8 +350,8 @@ impl Widget for Action<'_> {
         let min_h = if self.small { 24.0 } else { 30.0 };
         let size = Vec2::new(galley.size().x + pad.x * 2.0, (galley.size().y + pad.y * 2.0).max(min_h));
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-        let label = self.label.to_owned();
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &label));
+        let label = self.accessible_name.unwrap_or(if self.label.is_empty() { self.icon.unwrap_or("버튼") } else { self.label });
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
         if ui.is_rect_visible(rect) {
             let live = response.enabled();
             let h = ease(ui, response.id.with("h"), live && response.hovered());
@@ -352,6 +371,7 @@ impl Widget for Action<'_> {
             p.rect(paint, CornerRadius::same(8), fill, Stroke::new(1.0_f32, stroke), StrokeKind::Inside);
             p.galley(paint.center() - galley.size() / 2.0, galley, fg);
         }
+        paint_focus(ui, &response, 8);
         if response.enabled() {
             response.on_hover_cursor(egui::CursorIcon::PointingHand)
         } else {
@@ -372,10 +392,11 @@ pub fn tab(ui: &mut Ui, icon: &str, label: &str, dirty: bool, active: bool, clos
     let close_w = if closable { 20.0 } else { 0.0 };
     let size = Vec2::new(galley.size().x + 44.0 + close_w, 34.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label));
+    response.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, response.enabled(), active, label));
     let close_rect = Rect::from_center_size(Pos2::new(rect.right() - 16.0, rect.center().y), Vec2::splat(18.0));
     let close_response = closable.then(|| ui.interact(close_rect, response.id.with("close"), Sense::click()));
     let close_hover = close_response.as_ref().is_some_and(Response::hovered);
+    let close_focused = close_response.as_ref().is_some_and(|r| r.enabled() && r.has_focus());
     let close = close_response.as_ref().is_some_and(Response::clicked);
     if ui.is_rect_visible(rect) {
         let h = ease(ui, response.id.with("h"), response.hovered() || close_hover);
@@ -393,8 +414,8 @@ pub fn tab(ui: &mut Ui, icon: &str, label: &str, dirty: bool, active: bool, clos
         p.text(Pos2::new(rect.left() + 18.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(12.5), MUTED.lerp_to_gamma(ACCENT, a));
         p.galley(Pos2::new(rect.left() + 30.0, rect.center().y - galley.size().y / 2.0), galley, fg);
         if closable {
-            let show = if dirty { 1.0 } else { h.max(a) };
-            if dirty && !close_hover {
+            let show = if dirty || close_focused { 1.0 } else { h.max(a) };
+            if dirty && !close_hover && !close_focused {
                 p.circle_filled(close_rect.center(), 3.5, WARN);
             } else if show > 0.01 {
                 if close_hover {
@@ -408,7 +429,11 @@ pub fn tab(ui: &mut Ui, icon: &str, label: &str, dirty: bool, active: bool, clos
             }
         }
     }
+    paint_focus(ui, &response, 8);
     if let Some(c) = &close_response {
+        let name = if dirty { format!("{label} 닫기 (저장하지 않은 변경 사항 있음)") } else { format!("{label} 닫기") };
+        c.widget_info(|| WidgetInfo::labeled(WidgetType::Button, c.enabled(), name));
+        paint_focus(ui, c, 5);
         c.clone().on_hover_text(if dirty { "닫기 · 저장하지 않은 변경 사항 있음" } else { "닫기" });
     }
     TabResponse { tab: response.on_hover_cursor(egui::CursorIcon::PointingHand), close }
@@ -503,6 +528,7 @@ pub fn card(ui: &mut Ui, size: Vec2, c: Card<'_>) -> Response {
             p.galley(Pos2::new(body.left() + 12.0, y.min(body.bottom() - 18.0)), f, if c.modified { ACCENT } else { FAINT });
         }
     }
+    paint_focus(ui, &response, 12);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -547,6 +573,7 @@ pub fn row(ui: &mut Ui, thumb: Option<&TextureHandle>, kind: &str, title: &str, 
         paint_pill_at(ui, Pos2::new(right, body.center().y), kind, accent, accent.gamma_multiply(0.14));
         p.line_segment([Pos2::new(body.left() + 8.0, rect.bottom()), Pos2::new(body.right() - 8.0, rect.bottom())], Stroke::new(1.0_f32, BORDER.gamma_multiply(0.5)));
     }
+    paint_focus(ui, &response, 8);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -576,6 +603,7 @@ pub fn hero_tile(ui: &mut Ui, size: Vec2, icon: &str, title: &str, body: &str, p
         let arrow_x = body_rect.right() - 26.0 + 4.0 * h;
         p.text(Pos2::new(arrow_x, body_rect.top() + 42.0), Align2::CENTER_CENTER, "→", FontId::proportional(18.0), MUTED.lerp_to_gamma(tint, h));
     }
+    paint_focus(ui, &response, 16);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -647,6 +675,7 @@ pub fn switch(ui: &mut Ui, on: &mut bool) -> Response {
         let x = egui::lerp(rect.left() + 9.0..=rect.right() - 9.0, t);
         p.circle_filled(Pos2::new(x, rect.center().y), 6.0 + h, MUTED.lerp_to_gamma(ACCENT, t));
     }
+    paint_focus(ui, &response, 8);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -665,6 +694,7 @@ pub fn tool_button(ui: &mut Ui, icon: &str, tooltip: &str, selected: bool) -> Re
         let color = MUTED.lerp_to_gamma(TEXT, h).lerp_to_gamma(ACCENT, s);
         p.text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(15.0 + h), color);
     }
+    paint_focus(ui, &response, 8);
     response.on_hover_text(tooltip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -709,7 +739,8 @@ pub fn section<R>(ui: &mut Ui, id: impl std::hash::Hash, icon: &str, title: &str
             p.add(egui::Shape::convex_polygon(pts.to_vec(), MUTED.lerp_to_gamma(ACCENT, h.max(open * 0.5)), Stroke::NONE));
             p.text(Pos2::new(rect.left() + 26.0, rect.center().y), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), ACCENT.gamma_multiply(0.6 + 0.4 * h));
             p.text(Pos2::new(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER, title, FontId::proportional(13.0), SOFT.lerp_to_gamma(TEXT, h));
-            response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, title));
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, response.enabled(), title));
+            paint_focus(ui, &response, 7);
             out = state.show_body_unindented(ui, |ui| {
                 ui.add_space(2.0);
                 add(ui)
@@ -799,6 +830,32 @@ impl Toasts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keyboard_enter_activates_focused_action_only() {
+        let ctx = egui::Context::default();
+        let mut first_id = None;
+        let mut clicks = (false, false);
+        let mut frame = |events: Vec<egui::Event>, enabled: bool, focus: bool| {
+            let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))), ..Default::default() };
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let a = ui.add_enabled(enabled, Action::primary("first"));
+                    let b = ui.add(Action::secondary("second"));
+                    first_id = Some(a.id);
+                    if focus { a.request_focus(); }
+                    clicks = (a.clicked(), b.clicked());
+                });
+            });
+            clicks
+        };
+        let enter = || egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        assert_eq!(frame(vec![], true, true), (false, false));
+        assert_eq!(frame(vec![enter()], true, false), (true, false));
+        assert_eq!(frame(vec![], false, false), (false, false));
+        assert_eq!(frame(vec![enter()], false, false), (false, false));
+        assert!(first_id.is_some());
+    }
+
     #[test]
     fn compact_counts() {
         assert_eq!(compact(42), "42");
