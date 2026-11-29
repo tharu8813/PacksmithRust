@@ -5,13 +5,14 @@ use anyhow::{ensure,Context,Result};
 use eframe::egui;
 use serde::Serialize;
 use std::{io::Write,path::PathBuf};
-pub(crate) const STEPS:u32=14;
+pub(crate) const STEPS:u32=22;
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const MARKER:&str="// input smoke";
 const LANG:&str="assets/smoke/lang/en_us.json";
 const BATCH_LANG:&str="Saved by native batch shortcut";
 const BATCH_SHADER:&str="// batch shortcut smoke";
 const RECOVERY_LANG:&[u8]=br#"{"block.smoke.test":"Recovered fixture"}"#;
+const SHORTCUT_LANG:&str="Saved after shortcut close cancellation";
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
 pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>,resize_requested:bool,compact_ready:bool,tab_seen:bool,viewport_size:egui::Vec2}
@@ -34,7 +35,10 @@ impl Input{
             6=>("close","save"),7=>("close","click"),
             8 if self.batch_ready=>("close","save-all"),9=>("close","click"),
             10=>("import-recovery-cancel","click"),11=>("import-recovery-restore","click"),
-            12 if self.compact_ready=>("library","click"),13=>("keyboard-document","keyboard-tab"),_=>return Ok(()),
+            12 if self.compact_ready=>("library","click"),13=>("keyboard-document","keyboard-tab"),
+            14=>("close","next-tab"),15=>("library","previous-tab"),
+            16|17=>("json-inspector","click"),18=>("close","close-tab"),19=>("cancel","click"),
+            20=>("close","save"),21=>("close","close-tab"),_=>return Ok(()),
         };
         if target!=expected{return Ok(());}
         if self.issued{
@@ -42,7 +46,7 @@ impl Input{
             // mouse. OS cursor positioning alone is not a frame acknowledgment.
             // This observes real events; it never sets focus or alters input.
             #[cfg(windows)]
-            if !matches!(self.stage,6|8|13){
+            if !matches!(self.stage,6|8|13|14|15|18|20|21){
                 let scale=response.ctx.pixels_per_point();
                 let pointer=response.ctx.input(|i|i.pointer.hover_pos()).map(|p|((p.x*scale).round()as i32,(p.y*scale).round()as i32));
                 let near=pointer.zip(self.last_center).is_some_and(|(p,c)|p.0.abs_diff(c.0)<=4&&p.1.abs_diff(c.1)<=4);
@@ -144,6 +148,20 @@ impl Input{
             ensure!((self.viewport_size.x-960.0).abs()<=4.0&&(self.viewport_size.y-640.0).abs()<=4.0,"Compact viewport changed during keyboard navigation");
             if self.issued&&ctx.input(|i|i.key_pressed(egui::Key::Tab)){self.tab_seen=true;}
         }
+        if self.stage>=14{
+            self.viewport_size=ctx.screen_rect().size();
+            ensure!((self.viewport_size.x-960.0).abs()<=4.0&&(self.viewport_size.y-640.0).abs()<=4.0,"Compact viewport changed during shortcut tests");
+        }
+        if self.stage==16&&!self.issued{
+            ensure!(app.inspector_open,"Expected initially open JSON inspector");
+        }
+        if self.stage==18&&!self.issued{
+            ensure!(app.docs.len()==1&&app.active==Some(0)&&app.inspector_open,"Unexpected dirty-close fixture state");
+            let Content::Json{value,..}=&mut app.docs[0].content else{anyhow::bail!("Expected JSON shortcut fixture");};
+            // Prepare a dirty fixture; only the external driver can close/save it.
+            value["block.smoke.test"]=serde_json::json!(SHORTCUT_LANG);
+            ensure!(app.docs[0].dirty(),"Shortcut fixture not dirty");
+        }
         if !self.issued{return Ok(());}
         let doc=app.active.and_then(|i|app.docs.get(i));
         let shader=doc.filter(|d|d.name==SHADER);
@@ -196,6 +214,21 @@ impl Input{
             }
             12=>self.compact_ready&&app.active.is_none(),
             13=>self.tab_seen&&self.focused&&doc.is_some_and(|d|d.name==LANG&&!d.dirty())&&app.docs.len()==1&&!app.any_dirty(),
+            14=>app.active.is_none()&&app.docs.len()==1&&!app.any_dirty(),
+            15=>doc.is_some_and(|d|d.name==LANG&&!d.dirty())&&app.docs.len()==1,
+            16=>!app.inspector_open&&doc.is_some_and(|d|d.name==LANG&&!d.dirty()),
+            17=>app.inspector_open&&doc.is_some_and(|d|d.name==LANG&&!d.dirty()),
+            18=>app.confirm_close==Some(0)&&doc.is_some_and(|d|d.name==LANG&&d.dirty())&&app.docs.len()==1,
+            19=>app.confirm_close.is_none()&&doc.is_some_and(|d|d.name==LANG&&d.dirty())&&app.docs.len()==1,
+            20=>{
+                if doc.is_some_and(|d|d.name==LANG&&!d.dirty()){
+                    let p=app.project.as_ref().context("Missing compact fixture project")?;
+                    let json:serde_json::Value=serde_json::from_slice(&std::fs::read(p.pack().join(LANG))?)?;
+                    ensure!(json["block.smoke.test"]==serde_json::json!(SHORTCUT_LANG),"Shortcut save lost fixture edit");
+                    true
+                }else{false}
+            }
+            21=>app.docs.is_empty()&&app.active.is_none()&&app.confirm_close.is_none()&&!app.any_dirty(),
             _=>false,
         };
         if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;self.pointer_ready=false;self.observations=0;self.last_observation=None;}

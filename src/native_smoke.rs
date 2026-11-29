@@ -61,7 +61,7 @@ impl Smoke{
         if self.failed{return;}
         self.frames=self.frames.saturating_add(1);
         if self.frames==1{stage(&self.shared,"first_ui_frame");}
-        if self.started.elapsed()>Duration::from_secs(30){
+        if self.started.elapsed()>Duration::from_secs(if self.input.is_some(){40}else{30}){
             self.failed=true;
             let detail=self.input.as_ref().map(|i|i.diagnostic()).unwrap_or_default();
             if let Ok(mut evidence)=self.shared.lock(){evidence.failure=Some(format!("Native smoke timed out at editor step {}, input step {} ({detail})",self.workflow.completed(),self.input_steps()));}

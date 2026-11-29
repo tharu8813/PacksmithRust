@@ -41,7 +41,7 @@ def run():
                 else:
                     time.sleep(0.1)
             xdo("windowfocus", "--sync", win)
-            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click", "click", "click", "click", "keyboard-tab")
+            expected = ("click", "search", "click", "edit", "click", "click", "save", "click", "save-all", "click", "click", "click", "click", "keyboard-tab", "next-tab", "previous-tab", "click", "click", "close-tab", "click", "save", "close-tab")
             for step, action in enumerate(expected):
                 path = Path(tmp) / f"step-{step}.json"
                 while not path.is_file():
@@ -55,7 +55,7 @@ def run():
                     raise RuntimeError("Invalid widget coordinate")
                 print(f"Input step {step}: {action} ({x}, {y})", flush=True)
                 check()
-                if action not in ("save", "save-all", "keyboard-tab"):
+                if action not in ("save", "save-all", "keyboard-tab", "next-tab", "previous-tab", "close-tab"):
                     xdo("mousemove", "--window", win, str(x), str(y))
                     xdo("mousedown", "1")
                     time.sleep(0.10)
@@ -90,6 +90,17 @@ def run():
                         raise RuntimeError("Smoke window lost focus before Enter")
                     xdo("key", "--clearmodifiers", "Return")
                     print("Activated compact document tab by keyboard", flush=True)
+                elif action in ("next-tab", "previous-tab", "close-tab"):
+                    check()
+                    focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
+                    if focus.stdout.strip() != win:
+                        raise RuntimeError("Smoke window lost focus before document shortcut")
+                    key = {"next-tab": "Next", "previous-tab": "Prior", "close-tab": "w"}[action]
+                    try:
+                        xdo("key", "--clearmodifiers", "--delay", "0", "ctrl+" + key)
+                    except Exception:
+                        xdo("keyup", key, "Control_L")
+                        raise
                 elif action in ("save", "save-all"):
                     # One quick chord with no deliberate frame-sized hold.
                     # The application must still persist the edited fixture.
