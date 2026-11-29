@@ -259,7 +259,7 @@ impl Pixel{
                     if ui.add_enabled(unlocked,Action::secondary(label).icon(icon).small()).clicked(){changed|=self.canvas_transform(op);}
                 }
             });
-            ui.horizontal(|ui|{
+            ui.horizontal_wrapped(|ui|{
                 ui.label(RichText::new("크기").color(ui_kit::MUTED));ui.add(egui::DragValue::new(&mut self.width).range(1..=4096));ui.label("×");ui.add(egui::DragValue::new(&mut self.height).range(1..=4096));
                 if ui.add_enabled(unlocked&&Stack::allowed(self.width,self.height,self.stack.layers.len()),Action::secondary("리사이즈").small()).clicked(){changed|=self.canvas_transform(4);}
             });
@@ -277,7 +277,7 @@ impl Pixel{
     /// Drawing canvas with a status line.
     pub fn canvas_ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette)->bool{
         let changed=false;
-        ui.horizontal(|ui|{ui_kit::pill(ui,&format!("{} × {} px",self.image.width(),self.image.height()),ui_kit::INFO);ui_kit::pill(ui,&format!("레이어 {}개",self.stack.layers.len()),ui_kit::VIOLET);ui_kit::pill(ui,&format!("{:.1}×",self.zoom),ui_kit::MUTED);if let Some(p)=self.hover{ui_kit::pill(ui,&format!("x {} · y {}",p.0,p.1),ui_kit::ACCENT);}});
+        ui.horizontal_wrapped(|ui|{ui_kit::pill(ui,&format!("{} × {} px",self.image.width(),self.image.height()),ui_kit::INFO);ui_kit::pill(ui,&format!("레이어 {}개",self.stack.layers.len()),ui_kit::VIOLET);ui_kit::pill(ui,&format!("{:.1}×",self.zoom),ui_kit::MUTED);if let Some(p)=self.hover{ui_kit::pill(ui,&format!("x {} · y {}",p.0,p.1),ui_kit::ACCENT);}});
         if self.refresh{
             let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
             if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ui.ctx().load_texture("pixel-editor",im,TextureOptions::NEAREST));}self.refresh=false;

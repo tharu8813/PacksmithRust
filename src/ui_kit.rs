@@ -709,6 +709,16 @@ pub fn toolbar_frame() -> egui::Frame {
 }
 
 /// Background for an inspector column inside an editor.
+/// Keep a resizable inspector within the current editor region, not the
+/// physical screen. Preserve normal controls at standard window sizes.
+pub(crate) fn inspector_widths(available: f32, preferred: f32, limit: f32) -> (f32, f32, f32) {
+    let available = available.max(0.0);
+    // Retain a useful main work area when there is space for both panels.
+    let max = (available * 0.45).min((available - 340.0).max(260.0)).min(limit).min(available);
+    let min = 260.0_f32.min(max);
+    (min, preferred.clamp(min, max), max)
+}
+
 pub fn inspector_frame() -> egui::Frame {
     egui::Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32, BORDER)).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(10))
 }
@@ -887,6 +897,21 @@ mod tests {
         assert_eq!(compact(9_999), "9999");
         assert_eq!(compact(12_345), "12.3k");
     }
+    #[test]
+    fn inspector_widths_reserve_workspace_and_bound_defaults() {
+        for (preferred, limit) in [(360.0, 620.0), (330.0, 560.0)] {
+            for available in [0.0, 200.0, 500.0, 700.0, 960.0, 1200.0, 2400.0] {
+                let (min, default, max) = inspector_widths(available, preferred, limit);
+                assert!(0.0 <= min && min <= default && default <= max);
+                assert!(max <= available * 0.45 && max <= limit);
+                if available >= 600.0 { assert!(available - max >= 340.0); }
+            }
+            assert_eq!(inspector_widths(1600.0, preferred, limit).1, preferred);
+            assert_eq!(inspector_widths(2400.0, preferred, limit).2, limit);
+        }
+        assert_eq!(inspector_widths(700.0, 360.0, 620.0), (260.0, 315.0, 315.0));
+    }
+
     #[test]
     fn toast_repaint_is_bounded_by_animation_phase_and_expiration() {
         let fast = Duration::from_millis(17);

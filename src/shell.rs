@@ -871,12 +871,12 @@ impl App {
                 ui.label(RichText::new(*part).size(11.5).color(MUTED));
             }
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let accent = ui_kit::kind_color(kind);
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
             ui.painter().rect_filled(rect, CornerRadius::same(9), accent.gamma_multiply(0.14));
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, ui_kit::kind_glyph(kind), FontId::proportional(14.0), accent);
-            ui.label(RichText::new(parts.last().copied().unwrap_or(&d.name)).size(20.0).strong().color(TEXT));
+            ui.add(egui::Label::new(RichText::new(parts.last().copied().unwrap_or(&d.name)).size(20.0).strong().color(TEXT)).wrap()).on_hover_text(&d.name);
             ui_kit::pill(ui, kind, accent);
             if dirty {
                 ui_kit::pill(ui, "● 저장 안 됨", WARN);
