@@ -543,6 +543,15 @@ if model_resolver::supported(&n)&&matches!(&self.docs[i].content,Content::Json{.
     });
 }else if !related_names.is_empty(){ui.horizontal_wrapped(|ui|{ui.label(RichText::new("관련 리소스").size(11.5).color(ui_kit::MUTED));for (name,label) in &related_names{if ui.small_button(label).on_hover_text(name).clicked(){go=Some(name.clone());}}});}
 egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui,|ui|{let p=self.project.as_ref().unwrap();
+if n=="pack.mcmeta"{
+    if let Content::Json{value,..}=&self.docs[i].content{
+        let (notice,color)=pack_format_migration::support_notice(value,p.vanilla.ready.format);
+        ui_kit::toolbar_frame().show(ui,|ui|{
+            ui.weak(format!("현재 프로젝트: {} · 편집 중인 메타데이터 기준",p.meta.version));
+            ui.colored_label(color,notice);
+        });
+    }
+}
 if n.ends_with(".png"){
     let meta_name=format!("{n}.mcmeta");
     let open_meta=self.docs.iter().find(|d|d.name==meta_name).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None});
