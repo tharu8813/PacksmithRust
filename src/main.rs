@@ -37,7 +37,17 @@ fn run(report_path:Option<PathBuf>)->Result<()> {
     let options=eframe::NativeOptions{depth_buffer:24,viewport:egui::ViewportBuilder::default().with_inner_size(settings.prefs.window_size).with_min_inner_size([960.0,640.0]).with_maximized(settings.prefs.maximized).with_icon(icon),..Default::default()};
     native_smoke::stage(&shared,"entering_eframe_run_native");
     let result=eframe::run_native(&format!("Packsmith Studio | v{APP_VERSION}"),options,Box::new(move|cc|{
-        if let Some(s)=&smoke_shared{native_smoke::stage(s,"graphics_context_created");}
+        if let Some(s)=&smoke_shared{
+            native_smoke::stage(s,"graphics_context_created");
+            // In explicit smoke mode only, identify the actual current GL
+            // renderer rather than assuming that an app-local DLL was used.
+            if let Some(gl)=&cc.gl{
+                use eframe::glow::{self,HasContext};
+                let renderer=unsafe{gl.get_parameter_string(glow::RENDERER)};
+                let version=unsafe{gl.get_parameter_string(glow::VERSION)};
+                native_smoke::graphics_info(s,&renderer,&version);
+            }
+        }
         let mut app=App::new(&cc.egui_ctx,settings,root);
         if let Some(s)=&smoke_shared{native_smoke::stage(s,"app_constructed");}
         app.native_smoke=smoke_shared.map(|s|native_smoke::Smoke::new(s,smoke_input));Ok(Box::new(app))

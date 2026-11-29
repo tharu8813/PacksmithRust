@@ -80,6 +80,20 @@ jobs:
             dist/native-gui-diagnostic/native-smoke.trace.txt
             dist/native-gui-diagnostic/native-smoke.error.txt
           if-no-files-found: warn
+      - name: Verify Windows native GUI with isolated Mesa llvmpipe
+        shell: pwsh
+        run: ./scripts/test_native_gui.ps1 -Executable target/release/packsmith-studio.exe -SoftwareGl
+      - name: Retain Windows software GL evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Windows-Software-GL-Diagnostic
+          path: |
+            dist/windows-software-gl-diagnostic/status.json
+            dist/windows-software-gl-diagnostic/native-smoke.json
+            dist/windows-software-gl-diagnostic/native-smoke.trace.txt
+            dist/windows-software-gl-diagnostic/native-smoke.error.txt
+          if-no-files-found: warn
   gl-smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
