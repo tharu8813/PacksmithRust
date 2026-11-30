@@ -197,3 +197,78 @@ fn save_all_stops_at_failed_file_and_preserves_unsaved_edits(){
     assert_eq!(fs::read(p.pack().join(blocked)).unwrap(),pending[1]);
     assert_eq!(fs::read(p.pack().join(later)).unwrap(),pending[2]);
 }
+
+#[test]
+fn mixed_editor_save_reopen_and_export_repeated_cycles(){
+    let t=tempfile::tempdir().unwrap();
+    let (cache,p)=fixture(t.path());
+    let cancel=AtomicBool::new(false);
+    let original_lang=p.read(LANG,&cancel).unwrap();
+    let original_parent=p.read(PARENT,&cancel).unwrap();
+    p.save(TEX,&png(&RgbaImage::from_pixel(8,8,Rgba([0,0,0,255])))).unwrap();
+    p.save(SHADER,b"#version 150\nvoid main(){}\n").unwrap();
+    let names=[LANG,TEX,SHADER,PARENT];
+    let mut docs:Vec<Doc>=names.iter().map(|&name|
+        Doc::new(name.into(),p.read(name,&cancel).unwrap()).unwrap()
+    ).collect();
+    let out=t.path().join("mixed.zip");
+    for cycle in 1..=12u8{
+        let label=format!("편집 {cycle}");
+        let Content::Json{value,undo,redo}=&mut docs[0].content else{panic!("Expected JSON");};
+        let before=value.clone();
+        value["block.test.demo"]=json!(&label);
+        crate::json_history::push(undo,before);
+        redo.clear();
+
+        // Mirror the replace-image editor action: a new flat pixel stack
+        // with the previous Doc save baseline retained until persistence.
+        let expected_image=RgbaImage::from_fn(8,8,|x,y|Rgba([cycle,x as u8,y as u8,255]));
+        let Content::Pixel(pixel)=&mut docs[1].content else{panic!("Expected PNG");};
+        *pixel=crate::pixel::Pixel::new(expected_image.clone());
+        pixel.mark_replaced();
+        let Content::Shader{code,..}=&mut docs[2].content else{panic!("Expected GLSL");};
+        code.push_str(&format!("// cycle {cycle}\n"));
+        assert!(docs[..3].iter().all(Doc::dirty));
+        assert!(!docs[3].dirty());
+
+        let (count,result)=super::persist_dirty_documents(&p,&mut docs);
+        result.unwrap();assert_eq!(count,3);
+        assert!(docs.iter().all(|d|!d.dirty()));
+        assert!(!p.has_override(PARENT).unwrap());
+        // A saved JSON undo changes dirty state; returning to the saved
+        // value clears it without writing the previous snapshot to disk.
+        let Content::Json{value,undo,redo}=&mut docs[0].content else{unreachable!()};
+        let old=undo.pop().unwrap();
+        crate::json_history::push(redo,std::mem::replace(value,old));
+        assert!(docs[0].dirty());
+        let Content::Json{value,undo,redo}=&mut docs[0].content else{unreachable!()};
+        let next=redo.pop().unwrap();
+        crate::json_history::push(undo,std::mem::replace(value,next));
+        assert!(!docs[0].dirty());
+        let (count,result)=super::persist_dirty_documents(&p,&mut docs);
+        result.unwrap();assert_eq!(count,0);
+
+        let reopened=Project::open(p.dir.clone(),&cache).unwrap();
+        for (name,doc) in names.iter().zip(&docs){
+            let bytes=reopened.read(name,&cancel).unwrap();
+            assert_eq!(bytes,doc.saved,"{name}, cycle {cycle}");
+            let fresh=Doc::new((*name).into(),bytes).unwrap();
+            assert!(!fresh.dirty());
+            match fresh.content{
+                Content::Json{value,..} if *name==LANG=>assert_eq!(value["block.test.demo"],json!(&label)),
+                Content::Pixel(pixel)=>assert_eq!(pixel.image,expected_image),
+                Content::Shader{code,..}=>assert!(code.ends_with(&format!("// cycle {cycle}\n"))),
+                _=>{},
+            }
+        }
+        reopened.export(&out).unwrap();
+        assert_eq!(read_zip(&out),snapshot(&reopened));
+    }
+    let imported=Project::create(t.path().join("mixed-import"),"Mixed import".into(),
+        Vanilla::open(&cache,"1.20.1").unwrap(),(15,0)).unwrap();
+    imported.import_zip(&out).unwrap();
+    assert_eq!(snapshot(&imported),snapshot(&p));
+    assert_eq!(imported.read(PARENT,&cancel).unwrap(),original_parent);
+    assert_eq!(fs::read(cache.join("versions/1.20.1/jar_assets").join(LANG)).unwrap(),original_lang);
+    assert_eq!(fs::read(cache.join("versions/1.20.1/jar_assets").join(PARENT)).unwrap(),original_parent);
+}
