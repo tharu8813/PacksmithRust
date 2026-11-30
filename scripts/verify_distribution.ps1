@@ -40,13 +40,16 @@ try {
     if ($manifest.authenticode.status -ne $innerSignature.status -or $manifest.authenticode.signer_thumbprint -ne $innerSignature.signer_thumbprint -or $manifest.authenticode.timestamp_present -ne $innerSignature.timestamp_present) { throw "Package signature metadata mismatch" }
     Test-DependencyNotices -Payload $stage
     Test-PacksmithPayloadHashes -Payload $stage -Manifest $manifest
+    $lockHash = (Get-FileHash -LiteralPath "Cargo.lock" -Algorithm SHA256).Hash.ToLowerInvariant()
+    $inventoryEvidence = Test-PacksmithPayloadInventory -Payload $stage -Manifest $manifest -ExpectedTarget "x86_64-pc-windows-msvc" -ExpectedLockHash $lockHash
     $report = [ordered]@{
         schema_version = 1
         version = $version
         channel = "source-preview"
         policy = if ($RequireSigned) { "expected_signer_timestamp_required" } else { "unsigned_preview_allowed" }
         executable = @{sha256=$exeHash;authenticode=$exeSignature}
-        portable_zip = @{sha256=$zipHash}
+        portable_zip = @{sha256=$zipHash; manifest_sha256=(Get-FileHash -LiteralPath (Join-Path $stage "manifest.json") -Algorithm SHA256).Hash.ToLowerInvariant()}
+        payload_inventory = $inventoryEvidence
         installer = @{sha256=$setupHash;authenticode=$setupSignature}
         public_release_approved = $false
         uninstaller_signature_verified = $false

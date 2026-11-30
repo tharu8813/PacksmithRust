@@ -153,12 +153,8 @@ See the repository README and docs/ROADMAP.md for verification status.
         }
     }
     Test-DependencyNotices -Payload $check
-    if ($notices.package_count -ne $dependencies.Count) { throw "Notice inventory dependency count mismatch" }
+    [void](Test-PacksmithPayloadInventory -Payload $check -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash)
     Write-Host "Collected $($notices.notice_file_count) notice files; $($notices.packages_without_collected_text) packages without text; $($notices.packages_with_collection_warnings) packages with collection warnings"
-    $verifiedInventory = Get-Content -LiteralPath (Join-Path $check "dependency-inventory.json") -Raw | ConvertFrom-Json
-    if ($verifiedInventory.dependency_count -ne $dependencies.Count -or @($verifiedInventory.dependencies).Count -ne $dependencies.Count) {
-        throw "Inventory count mismatch"
-    }
     if ((Get-FileHash -LiteralPath (Join-Path $check "Cargo.lock") -Algorithm SHA256).Hash.ToLowerInvariant() -ne $lockHash) {
         throw "Lockfile readback mismatch"
     }

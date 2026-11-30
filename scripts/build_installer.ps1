@@ -36,6 +36,8 @@ try {
     Test-PacksmithPayloadHashes -Payload $payload -Manifest $manifest
     Assert-PacksmithSignature -Signature (Get-PacksmithSignature -Path (Join-Path $payload "PacksmithStudio.exe"))
     Test-DependencyNotices -Payload $payload
+    $lockHash = (Get-FileHash -LiteralPath "Cargo.lock" -Algorithm SHA256).Hash.ToLowerInvariant()
+    [void](Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget "x86_64-pc-windows-msvc" -ExpectedLockHash $lockHash)
     $script = Join-Path (Get-Location).Path "installer/PacksmithStudio.iss"
     & $IsccPath "/DAppVersion=$version" "/DPayloadDir=$payload" "/DOutputDir=$stage" $script
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed: $LASTEXITCODE" }
