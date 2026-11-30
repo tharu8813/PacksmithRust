@@ -369,6 +369,10 @@ impl Depth{
     pub fn pbr_error(&self)->Option<String>{self.state.lock().ok().and_then(|s|if s.release_pending{None}else{s.gpu.as_ref().and_then(|g|g.pbr_error.clone())})}
     pub fn request_release(&self){if let Ok(mut s)=self.state.lock(){s.request_release();}}
     pub fn release_pending(&self)->bool{self.state.lock().is_ok_and(|s|s.release_pending)}
+    // Read-only native smoke observations. No synthetic GL context or test
+    // bypass: the vertex snapshot is populated by the actual draw callback.
+    pub(crate) fn gpu_allocated(&self)->bool{self.state.lock().is_ok_and(|s|s.gpu.is_some())}
+    pub(crate) fn gpu_has_vertices(&self)->bool{self.state.lock().is_ok_and(|s|!s.release_pending&&s.gpu.as_ref().is_some_and(|g|g.vertex_upload.initialized&&!g.vertex_upload.bytes.is_empty()))}
     pub fn collect_retired(&self,gl:&glow::Context){
         if let Ok(mut s)=self.state.lock(){if s.release_pending{s.release(gl);}}
     }
