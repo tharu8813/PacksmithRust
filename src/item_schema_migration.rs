@@ -45,13 +45,57 @@ fn plain_wrapper(v:&Value,model:&str)->Result<()>{
     if references::target(id,"models","json").as_deref()!=Some(model){bail!("Target definition points to a different model");}
     Ok(())
 }
+// This is a deliberately limited structural gate for automatic static-model
+// conversion, not a complete Minecraft model codec or texture alias resolver.
+fn texture_id(value:&Value)->Result<()>{
+    let id=value.as_str().context("Texture ID must be a string")?;
+    if let Some(alias)=id.strip_prefix('#'){
+        if alias.is_empty(){bail!("Empty texture alias");}
+    }else if references::target(id,"textures","png").is_none(){
+        bail!("Invalid texture resource ID");
+    }
+    Ok(())
+}
+fn position(value:&Value)->Result<()>{
+    let coords=value.as_array().filter(|a|a.len()==3).context("Expected three model coordinates")?;
+    if !coords.iter().all(|v|v.as_f64().is_some_and(f64::is_finite)){bail!("Model coordinates must be finite numbers");}
+    Ok(())
+}
+fn static_model_shape(value:&Value)->Result<()>{
+    let o=value.as_object().context("Invalid model object")?;
+    if let Some(textures)=o.get("textures"){
+        let textures=textures.as_object().context("Model textures must be an object")?;
+        for (name,id) in textures{
+            texture_id(id).with_context(||format!("textures/{}",name.chars().take(128).collect::<String>()))?;
+        }
+    }
+    if let Some(elements)=o.get("elements"){
+        let elements=elements.as_array().context("Model elements must be an array")?;
+        for (i,element) in elements.iter().enumerate(){
+            let result=(||->Result<()>{
+                let e=element.as_object().context("Model element must be an object")?;
+                position(e.get("from").context("Missing from")?).context("from")?;
+                position(e.get("to").context("Missing to")?).context("to")?;
+                let faces=e.get("faces").and_then(Value::as_object).context("Element faces must be an object")?;
+                for (face,v) in faces{
+                    if !matches!(face.as_str(),"north"|"south"|"east"|"west"|"up"|"down"){bail!("Unknown element face");}
+                    let f=v.as_object().context("Model face must be an object")?;
+                    texture_id(f.get("texture").context("Missing face texture")?).with_context(||format!("faces/{face}/texture"))?;
+                }
+                Ok(())
+            })();
+            result.with_context(||format!("elements/{i}"))?;
+        }
+    }
+    Ok(())
+}
 // Inspect the effective parent chain, refusing legacy predicates even when inherited.
 fn static_chain<F:FnMut(&str)->Result<Value>>(name:&str,root:&Value,known:&BTreeSet<String>,mut load:F,cancel:&AtomicBool)->Result<()>{
     let mut current=root.clone();let mut path=name.to_owned();let mut seen=BTreeSet::new();
     for _ in 0..MAX_PARENTS{
         if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
         if !seen.insert(path.clone()){bail!("Model parent cycle");}
-        if !current.is_object(){bail!("Invalid parent model");}
+        static_model_shape(&current).with_context(||format!("Model structure: {path}"))?;
         if let Some(v)=current.get("overrides"){if !v.as_array().is_some_and(|a|a.is_empty()){bail!("Legacy predicate overrides need manual conversion");}}
         for link in references::direct(&path,&current){
             if !known.contains(&link.target){bail!("Missing dependency: {}",link.target);}
@@ -70,8 +114,16 @@ where F:FnMut(&str,u64)->Result<Vec<u8>>,G:FnMut(&str,u64)->Result<Vec<u8>>,H:Fn
     let mut d=Draft::default();let mut read_left=READ_LIMIT;let mut output=0usize;
     let source_known:BTreeSet<_>=source.union(overrides).cloned().collect();
     let target_known:BTreeSet<_>=target.union(overrides).cloned().collect();
-    // This is an upgrade bridge, not an item-definition editor for already-modern packs.
-    if source.iter().any(|n|n.starts_with("assets/minecraft/items/")&&n.ends_with(".json")){return Ok(d);}
+    // This is an upgrade bridge, not a downgrade converter. Do not infer
+    // support from the presence of a single custom item definition.
+    let modern=|paths:&BTreeSet<String>|paths.iter().any(|n|n.starts_with("assets/minecraft/items/")&&n.ends_with(".json"));
+    if cancel.load(Ordering::Relaxed){bail!("Cancelled");}
+    if modern(source){
+        if !modern(target)&&overrides.iter().any(|n|n.strip_prefix("assets/").and_then(|s|s.split_once('/')).is_some_and(|(_,tail)|tail.starts_with("items/")&&tail.ends_with(".json"))){
+            note(&mut d,"대상 바닐라에 최신 아이템 정의 경로가 없습니다. 저장된 items/ 정의의 구버전 변환은 지원하지 않으므로 수동 검토가 필요합니다.".into());
+        }
+        return Ok(d);
+    }
     let occupied:BTreeSet<_>=overrides.iter().map(|n|n.to_ascii_lowercase()).collect();
     for model in overrides{
         let Some(def)=definition_path(model)else{continue;};
@@ -208,6 +260,45 @@ mod tests{
         let parent="assets/minecraft/models/item/base.json";
         let root=json!({"parent":"item/base"});
         assert!(static_chain(MODEL,&root,&BTreeSet::from([parent.into()]),|_|Ok(json!({"overrides":[{"predicate":{"custom_model_data":1},"model":"item/test"}]})),&AtomicBool::new(false)).is_err());
+    }
+    #[test]fn malformed_static_model_fields_block_pair_generation(){
+        let(a,b,o)=catalog();
+        let wrapper=br#"{"model":{"type":"minecraft:model","model":"minecraft:item/test"}}"#;
+        for invalid in [
+            json!({"textures":[]}),
+            json!({"textures":{"layer0":12}}),
+            json!({"textures":{"layer0":"Example:invalid"}}),
+            json!({"textures":{"layer0":"#"}}),
+            json!({"elements":{}}),
+            json!({"elements":[null]}),
+            json!({"elements":[{"from":[0,0],"to":[16,16,16],"faces":{}}]}),
+            json!({"elements":[{"from":[0,0,0],"to":[16,"x",16],"faces":{}}]}),
+            json!({"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{}}}]}),
+            json!({"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":false}}}]}),
+        ]{
+            let bytes=serde_json::to_vec(&invalid).unwrap();
+            let d=prepare(&a,&b,&o,|_,_|Ok(bytes.clone()),|_,_|bail!("unexpected"),|_,_|Ok(wrapper.to_vec()),&AtomicBool::new(false)).unwrap();
+            assert!(d.pairs.is_empty(),"{invalid}");
+            assert!(d.diagnostics().any(|s|s.contains("Model structure")),"{invalid}");
+        }
+        let valid=json!({"parent":"builtin/generated","textures":{"layer0":"item/test","alias":"#layer0"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"texture":"#layer0"}}}],"custom":42});
+        let bytes=serde_json::to_vec(&valid).unwrap();
+        let d=prepare(&a,&b,&o,|_,_|Ok(bytes.clone()),|_,_|bail!("unexpected"),|_,_|Ok(wrapper.to_vec()),&AtomicBool::new(false)).unwrap();
+        assert_eq!(d.pairs.len(),1);assert_eq!(d.pairs[0].model_bytes,bytes);
+    }
+    #[test]fn malformed_inherited_model_structure_is_rejected(){
+        let parent="assets/minecraft/models/item/base.json";
+        let root=json!({"parent":"item/base"});
+        let err=static_chain(MODEL,&root,&BTreeSet::from([parent.into()]),|_|Ok(json!({"textures":{"layer0":7}})),&AtomicBool::new(false)).unwrap_err();
+        let message=format!("{err:#}");
+        assert!(message.contains(parent)&&message.contains("Texture ID must be a string"));
+    }
+    #[test]fn downgrade_reports_saved_modern_definitions_without_generating_output(){
+        let(a,b,_)=catalog();let o=BTreeSet::from(["assets/example/items/custom.json".into()]);
+        let d=prepare(&b,&a,&o,|_,_|bail!("unexpected"),|_,_|bail!("unexpected"),|_,_|bail!("unexpected"),&AtomicBool::new(false)).unwrap();
+        assert!(d.pairs.is_empty());assert!(d.diagnostics().any(|s|s.contains("구버전 변환")));
+        let d=prepare(&b,&b,&o,|_,_|bail!("unexpected"),|_,_|bail!("unexpected"),|_,_|bail!("unexpected"),&AtomicBool::new(false)).unwrap();
+        assert!(d.pairs.is_empty()&&d.issues.is_empty());
     }
     #[test]fn occupied_definition_missing_texture_and_cancel(){
         let(a,b,mut o)=catalog();o.insert(DEF.to_ascii_uppercase());
