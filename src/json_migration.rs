@@ -217,7 +217,7 @@ mod tests{
         let n=path("models","block/custom","json");
         let source=BTreeSet::from([old.clone()]);let target=BTreeSet::from([new.clone()]);
         let map=BTreeMap::from([(old,new)]);let c=AtomicBool::new(false);
-        let raw=br#"{"textures":{"a":"blocks/a","custom":"example:custom","alias":"#a"},"parent":"builtin/generated"}"#;
+        let raw=br##"{"textures":{"a":"blocks/a","custom":"example:custom","alias":"#a"},"parent":"builtin/generated"}"##;
         let mut overrides=BTreeSet::from([n.clone()]);
         let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
         assert!(d.files.is_empty());assert!(d.diagnostics().any(|x|x.contains("example:custom")&&x.contains("참조 누락")));
@@ -240,7 +240,7 @@ mod tests{
         let overrides=BTreeSet::from([n.clone(),new]);
         let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
         assert!(d.files.is_empty());assert!(d.diagnostics().any(|x|x.contains("충돌 검증 실패")));
-        let invalid=br#"{"textures":{"a":"Example:bad","b":42},"parent":"#invalid"}"#;
+        let invalid=br##"{"textures":{"a":"Example:bad","b":42},"parent":"#invalid"}"##;
         let d=prepare(&source,&target,&BTreeSet::from([n]),&map,|_,_|Ok(invalid.to_vec()),&c).unwrap();
         assert!(d.files.is_empty());assert_eq!(d.issues.len(),3);
     }
