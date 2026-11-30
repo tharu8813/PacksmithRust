@@ -12,22 +12,25 @@ const MAX_META:u64=2*1024*1024;
 const MAX_ASSET:u64=256*1024*1024;
 const MAX_CHECKSUM:u64=1024;
 #[derive(Deserialize)]
-struct Release{tag_name:String,draft:bool,prerelease:bool,assets:Vec<RawAsset>}
+struct Release{id:u64,tag_name:String,draft:bool,prerelease:bool,assets:Vec<RawAsset>}
 #[derive(Deserialize)]
-struct RawAsset{name:String,size:u64,state:String,browser_download_url:String,#[serde(default)]digest:Option<String>}
-#[derive(Clone,Debug)]
-struct Asset{name:String,url:String,size:u64,checksum_url:String,digest:Option<String>}
+struct RawAsset{id:u64,name:String,size:u64,state:String,browser_download_url:String,#[serde(default)]digest:Option<String>}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Asset{release_id:u64,asset_id:u64,checksum_id:u64,name:String,url:String,size:u64,checksum_url:String,checksum_size:u64,digest:Option<String>,checksum_digest:Option<String>}
 #[derive(Clone,Debug)]
 struct Update{version:Version,assets:Vec<Asset>}
 enum Check{NoRelease,Current,Available(Update)}
 fn allowed(url:&Url)->bool{
     url.scheme()=="https"&&url.username().is_empty()&&url.password().is_none()&&url.port_or_known_default()==Some(443)&&
-    matches!(url.host_str(),Some("api.github.com"|"github.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"))
+    url.fragment().is_none()&&matches!(url.host_str(),Some("api.github.com"|"github.com"|"release-assets.githubusercontent.com"|"objects.githubusercontent.com"))
 }
-fn client()->Result<Client>{
+fn asset_redirect_allowed(url:&Url)->bool{
+    allowed(url)&&matches!(url.host_str(),Some("release-assets.githubusercontent.com"|"objects.githubusercontent.com"))
+}
+fn client(asset_download:bool)->Result<Client>{
     Ok(Client::builder().user_agent(concat!("PacksmithStudioRust/",env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15)).timeout(Duration::from_secs(180))
-        .redirect(Policy::custom(|a|{if a.previous().len()>=5||!allowed(a.url()){a.error("Unexpected release redirect")}else{a.follow()}})).build()?)
+        .redirect(Policy::custom(move|a|{if !asset_download||a.previous().len()>=5||!asset_redirect_allowed(a.url()){a.error("Unexpected release redirect")}else{a.follow()}})).build()?)
 }
 fn cancelled(flag:&AtomicBool)->Result<()>{if flag.load(Ordering::Relaxed){bail!("Cancelled");}Ok(())}
 fn get(c:&Client,url:&str)->Result<Response>{
@@ -43,6 +46,13 @@ fn read_small(r:Response,limit:u64,flag:&AtomicBool)->Result<Vec<u8>>{
     cancelled(flag)?;if bytes.len()as u64>limit{bail!("Response size limit");}Ok(bytes)
 }
 fn valid_hash(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_hexdigit())}
+fn release_digest(raw:Option<&str>)->Result<Option<String>>{
+    raw.map(|d|{
+        let d=d.strip_prefix("sha256:").context("Unsupported release digest")?;
+        if !valid_hash(d){bail!("Invalid release digest");}
+        Ok(d.to_ascii_lowercase())
+    }).transpose()
+}
 fn parse_release(bytes:&[u8],current:&Version)->Result<Check>{
     let r:Release=serde_json::from_slice(bytes)?;
     if r.draft||r.prerelease{bail!("Latest release is not a stable published release");}
@@ -50,7 +60,9 @@ fn parse_release(bytes:&[u8],current:&Version)->Result<Check>{
     let version=Version::parse(tag)?;
     if !version.pre.is_empty()||!version.build.is_empty()||version.to_string()!=tag{bail!("Unsupported release tag");}
     if &version<=current{return Ok(Check::Current);}
-    if r.assets.len()>256{bail!("Too many release assets");}
+    if r.id==0||r.assets.len()>256{bail!("Invalid release ID or too many release assets");}
+    let mut ids=std::collections::BTreeSet::new();
+    if r.assets.iter().any(|a|a.id==0||!ids.insert(a.id)){bail!("Invalid or duplicate release asset ID");}
     let prefix=format!("{RELEASE}/download/{}/",r.tag_name);
     let base=format!("PacksmithStudio-{version}-windows-x64");
     let mut assets=vec![];
@@ -63,18 +75,16 @@ fn parse_release(bytes:&[u8],current:&Version)->Result<Check>{
         let Some(sum)=sums.next()else{continue;};
         if sums.next().is_some(){bail!("Duplicate checksum asset");}
         if a.state!="uploaded"||sum.state!="uploaded"||a.size==0||a.size>MAX_ASSET||sum.size==0||sum.size>MAX_CHECKSUM||a.browser_download_url!=format!("{prefix}{name}")||sum.browser_download_url!=format!("{prefix}{checksum}"){bail!("Invalid release asset metadata");}
-        let digest=match &a.digest{
-            Some(d)=>{let d=d.strip_prefix("sha256:").context("Unsupported release digest")?;if !valid_hash(d){bail!("Invalid release digest");}Some(d.to_ascii_lowercase())}
-            None=>None,
-        };
-        assets.push(Asset{name,url:a.browser_download_url.clone(),size:a.size,checksum_url:sum.browser_download_url.clone(),digest});
+        let digest=release_digest(a.digest.as_deref())?;
+        let checksum_digest=release_digest(sum.digest.as_deref())?;
+        assets.push(Asset{release_id:r.id,asset_id:a.id,checksum_id:sum.id,name,url:a.browser_download_url.clone(),size:a.size,checksum_url:sum.browser_download_url.clone(),checksum_size:sum.size,digest,checksum_digest});
     }
     if assets.is_empty(){bail!("New release has no matching x64 asset and checksum pair");}
     Ok(Check::Available(Update{version,assets}))
 }
 fn check(flag:&AtomicBool)->Result<Check>{
     cancelled(flag)?;
-    let c=client()?;let r=get(&c,API)?;
+    let c=client(false)?;let r=get(&c,API)?;
     if r.status()==reqwest::StatusCode::NOT_FOUND{return Ok(Check::NoRelease);}
     let bytes=read_small(r,MAX_META,flag)?;
     parse_release(&bytes,&Version::parse(env!("CARGO_PKG_VERSION"))?)
@@ -87,6 +97,18 @@ fn parse_checksum(bytes:&[u8],a:&Asset)->Result<String>{
     let digest=digest.to_ascii_lowercase();
     if a.digest.as_ref().is_some_and(|d|d!=&digest){bail!("Release digest and checksum disagree");}
     Ok(digest)
+}
+fn verified_checksum(bytes:&[u8],a:&Asset)->Result<String>{
+    if bytes.len()as u64!=a.checksum_size||bytes.len()as u64>MAX_CHECKSUM{bail!("Checksum asset size mismatch");}
+    if let Some(expected)=&a.checksum_digest{
+        let actual=ring::digest::digest(&SHA256,bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        if &actual!=expected{bail!("Checksum asset digest mismatch");}
+    }
+    parse_checksum(bytes,a)
+}
+fn validate_snapshot(a:&Asset,fresh:Check)->Result<()>{
+    if matches!(fresh,Check::Available(u) if u.assets.iter().any(|candidate|candidate==a)){return Ok(());}
+    bail!("Release changed since last check; check for updates again")
 }
 fn download_to(mut input:impl Read,a:&Asset,expected:&str,parent:&Path,flag:&AtomicBool,progress:&AtomicU64)->Result<PathBuf>{
     cancelled(flag)?;
@@ -113,8 +135,12 @@ fn download_to(mut input:impl Read,a:&Asset,expected:&str,parent:&Path,flag:&Ato
 }
 fn download(a:&Asset,parent:&Path,flag:&AtomicBool,progress:&AtomicU64)->Result<PathBuf>{
     cancelled(flag)?;
-    let c=client()?;
-    let expected=parse_checksum(&read_small(get(&c,&a.checksum_url)?,MAX_CHECKSUM,flag)?,a)?;
+    // Re-fetch the official release immediately before requesting its assets.
+    // Do not silently switch to a replacement release or changed asset pair.
+    validate_snapshot(a,check(flag)?)?;
+    cancelled(flag)?;
+    let c=client(true)?;
+    let expected=verified_checksum(&read_small(get(&c,&a.checksum_url)?,MAX_CHECKSUM,flag)?,a)?;
     let r=get(&c,&a.url)?.error_for_status()?;
     if r.content_length().is_some_and(|n|n!=a.size){bail!("Unexpected download size");}
     download_to(r,a,&expected,parent,flag,progress)
@@ -175,7 +201,7 @@ impl Panel{
         }
         if let Some(u)=self.update.clone(){
             ui.strong(format!("새 버전 {}",u.version));
-            ui.weak("SHA-256은 전송 무결성 확인용이며 코드 서명 또는 게시자 인증을 대신하지 않습니다.");
+            ui.weak("다운로드 직전 릴리스 및 파일 정보 재확인 · SHA-256은 전송 무결성 확인용이며 코드 서명 또는 게시자 인증을 대신하지 않습니다.");
             for a in u.assets{
                 if ui.add_enabled(self.pending.is_none()&&cfg!(all(windows,target_arch="x86_64")),egui::Button::new(format!("{} 다운로드",a.name))).clicked(){
                     if let Some(dir)=rfd::FileDialog::new().pick_folder(){
@@ -196,9 +222,9 @@ mod tests{
     use super::*;
     fn release()->serde_json::Value{
         let name="PacksmithStudio-0.2.0-windows-x64-setup.exe";let prefix=format!("{RELEASE}/download/v0.2.0/");
-        serde_json::json!({"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[
-            {"name":name,"size":3,"state":"uploaded","browser_download_url":format!("{prefix}{name}")},
-            {"name":format!("{name}.sha256"),"size":120,"state":"uploaded","browser_download_url":format!("{prefix}{name}.sha256")}
+        serde_json::json!({"id":10,"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[
+            {"id":11,"name":name,"size":3,"state":"uploaded","browser_download_url":format!("{prefix}{name}")},
+            {"id":12,"name":format!("{name}.sha256"),"size":120,"state":"uploaded","browser_download_url":format!("{prefix}{name}.sha256")}
         ]})
     }
     fn asset()->Asset{let Check::Available(u)=parse_release(&serde_json::to_vec(&release()).unwrap(),&Version::parse("0.1.0").unwrap()).unwrap()else{panic!("expected update")};u.assets[0].clone()}
@@ -218,6 +244,58 @@ mod tests{
         assert!(parse_release(&serde_json::to_vec(&r).unwrap(),&Version::parse("0.1.0").unwrap()).is_err());
         for u in ["http://github.com/x","https://github.com.evil.invalid/x","https://user@github.com/x","https://github.com:444/x"]{assert!(!allowed(&Url::parse(u).unwrap()));}
         assert!(allowed(&Url::parse("https://release-assets.githubusercontent.com/x").unwrap()));
+    }
+    #[test]fn release_snapshot_rejects_replaced_release_or_asset_pair(){
+        let original=asset();
+        let parse=|r:serde_json::Value|parse_release(&serde_json::to_vec(&r).unwrap(),&Version::parse("0.1.0").unwrap()).unwrap();
+        validate_snapshot(&original,parse(release())).unwrap();
+        for (field,value) in [("id",serde_json::json!(20)),("tag_name",serde_json::json!("v0.3.0"))]{
+            let mut r=release();r[field]=value;
+            if field=="tag_name"{
+                for a in r["assets"].as_array_mut().unwrap(){let name=a["name"].as_str().unwrap().replace("0.2.0","0.3.0");a["name"]=name.clone().into();a["browser_download_url"]=format!("{RELEASE}/download/v0.3.0/{name}").into();}
+            }
+            assert!(validate_snapshot(&original,parse(r)).is_err());
+        }
+        for (index,field,value) in [
+            (0,"id",serde_json::json!(31)),(1,"id",serde_json::json!(32)),
+            (0,"size",serde_json::json!(4)),(1,"size",serde_json::json!(121)),
+            (0,"digest",serde_json::json!(format!("sha256:{}","0".repeat(64)))),
+            (1,"digest",serde_json::json!(format!("sha256:{}","0".repeat(64)))),
+        ]{
+            let mut r=release();r["assets"][index][field]=value;
+            assert!(validate_snapshot(&original,parse(r)).is_err());
+        }
+        assert!(validate_snapshot(&original,Check::NoRelease).is_err());
+        assert!(validate_snapshot(&original,Check::Current).is_err());
+    }
+    #[test]fn rejects_invalid_asset_ids_and_checksum_digest(){
+        let current=Version::parse("0.1.0").unwrap();
+        let parse=|r:&serde_json::Value|parse_release(&serde_json::to_vec(r).unwrap(),&current);
+        let mut r=release();r["assets"][1]["id"]=11.into();assert!(parse(&r).is_err());
+        let mut r=release();r["id"]=0.into();assert!(parse(&r).is_err());
+        let mut r=release();r["assets"][1]["digest"]="sha256:bad".into();assert!(parse(&r).is_err());
+    }
+    #[test]fn checksum_asset_exact_size_and_optional_digest(){
+        let mut a=asset();
+        let hash="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let bytes=format!("{hash}  {}\n",a.name).into_bytes();
+        a.checksum_size=bytes.len()as u64;
+        assert_eq!(verified_checksum(&bytes,&a).unwrap(),hash);
+        a.checksum_digest=Some(ring::digest::digest(&SHA256,&bytes).as_ref().iter().map(|b|format!("{b:02x}")).collect());
+        assert_eq!(verified_checksum(&bytes,&a).unwrap(),hash);
+        let mut altered=bytes.clone();altered[64]=b'\t';
+        assert_eq!(parse_checksum(&altered,&a).unwrap(),hash);
+        assert!(verified_checksum(&altered,&a).is_err());
+        a.checksum_digest=None;a.checksum_size+=1;
+        assert!(verified_checksum(&bytes,&a).is_err());
+    }
+    #[test]fn asset_redirects_cannot_switch_repository_or_api_endpoint(){
+        for url in ["https://github.com/other/project/releases/download/v1/x","https://api.github.com/repos/other/project/releases/latest","https://release-assets.githubusercontent.com/x#fragment","https://release-assets.githubusercontent.com:444/x","https://evil.invalid/x"]{
+            assert!(!asset_redirect_allowed(&Url::parse(url).unwrap()),"{url}");
+        }
+        for url in ["https://release-assets.githubusercontent.com/x?token=example","https://objects.githubusercontent.com/x"]{
+            assert!(asset_redirect_allowed(&Url::parse(url).unwrap()),"{url}");
+        }
     }
     #[test]fn checksum_filename_and_digest_agreement(){
         let mut a=asset();let hash="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
