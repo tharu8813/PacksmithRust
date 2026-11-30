@@ -80,7 +80,7 @@ try {
     $authenticode = Get-PacksmithSignature -Path $copy
     Assert-PacksmithSignature -Signature $authenticode
     Copy-Item -LiteralPath "Cargo.lock" -Destination (Join-Path $payload "Cargo.lock")
-    $notices = New-DependencyNotices -Packages $resolvedPackages -Payload $payload
+    $notices = New-DependencyNotices -Packages $resolvedPackages -Payload $payload -Supplement (Join-Path (Get-Location) "third_party/licenses")
     Test-DependencyNotices -Payload $payload
     $inventory = [ordered]@{
         schema_version = 1
