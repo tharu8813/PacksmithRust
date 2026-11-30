@@ -109,6 +109,43 @@ try {
     $manifest.dependency_inventory.count=2
     [void](Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash)
 
+    # Real ZIP fixtures exercise the production layout and bounded extraction.
+    function New-ArchiveFixture([string]$Zip,[string[]]$ExtraNames=@(),[string]$Omit="",[switch]$OversizedNotice,[switch]$LinkedNotice) {
+        $z=[IO.Compression.ZipFile]::Open($Zip,[IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $names=@("PacksmithStudio.exe","manifest.json","README.txt","Cargo.lock","dependency-inventory.json","third-party-index.json","THIRD-PARTY-NOTICES.txt","third-party/0001-001.txt")+@($ExtraNames)
+            foreach ($name in $names) {
+                if ($name -ceq $Omit) { continue }
+                $entry=$z.CreateEntry($name)
+                if ($LinkedNotice -and $name -ceq "third-party/0001-001.txt") { $entry.ExternalAttributes=([int]0xA000 -shl 16) }
+                $bytes=if ($OversizedNotice -and $name -ceq "third-party/0001-001.txt") { [byte[]]::new(1048577) } else { [Text.Encoding]::UTF8.GetBytes("fixture-$name") }
+                $s=$entry.Open()
+                try { $s.Write($bytes,0,$bytes.Length) } finally { $s.Dispose() }
+            }
+        } finally { $z.Dispose() }
+    }
+    $validZip=Join-Path $root "valid-layout.zip"
+    $validDest=Join-Path $root "valid-layout"
+    New-ArchiveFixture -Zip $validZip
+    $layout=Expand-PacksmithArchive -Path $validZip -Destination $validDest
+    if ($layout.file_count -ne 8 -or $layout.notice_file_count -ne 1 -or [IO.File]::ReadAllText((Join-Path $validDest "third-party/0001-001.txt")) -ne "fixture-third-party/0001-001.txt") { throw "Archive readback mismatch" }
+    Assert-Rejected { Expand-PacksmithArchive -Path $validZip -Destination $validDest }
+    $cases=@(
+        @{extra=@("../escape.txt")},@{extra=@("third-party/../escape.txt")},@{extra=@("C:/escape.txt")},
+        @{extra=@("third-party\..\escape.txt")},@{extra=@("README.txt")},@{extra=@("readme.txt")},
+        @{extra=@("third-party\0001-001.txt")},@{extra=@("unexpected.dll")},@{extra=@("third-party/0001-002.txt:stream")},
+        @{omit="manifest.json"},@{oversized=$true},@{linked=$true}
+    )
+    for ($i=0;$i -lt $cases.Count;$i++) {
+        $case=$cases[$i]
+        $badZip=Join-Path $root "bad-layout-$i.zip"
+        $badDest=Join-Path $root "bad-layout-$i"
+        New-ArchiveFixture -Zip $badZip -ExtraNames @($case.extra | Where-Object { $null -ne $_ }) -Omit ([string]$case.omit) -OversizedNotice:([bool]$case.oversized) -LinkedNotice:([bool]$case.linked)
+        Assert-Rejected { Expand-PacksmithArchive -Path $badZip -Destination $badDest }
+        if (Test-Path -LiteralPath $badDest) { throw "Invalid archive created extraction destination: $i" }
+    }
+    if (Test-Path -LiteralPath (Join-Path $root "escape.txt")) { throw "Archive escaped staging directory" }
+
     $reportPath = Join-Path $root "release-verification.json"
     Write-PacksmithVerificationReport -Path $reportPath -Report @{version="old";public_release_approved=$false}
     Assert-Rejected { Write-PacksmithVerificationReport -Path $reportPath -Report @{version="unexpected"} }

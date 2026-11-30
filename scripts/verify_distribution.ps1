@@ -30,7 +30,7 @@ $stage = Join-Path ([IO.Path]::GetTempPath()) ("packsmith-release-check-" + [Gui
 [void](New-Item -ItemType Directory -Path $stage)
 try {
     # Generated local archive only, not an arbitrary downloaded ZIP.
-    Expand-Archive -LiteralPath $zip -DestinationPath $stage
+    $archiveEvidence = Expand-PacksmithArchive -Path $zip -Destination $stage
     $manifest = Get-Content -LiteralPath (Join-Path $stage "manifest.json") -Raw | ConvertFrom-Json
     if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.architecture -ne "x64" -or $manifest.platform -ne "windows" -or $manifest.channel -ne "source-preview") { throw "Unexpected package manifest" }
     $innerExe = Join-Path $stage "PacksmithStudio.exe"
@@ -50,6 +50,7 @@ try {
         executable = @{sha256=$exeHash;authenticode=$exeSignature}
         portable_zip = @{sha256=$zipHash; manifest_sha256=(Get-FileHash -LiteralPath (Join-Path $stage "manifest.json") -Algorithm SHA256).Hash.ToLowerInvariant()}
         payload_inventory = $inventoryEvidence
+        archive_layout = $archiveEvidence
         installer = @{sha256=$setupHash;authenticode=$setupSignature}
         public_release_approved = $false
         uninstaller_signature_verified = $false

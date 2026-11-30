@@ -154,3 +154,86 @@ function Test-PacksmithPayloadInventory {
         packages_with_collection_warnings = $warnings
     }
 }
+
+# Only the known, locally generated portable package layout is accepted.
+# Inspect every entry before creating output files, then extract from the
+# same open archive using fixed validated paths and actual byte limits.
+function Get-PacksmithArchiveLayout {
+    param([Parameter(Mandatory)][IO.Compression.ZipArchive]$Archive)
+    $required = @("PacksmithStudio.exe","manifest.json","README.txt","Cargo.lock","dependency-inventory.json","third-party-index.json","THIRD-PARTY-NOTICES.txt")
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $files = [System.Collections.Generic.List[object]]::new()
+    $total = 0L
+    $noticeBytes = 0L
+    $noticeCount = 0
+    if ($Archive.Entries.Count -gt 8200) { throw "Portable archive entry limit" }
+    foreach ($entry in $Archive.Entries) {
+        # Windows tools can use either separator; normalize before checking
+        # the exact allowlist and case-insensitive uniqueness.
+        $name = $entry.FullName.Replace('\','/')
+        if (-not $seen.Add($name)) { throw "Duplicate portable archive path: $name" }
+        $unixType = ($entry.ExternalAttributes -shr 16) -band 0xF000
+        $dos = $entry.ExternalAttributes -band 0xFFFF
+        if ($dos -band 0x400) { throw "Linked portable archive entry: $name" }
+        if ($name -ceq "third-party/") {
+            if ($entry.Length -ne 0 -or $unixType -notin @(0,0x4000)) { throw "Invalid notice directory entry" }
+            continue
+        }
+        if ($unixType -notin @(0,0x8000) -or ($dos -band 0x10)) { throw "Non-regular portable archive entry: $name" }
+        $notice = $name -cmatch '\Athird-party/[0-9]{4}-[0-9]{3}\.txt\z'
+        if (-not ($required -ccontains $name) -and -not $notice) { throw "Unexpected portable archive path: $name" }
+        $limit = if ($name -ceq "PacksmithStudio.exe") { 256MB } elseif ($notice) { 1MB } else { 32MB }
+        if ($entry.Length -le 0 -or $entry.Length -gt $limit) { throw "Portable archive file size limit: $name" }
+        $total += $entry.Length
+        if ($total -gt 512MB) { throw "Portable archive total size limit" }
+        if ($notice) {
+            $noticeCount++
+            $noticeBytes += $entry.Length
+            if ($noticeCount -gt 8192 -or $noticeBytes -gt 64MB) { throw "Portable notice archive limit" }
+        }
+        $files.Add(@{name=$name;entry=$entry;length=$entry.Length})
+    }
+    foreach ($name in $required) {
+        if (-not $seen.Contains($name)) { throw "Missing portable archive entry: $name" }
+    }
+    [ordered]@{files=$files;file_count=$files.Count;uncompressed_bytes=$total;notice_file_count=$noticeCount}
+}
+function Expand-PacksmithArchive {
+    param([Parameter(Mandatory)][string]$Path,[Parameter(Mandatory)][string]$Destination)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -le 0 -or $item.Length -gt 512MB) { throw "Invalid portable archive file" }
+    $stream = [IO.File]::Open($item.FullName,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try {
+        $archive = [IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Read,$true)
+        try {
+            $layout = Get-PacksmithArchiveLayout -Archive $archive
+            $dest = [IO.Path]::GetFullPath($Destination)
+            $existing = Get-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            if ($null -ne $existing) {
+                if (-not $existing.PSIsContainer -or ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint) -or @(Get-ChildItem -LiteralPath $dest -Force).Count -ne 0) { throw "Archive destination must be an empty regular directory" }
+            } else {
+                [void][IO.Directory]::CreateDirectory($dest)
+            }
+            [void][IO.Directory]::CreateDirectory((Join-Path $dest "third-party"))
+            $buffer = [byte[]]::new(65536)
+            foreach ($file in $layout.files) {
+                $outputPath = Join-Path $dest $file.name
+                $inputStream = $file.entry.Open()
+                try {
+                    $outputStream = [IO.File]::Open($outputPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                    try {
+                        $remaining = [long]$file.length
+                        while ($remaining -gt 0) {
+                            $n = $inputStream.Read($buffer,0,[int][Math]::Min([long]$buffer.Length,$remaining))
+                            if ($n -le 0) { throw "Truncated portable archive entry: $($file.name)" }
+                            $outputStream.Write($buffer,0,$n)
+                            $remaining -= $n
+                        }
+                        if ($inputStream.ReadByte() -ne -1) { throw "Portable archive entry exceeds declared size: $($file.name)" }
+                    } finally { $outputStream.Dispose() }
+                } finally { $inputStream.Dispose() }
+            }
+            [ordered]@{file_count=$layout.file_count;uncompressed_bytes=$layout.uncompressed_bytes;notice_file_count=$layout.notice_file_count}
+        } finally { $archive.Dispose() }
+    } finally { $stream.Dispose() }
+}

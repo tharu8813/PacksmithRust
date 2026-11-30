@@ -142,7 +142,7 @@ See the repository README and docs/ROADMAP.md for verification status.
     Compress-Archive -Path (Join-Path $payload "*") -DestinationPath $zip
     # Verify archive entries and actual extracted executable bytes before copying.
     $check = Join-Path $stage "check"
-    Expand-Archive -LiteralPath $zip -DestinationPath $check
+    [void](Expand-PacksmithArchive -Path $zip -Destination $check)
     $extracted = Join-Path $check "PacksmithStudio.exe"
     if ((Get-FileHash -LiteralPath $extracted -Algorithm SHA256).Hash.ToLowerInvariant() -ne $manifest.executable.sha256) {
         throw "ZIP executable readback mismatch"
