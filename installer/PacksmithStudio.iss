@@ -47,7 +47,7 @@ function GetFileAttributesW(lpFileName: String): LongWord;
   external 'GetFileAttributesW@kernel32.dll stdcall';
 
 { Inno Setup 6.x is a 32-bit process. OPEN_EXISTING never creates/truncates
-  a file. A write-access probe refuses a running or locked executable. }
+  a file. Write/delete-access probes refuse locked managed payload files. }
 function OpenExistingForWrite(lpFileName: String; dwDesiredAccess, dwShareMode,
   lpSecurityAttributes, dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile: LongWord): LongWord;
   external 'CreateFileW@kernel32.dll stdcall';
@@ -72,24 +72,92 @@ begin
   end;
 end;
 
-function CheckExecutableWritable(Dir: String): String;
+{ Probe only managed paths, not arbitrary user-owned files. Missing files
+  are allowed for repair. Handles are released immediately: this is a
+  preflight, not a transaction or guarantee against a later lock. }
+function CheckInstalledFile(Name: String): String;
 var
-  Name: String;
-  Handle: LongWord;
+  Handle, Attr: LongWord;
 begin
   Result := '';
-  Name := AddBackslash(Dir) + 'PacksmithStudio.exe';
   if HasReparseAncestor(Name) then begin
-    Result := 'The installed executable or its directory is linked. Installation stopped.';
+    Result := 'Linked installation payload path: ' + Name;
     Exit;
   end;
-  if not FileExists(Name) then Exit;
-  Handle := OpenExistingForWrite(Name, $40000000, 7, 0, 3, $80, 0);
+  Attr := GetFileAttributesW(Name);
+  if Attr = $FFFFFFFF then Exit;
+  if (Attr and $10) <> 0 then begin
+    Result := 'A directory occupies an installation file path: ' + Name;
+    Exit;
+  end;
+  { GENERIC_WRITE or DELETE; share read, write and delete; OPEN_EXISTING. }
+  Handle := OpenExistingForWrite(Name, $40010000, 7, 0, 3, $80, 0);
   if Handle = $FFFFFFFF then begin
-    Result := 'Close Packsmith Studio and any program locking its executable, then retry installation.';
+    Result := 'Close Packsmith Studio and any program locking this installation file, then retry: ' + Name;
     Exit;
   end;
   CloseFileHandle(Handle);
+end;
+
+function IsManagedNoticeName(Name: String): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if Length(Name) <> 12 then Exit;
+  if (Name[5] <> '-') or (CompareText(Copy(Name, 9, 4), '.txt') <> 0) then Exit;
+  for I := 1 to 8 do
+    if (I <> 5) and ((Name[I] < '0') or (Name[I] > '9')) then Exit;
+  Result := True;
+end;
+
+function CheckPayloadWritable(Dir: String): String;
+var
+  Prefix, NoticeDir: String;
+  Attr: LongWord;
+  FindRec: TFindRec;
+begin
+  Prefix := AddBackslash(Dir);
+  Result := CheckInstalledFile(Prefix + 'PacksmithStudio.exe');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'manifest.json');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'README.txt');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'Cargo.lock');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'dependency-inventory.json');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'third-party-index.json');
+  if Result <> '' then Exit;
+  Result := CheckInstalledFile(Prefix + 'THIRD-PARTY-NOTICES.txt');
+  if Result <> '' then Exit;
+
+  NoticeDir := Prefix + 'third-party';
+  if HasReparseAncestor(NoticeDir) then begin
+    Result := 'Linked installation notice directory: ' + NoticeDir;
+    Exit;
+  end;
+  Attr := GetFileAttributesW(NoticeDir);
+  if Attr = $FFFFFFFF then Exit;
+  if (Attr and $10) = 0 then begin
+    Result := 'A file occupies the installation notice directory: ' + NoticeDir;
+    Exit;
+  end;
+  { Include existing canonical notice paths, even if a newer package
+    does not contain that particular notice. Unrelated names are ignored. }
+  if FindFirst(AddBackslash(NoticeDir) + '*', FindRec) then begin
+    try
+      repeat
+        if IsManagedNoticeName(FindRec.Name) then begin
+          Result := CheckInstalledFile(AddBackslash(NoticeDir) + FindRec.Name);
+          if Result <> '' then Exit;
+        end;
+      until not FindNext(FindRec);
+    finally
+      FindClose(FindRec);
+    end;
+  end;
 end;
 
 function IsEmptyDirectory(Dir: String): Boolean;
@@ -239,7 +307,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := ValidateDestination;
-  if Result = '' then Result := CheckExecutableWritable(WizardDirValue);
+  if Result = '' then Result := CheckPayloadWritable(WizardDirValue);
 end;
 
 procedure RegisterPreviousData(PreviousDataKey: Integer);
