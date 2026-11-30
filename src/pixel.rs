@@ -500,4 +500,86 @@ mod tests{
         let mut p=Pixel::new(solid([1,2,3,255]));p.snapshot();let mut l=Layer::new("hidden".into(),solid([9,9,9,255]));l.visible=false;p.stack.layers.push(l);p.changed();
         assert_eq!(p.image.get_pixel(0,0).0,[1,2,3,255]);assert!(p.layer_dirty());
     }
+
+    #[test]
+    fn repeated_layered_save_reopen_and_snapshot_release(){
+        use std::sync::atomic::AtomicBool;
+        let t=tempfile::tempdir().unwrap();
+        let cache=t.path().join("cache");
+        let project=crate::core::Project::create(t.path().join("project"),"Layer lifecycle".into(),
+            crate::core::Vanilla::open(&cache,"1.20.1").unwrap(),(15,0)).unwrap();
+        let name="assets/test/textures/block/layered.png";
+        let initial=Pixel::new(RgbaImage::from_pixel(32,32,Rgba([1,2,3,255])));
+        let mut out=std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(initial.image.clone()).write_to(&mut out,image::ImageFormat::Png).unwrap();
+        project.save(name,&out.into_inner()).unwrap();
+        let cancel=AtomicBool::new(false);
+        for cycle in 1..=8u8{
+            let bytes=project.read(name,&cancel).unwrap();
+            let mut doc=crate::Doc::new(name.into(),bytes.clone()).unwrap();
+            let crate::Content::Pixel(pixel)=&mut doc.content else{panic!("Expected PNG");};
+            assert_eq!(pixel.restore_layers(&project,name,&bytes).unwrap(),cycle>1);
+            if cycle==1{
+                pixel.snapshot();
+                let mut hidden=Layer::new("숨김 레이어".into(),RgbaImage::new(32,32));
+                hidden.visible=false;hidden.opacity=127;
+                pixel.stack.layers.push(hidden);
+                pixel.changed();
+            }else{
+                let hidden=&pixel.stack.layers[1];
+                assert_eq!(hidden.name,format!("숨김 {0}",cycle-1));
+                assert!(!hidden.visible&&hidden.locked&&hidden.opacity==127);
+                assert_eq!(hidden.pixels.get_pixel(1,1).0,[cycle-1,2,3,128]);
+            }
+            pixel.stack.active=0;
+            let mut observed=Vec::new();
+            for stroke in 1..=8u8{
+                observed.push(Arc::downgrade(&pixel.stack.layers[0].pixels));
+                pixel.snapshot();
+                pixel.color=[cycle,stroke,5,255];
+                let region=pixel.mark(4,4).unwrap();
+                pixel.changed_region(region);
+                assert_eq!(pixel.image,pixel.stack.composite());
+                assert!(pixel.undo.len()<=HISTORY_STEPS);
+                assert!(pixel.undo.iter().map(Stack::bytes).sum::<usize>()<=HISTORY_BYTES);
+            }
+            assert!(pixel.restore(false));assert!(pixel.restore(true));
+            assert_eq!(pixel.image.get_pixel(4,4).0,[cycle,8,5,255]);
+            assert!(crate::persist_document(&project,&mut doc).unwrap());
+            assert!(!doc.dirty());
+            let saved=doc.saved.clone();
+
+            // A hidden-layer-only mutation must be saved even though the
+            // exported PNG is byte-identical to the previous save.
+            let crate::Content::Pixel(pixel)=&mut doc.content else{unreachable!()};
+            observed.push(Arc::downgrade(&pixel.stack.layers[1].pixels));
+            pixel.snapshot();
+            let hidden=&mut pixel.stack.layers[1];
+            hidden.name=format!("숨김 {cycle}");
+            hidden.locked=true;
+            Arc::make_mut(&mut hidden.pixels).put_pixel(1,1,Rgba([cycle,2,3,128]));
+            pixel.changed();
+            assert_eq!(doc.encode().unwrap(),saved);
+            assert!(doc.dirty());
+            assert!(crate::persist_document(&project,&mut doc).unwrap());
+            assert!(!doc.dirty());
+            assert_eq!(project.read(name,&cancel).unwrap(),saved);
+            assert!(!crate::persist_document(&project,&mut doc).unwrap());
+            let crate::Content::Pixel(pixel)=&doc.content else{unreachable!()};
+            for stack in std::iter::once(&pixel.stack).chain(pixel.undo.iter()).chain(pixel.redo.iter()){
+                observed.extend(stack.layers.iter().map(|layer|Arc::downgrade(&layer.pixels)));
+            }
+            drop(doc);
+            assert!(observed.iter().all(|weak|weak.upgrade().is_none()),"Layer buffer retained after document drop in cycle {cycle}");
+            let reopened=crate::core::Project::open(project.dir.clone(),&cache).unwrap();
+            let mut fresh=crate::Doc::new(name.into(),reopened.read(name,&cancel).unwrap()).unwrap();
+            let crate::Content::Pixel(pixel)=&mut fresh.content else{unreachable!()};
+            assert!(pixel.restore_layers(&reopened,name,&saved).unwrap());
+            assert_eq!(pixel.stack.layers[1].name,format!("숨김 {cycle}"));
+            assert_eq!(pixel.stack.layers[1].pixels.get_pixel(1,1).0,[cycle,2,3,128]);
+            assert!(pixel.undo.is_empty()&&pixel.redo.is_empty());
+            assert_eq!(pixel.image.get_pixel(4,4).0,[cycle,8,5,255]);
+            assert!(!fresh.dirty());
+        }
+    }
 }
