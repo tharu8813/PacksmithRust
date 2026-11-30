@@ -30,6 +30,18 @@ Exact head `46b241a95560f468b626c31b07b83cbf651e8999`, Windows x64 Release, [CI 
 
 These are the original #184 measurements, not results of the bulk-comparison follow-up. The three original workloads remain comparable; two additional workloads directly compare the prior per-float cache implementation against the new bulk implementation in the same run, including alternating modified input. Actual GL uploads and complete frame times are not measured. New CI pending.
 
+## Bulk vertex comparison follow-up
+
+PR #185 exact head `c28fdd3e555c816d65531edf5df8111caabed086`, [CI #968](https://github.com/tharu8813/PacksmithRust/actions/runs/46382280453), Windows x64 Release. All 556 offline tests, four explicit diagnostics and five workload records passed. Per-iteration medians:
+
+| CPU operation | Reference | Optimized |
+|---|---:|---:|
+| Previous cache vs bulk unchanged compare | 0.232087 ms | 0.159547 ms |
+| Previous cache vs bulk alternating changed copy | 0.387553 ms | 0.155660 ms |
+| Original serialization vs bulk unchanged cache | 0.987350 ms | 0.157800 ms |
+
+These are paired microbenchmarks, not end-to-end GPU performance.
+
 ## Physical acceptance remains open
 
 Record exact commit, release build, GPU/driver, OS/DPI, workload and repeatable baseline. Measure catalog first search and scrolling, 2048/4096 brush edits, model orbit and static PBR, working set and CPU/GPU use, preview switching, and editor idle behavior. Use real projects and actual Minecraft clients. The existing idle repaint test is separate; microbenchmarks do not prove end-to-end latency or memory improvements. Follow-up timing values are not claimed before its CI completes.
