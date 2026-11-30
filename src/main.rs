@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows,not(debug_assertions)),windows_subsystem="windows")]
 mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mod references;mod model_resolver;mod mesh;mod viewport;mod live_preview;mod depth_preview;mod picking;mod element_edit;mod uv_edit;mod face_edit;mod texture_browser;mod blockstate;mod state_preview;mod variants_edit;mod multipart_edit;mod state_live;mod item_definition;mod generated_item;mod display_edit;mod item_edit;mod item_preview;mod item_live;mod item_tint;mod animation;mod animated_texture;mod animation_edit;mod sound_preview;mod sound_events;mod sound_event_preview;mod hud_preview;mod container_preview;mod gui_scaling;mod gui_workspace;mod gui_live;mod gui_texture_pool;mod gui_compat;mod version_compare;mod atlas_migration;mod json_migration;mod item_schema_migration;mod pack_format_migration;mod migration_preflight;mod migration_sound_audit;mod migration_shader_audit;mod migration_output_diff;mod migration_game_test;mod brand_icon;mod user_settings;mod diagnostics;mod update_check;mod ui_kit;mod shell;
+#[cfg(test)] mod perf_bench;
 #[cfg(test)] mod project_integration;
 #[cfg(test)] mod mojang_live_integration;
 mod native_smoke;mod native_editor_smoke;mod native_input_smoke;

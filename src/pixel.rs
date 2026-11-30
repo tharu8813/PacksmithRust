@@ -419,6 +419,23 @@ mod tests{
         let expected=s.composite();s.layers[0].locked=true;assert!(!s.merge_down());s.layers[0].locked=false;
         assert!(s.merge_down());assert_eq!(s.layers.len(),1);assert_eq!(s.composite(),expected);
     }
+    #[test]
+    #[ignore = "diagnostic benchmark; run explicitly in release mode"]
+    fn perf_benchmark_pixel_region(){
+        use std::hint::black_box;
+        let mut stack=Stack::new(RgbaImage::from_pixel(2048,2048,Rgba([23,91,113,255])));
+        let mut top=Layer::new("top".into(),RgbaImage::from_pixel(2048,2048,Rgba([9,81,231,127])));
+        top.opacity=173;stack.layers.push(top);
+        let mut cached=stack.composite();
+        let region=DirtyRect{x:100,y:200,w:16,h:16};
+        for y in region.y..region.y+region.h{for x in region.x..region.x+region.w{stack.active_mut().put_pixel(x,y,Rgba([8,12,201,178]));}}
+        compose_region(&stack.layers,&mut cached,region);
+        assert_eq!(cached,stack.composite());
+        crate::perf_bench::compare("pixel_2048_two_layers_16x16_region",4,
+            ||{black_box(stack.composite());},
+            ||{compose_region(black_box(&stack.layers),black_box(&mut cached),region);black_box(cached.as_raw());});
+        assert_eq!(cached,stack.composite());
+    }
     #[test]fn region_composition_matches_full_including_hidden_rgb_and_opacity(){
         let mut s=Stack::new(RgbaImage::from_fn(12,8,|x,y|Rgba([x as u8,y as u8,77,0])));
         let mut top=Layer::new("top".into(),RgbaImage::from_fn(12,8,|x,y|Rgba([70,x as u8,y as u8,((x+y)*11)as u8])));
