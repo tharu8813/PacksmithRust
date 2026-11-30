@@ -713,7 +713,7 @@ pub(crate) fn export_combined(p:&crate::core::Project,target_version:&str,reques
         let mut bytes=Vec::new();file.take(limit as u64+1).read_to_end(&mut bytes)?;
         if bytes.len()>limit{bail!("Target sound document read limit");}Ok(bytes)
     })?;
-    shader.finish(&pack_paths,&known,cancel,|name,limit|{
+    shader.finish(&pack_paths,&known,&vanilla.ready.files,cancel,|name,limit|{
         let path=vanilla.local(name).context("Offline target shader unavailable")?;
         let file=std::fs::File::open(path)?;let meta=file.metadata()?;
         if !meta.is_file()||meta.len()>limit as u64{bail!("Target shader file limit");}
