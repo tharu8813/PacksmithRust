@@ -13,7 +13,7 @@ const EDITED:&str="Saved by native workflow";
 const MODEL:&str="assets/smoke/models/block/native_preview.json";
 const TEXTURE:&str="assets/smoke/textures/block/native_preview.png";
 const OTHER_ONLY:&str="assets/smoke/lang/other_project.json";
-pub(crate) const STEPS:u32=25;
+pub(crate) const STEPS:u32=37;
 fn write_model_fixture(p:&Project,other:bool)->Result<()>{
     let width=if other{8}else{16};
     let model=json!({"textures":{"all":"smoke:block/native_preview"},
@@ -220,6 +220,33 @@ impl Workflow{
                 ensure!(app.docs.len()==1&&app.active==Some(0)&&!app.any_dirty(),"Original clean language tab not restored");
                 let doc=&app.docs[0];
                 ensure!(doc.name==LANG&&matches!(&doc.content,Content::Json{value,..} if value["block.smoke.test"]==json!(EDITED)),"Original saved content changed");
+            }
+            25=>app.open_resource(MODEL.into(),ctx),
+            26|29|32=>{
+                retired(app)?;
+                ensure!(!app.live.is_running()&&app.docs.len()==2&&app.active==Some(1)
+                    &&app.docs[1].name==MODEL&&!app.any_dirty(),"Repeated model fixture not ready");
+                app.request_preview(MODEL.into());
+            }
+            27|30|33=>{
+                if !preview_drawn(app,1.)?{return Ok(());}
+                ensure!(app.preview.gpu_allocated(),"Draw did not allocate native renderer");
+                // Alternate between actual draw and a fully retired window.
+                app.preview.open=false;
+            }
+            28|31|34=>{
+                retired(app)?;
+                ensure!(!app.live.is_running()&&app.docs.len()==2&&app.active==Some(1)
+                    &&!app.any_dirty(),"Repeated preview retirement changed document");
+            }
+            35=>app.request_close(1),
+            36=>{
+                retired(app)?;
+                ensure!(app.docs.len()==1&&app.active==Some(0)&&!app.any_dirty()
+                    &&app.confirm_close.is_none(),"Final model tab close failed");
+                let doc=&app.docs[0];
+                ensure!(doc.name==LANG&&matches!(&doc.content,Content::Json{value,..}
+                    if value["block.smoke.test"]==json!(EDITED)),"Repeated preview changed saved language");
             }
             _=>unreachable!(),
         }
