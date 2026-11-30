@@ -6,6 +6,16 @@ use std::{collections::BTreeMap,sync::{Arc,atomic::{AtomicBool,Ordering},mpsc},t
 const DEBOUNCE:Duration=Duration::from_millis(350);
 const MAX_MODELS:usize=64;
 const MAX_MODEL_BYTES:usize=16*1024*1024;
+const MAX_ROOT_BYTES:usize=2*1024*1024;
+// Only the visible document may start a new preview. A cancelled worker
+// occupies the shared slot until its result is drained; cancellation alone
+// does not imply that its allocations have been released.
+pub(crate) fn can_start(active:Option<&str>,source:Option<&str>,open:bool,any_running:bool)->bool{
+    open&&!any_running&&active.is_some()&&active==source
+}
+pub(crate) fn root_allowed(value:&Value)->bool{
+    serde_json::to_vec(value).is_ok_and(|b|b.len()<=MAX_ROOT_BYTES)
+}
 const MAX_TEXTURES:usize=64;
 const MAX_TEXTURE_BYTES:usize=64*1024*1024;
 #[derive(Default)]
@@ -54,11 +64,13 @@ impl Live{
         self.generation=self.generation.wrapping_add(1);self.root=None;self.due=None;self.error=None;
         if let Some(r)=&self.running{r.cancel.store(true,Ordering::Relaxed);}
     }
+    pub fn fail(&mut self,error:String){self.due=None;self.error=Some(error);}
     pub fn status(&self)->Option<&str>{
         if let Some(e)=&self.error{return Some(e);}
         if self.due.is_some()||self.running.is_some(){return Some("미리보기 갱신 중 · 이전 화면일 수 있음");}
         None
     }
+    pub fn is_running(&self)->bool{self.running.is_some()}
     pub fn ready(&self,ctx:&egui::Context)->bool{
         if self.running.is_some(){return false;}
         if let Some(due)=self.due{
@@ -77,6 +89,7 @@ impl Live{
         let ctx=ctx.clone();
         std::thread::spawn(move||{
             let result=(||->anyhow::Result<Output>{
+                if flag.load(Ordering::Relaxed){anyhow::bail!("Cancelled");}
                 let model=model_resolver::resolve_with_overlays(&project,&root,&value,&inputs.models,&flag)?;
                 let mesh=crate::generated_item::bake_preview(&project,&root,&model,&mut inputs.textures,&flag)?;
                 let mut prepared=viewport::prepare_animated(&project,&mesh,&inputs.textures,&inputs.models,&flag)?;
@@ -116,6 +129,32 @@ mod tests{
         let mut live=Live::default();live.select("a".into());
         let (tx,rx)=mpsc::channel();live.running=Some(Running{generation:live.generation,cancel:Arc::new(AtomicBool::new(false)),rx});
         tx.send(Err("current".into())).unwrap();assert!(matches!(live.poll(),Some(Err(s)) if s=="current"));
+    }
+    #[test]fn only_visible_preview_can_acquire_shared_slot(){
+        for source in ["model","blockstate","item"]{
+            assert!(can_start(Some(source),Some(source),true,false));
+            assert!(!can_start(Some(source),Some(source),true,true));
+            assert!(!can_start(Some(source),Some(source),false,false));
+            assert!(!can_start(Some("other"),Some(source),true,false));
+            assert!(!can_start(None,Some(source),true,false));
+        }
+        assert!(!can_start(None,None,true,false));
+    }
+    #[test]fn cancelled_worker_keeps_slot_until_drained(){
+        let mut live=Live::default();live.select("model".into());
+        let(tx,rx)=mpsc::channel();let cancel=Arc::new(AtomicBool::new(false));
+        live.running=Some(Running{generation:live.generation,cancel:cancel.clone(),rx});
+        live.clear();assert!(cancel.load(Ordering::Relaxed));assert!(live.is_running());
+        assert!(!can_start(Some("item"),Some("item"),true,live.is_running()));
+        tx.send(Err("cancelled".into())).unwrap();
+        assert!(live.poll().is_none());assert!(!live.is_running());
+        assert!(can_start(Some("item"),Some("item"),true,live.is_running()));
+    }
+    #[test]fn root_size_limit_counts_serialized_bytes(){
+        assert!(root_allowed(&serde_json::json!({"parent":"block/cube"})));
+        assert!(root_allowed(&Value::String("x".repeat(MAX_ROOT_BYTES-2))));
+        assert!(!root_allowed(&Value::String("x".repeat(MAX_ROOT_BYTES-1))));
+        assert!(!root_allowed(&Value::String("돌".repeat(MAX_ROOT_BYTES/3))));
     }
     #[test]fn snapshot_budgets_are_enforced(){
         let mut inputs=Inputs::default();

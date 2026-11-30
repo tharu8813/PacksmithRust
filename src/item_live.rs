@@ -36,6 +36,7 @@ impl Live{
         if self.due.is_some()||self.running.is_some(){return Some("미리보기 자동 갱신 중");}
         None
     }
+    pub fn is_running(&self)->bool{self.running.is_some()}
     pub fn ready(&self,ctx:&egui::Context)->bool{
         if self.running.is_some(){return false;}
         if let Some(due)=self.due{
