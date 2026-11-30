@@ -4,6 +4,7 @@ mod core;mod catalog;mod forms;mod shader;mod pixel;mod thumbnails;mod groups;mo
 #[cfg(test)] mod project_integration;
 #[cfg(test)] mod mojang_live_integration;
 mod native_smoke;mod native_editor_smoke;mod native_input_smoke;
+mod json_history;
 use anyhow::{Result,Context,bail};
 use eframe::egui::{self,Color32,RichText,TextureHandle};
 use crate::{core::{Project,Vanilla,Version},catalog::{Category,Entry}};
@@ -600,7 +601,7 @@ let (earlier,tail)=self.docs.split_at_mut(i);
 let (doc,later)=tail.split_first_mut().unwrap();
 let source_image=n.strip_suffix(".png.mcmeta").and_then(|_|n.strip_suffix(".mcmeta")).and_then(|name|earlier.iter().chain(later.iter()).find(|d|d.name==name)).and_then(|d|match &d.content{Content::Pixel(pixel)=>Some(&pixel.image),_=>None});
 match &mut doc.content{
-Content::Json{value,undo,redo}=>{ui_kit::toolbar_frame().show(ui,|ui|{ui.horizontal_wrapped(|ui|{ui.label(RichText::new("✏  속성 편집기").strong().color(ACCENT));ui_kit::divider(ui);if ui.add_enabled(!undo.is_empty(),Action::ghost("실행 취소").icon("⟲").small()).clicked(){if let Some(v)=undo.pop(){redo.push(std::mem::replace(value,v));changed=true;}}if ui.add_enabled(!redo.is_empty(),Action::ghost("다시 실행").icon("⟳").small()).clicked(){if let Some(v)=redo.pop(){undo.push(std::mem::replace(value,v));changed=true;}}});});if changed&&sound_events::supported(&n){self.event_player.stop();}let before=value.clone();egui::ScrollArea::vertical().id_salt((&n,"form")).show(ui,|ui|{ui.push_id(&n,|ui|{if blockstate::supported(&n){if value.get("multipart").is_none(){variants_edit::show(ui,&n,value,&self.entries);}if value.get("variants").is_none(){multipart_edit::show(ui,&p.dir,&n,value,&self.entries);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if sound_events::supported(&n){let mut event_selection=None;sound_events::show(ui,&n,value,&self.entries,&mut go,&mut event_selection);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});if let Some(key)=event_selection{self.event_player.show(ui,p,&n,&key,value);}else{self.event_player.stop();}}else if n.ends_with(".png.mcmeta"){if gui_scaling::supported(&n){self.gui_scaling.show(ui,&n,value,source_image);}if !gui_scaling::supported(&n)||value.get("animation").is_some(){self.timeline.show(ui,p,&n,value,source_image);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if item_definition::supported(&n){item_edit::show(ui,&p.dir,&n,value,&self.entries);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else{if model_resolver::supported(&n){let resolved=self.resolved_model.as_ref().filter(|(name,_,_)|name==&n&&self.live.status().is_none()).map(|(_,r,_)|r);display_edit::show(ui,&p.dir,&n,value,resolved);}forms::edit(ui,value,&self.refs,0);}});});if *value!=before{if sound_events::supported(&n){self.event_player.stop();}changed=true;undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();}},
+Content::Json{value,undo,redo}=>{ui_kit::toolbar_frame().show(ui,|ui|{ui.horizontal_wrapped(|ui|{ui.label(RichText::new("✏  속성 편집기").strong().color(ACCENT));ui_kit::divider(ui);if ui.add_enabled(!undo.is_empty(),Action::ghost("실행 취소").icon("⟲").small()).clicked(){if let Some(v)=undo.pop(){json_history::push(redo,std::mem::replace(value,v));changed=true;}}if ui.add_enabled(!redo.is_empty(),Action::ghost("다시 실행").icon("⟳").small()).clicked(){if let Some(v)=redo.pop(){json_history::push(undo,std::mem::replace(value,v));changed=true;}}});});if changed&&sound_events::supported(&n){self.event_player.stop();}let before=value.clone();egui::ScrollArea::vertical().id_salt((&n,"form")).show(ui,|ui|{ui.push_id(&n,|ui|{if blockstate::supported(&n){if value.get("multipart").is_none(){variants_edit::show(ui,&n,value,&self.entries);}if value.get("variants").is_none(){multipart_edit::show(ui,&p.dir,&n,value,&self.entries);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if sound_events::supported(&n){let mut event_selection=None;sound_events::show(ui,&n,value,&self.entries,&mut go,&mut event_selection);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});if let Some(key)=event_selection{self.event_player.show(ui,p,&n,&key,value);}else{self.event_player.stop();}}else if n.ends_with(".png.mcmeta"){if gui_scaling::supported(&n){self.gui_scaling.show(ui,&n,value,source_image);}if !gui_scaling::supported(&n)||value.get("animation").is_some(){self.timeline.show(ui,p,&n,value,source_image);}ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else if item_definition::supported(&n){item_edit::show(ui,&p.dir,&n,value,&self.entries);ui_kit::section(ui,"all_json","{ }","전체 JSON 속성",false,|ui|{forms::edit(ui,value,&self.refs,0);});}else{if model_resolver::supported(&n){let resolved=self.resolved_model.as_ref().filter(|(name,_,_)|name==&n&&self.live.status().is_none()).map(|(_,r,_)|r);display_edit::show(ui,&p.dir,&n,value,resolved);}forms::edit(ui,value,&self.refs,0);}});});if *value!=before{if sound_events::supported(&n){self.event_player.stop();}changed=true;json_history::push(undo,before);redo.clear();}},
 Content::Pixel(pixel)=>{
     let meta_name=format!("{n}.mcmeta");
     let companion=earlier.iter().chain(later.iter()).find(|d|d.name==meta_name);
@@ -730,7 +731,7 @@ if let Some((name,resolved,baked))=self.resolved_model.as_ref().filter(|(n,_,_)|
                 },
             };
             if changed{
-                undo.push(before);if undo.len()>32{undo.remove(0);}redo.clear();
+                json_history::push(undo,before);redo.clear();
                 self.reference_graph=None;self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();self.status="모델 요소 수정 완료 · Ctrl+S로 저장".into();
                 ctx.request_repaint();
             }
@@ -745,8 +746,8 @@ if let Some((name,resolved,baked))=self.resolved_model.as_ref().filter(|(n,_,_)|
             if action==viewport::DocumentAction::Save{return self.save(i);}
             let Content::Json{value,undo,redo}=&mut self.docs[i].content else{anyhow::bail!("Not a model document");};
             let changed=match action{
-                viewport::DocumentAction::Undo=>if let Some(old)=undo.pop(){redo.push(std::mem::replace(value,old));true}else{false},
-                viewport::DocumentAction::Redo=>if let Some(next)=redo.pop(){undo.push(std::mem::replace(value,next));true}else{false},
+                viewport::DocumentAction::Undo=>if let Some(old)=undo.pop(){json_history::push(redo,std::mem::replace(value,old));true}else{false},
+                viewport::DocumentAction::Redo=>if let Some(next)=redo.pop(){json_history::push(undo,std::mem::replace(value,next));true}else{false},
                 viewport::DocumentAction::Save=>false,
             };
             if changed{

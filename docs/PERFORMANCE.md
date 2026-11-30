@@ -45,3 +45,7 @@ These are paired microbenchmarks, not end-to-end GPU performance.
 ## Physical acceptance remains open
 
 Record exact commit, release build, GPU/driver, OS/DPI, workload and repeatable baseline. Measure catalog first search and scrolling, 2048/4096 brush edits, model orbit and static PBR, working set and CPU/GPU use, preview switching, and editor idle behavior. Use real projects and actual Minecraft clients. The existing idle repaint test is separate; microbenchmarks do not prove end-to-end latency or memory improvements. Follow-up timing values are not claimed before its CI completes.
+
+## Retained edit-history budgets
+
+Ordinary JSON and 3D model document edits share the same history push helper: at most 32 snapshots and 32 MiB of compact serialized JSON per undo or redo direction per document. A counting writer stops at the remaining limit without allocating a serialized output buffer. Retain only a contiguous newest suffix; an oversized incoming snapshot clears the destination history rather than jumping over a missing edit. This deliberately limits undo depth for very large documents. It does not bound total document memory, parsed tree overhead, the temporary before-edit clone, or process RSS. Pixel history retains the existing 32-step/128 MiB logical budget per direction. New deterministic tests exercise 1,000 JSON edits and 80 pixel strokes with undo/redo; not a multi-hour physical soak test. CI pending.

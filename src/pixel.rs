@@ -464,6 +464,32 @@ mod tests{
         assert!(p.restore(true));assert_eq!(p.image,p.stack.composite());
         assert!(p.refresh);assert!(p.dirty_upload.is_none());
     }
+    #[test]fn repeated_pixel_strokes_trim_history_and_restore_recent_bytes(){
+        let mut p=Pixel::new(RgbaImage::from_pixel(512,512,Rgba([0,0,0,255])));
+        p.refresh=false;
+        let mut expected=Vec::new();
+        for i in 1..=80u8{
+            expected.push(p.image.get_pixel(10,10).0);
+            p.snapshot();p.color=[i,20,30,255];
+            let region=p.mark(10,10).unwrap();p.changed_region(region);
+            assert_eq!(p.image.get_pixel(10,10).0,p.color);
+            assert!(p.undo.len()<=HISTORY_STEPS);
+            assert!(p.undo.iter().map(Stack::bytes).sum::<usize>()<=HISTORY_BYTES);
+            assert!(p.redo.is_empty());
+        }
+        assert_eq!(p.undo.len(),HISTORY_STEPS);
+        assert_eq!(p.image,p.stack.composite());
+        for old in expected.iter().rev().take(HISTORY_STEPS){
+            assert!(p.restore(false));assert_eq!(p.image.get_pixel(10,10).0,*old);
+            assert!(p.redo.len()<=HISTORY_STEPS&&p.redo.iter().map(Stack::bytes).sum::<usize>()<=HISTORY_BYTES);
+        }
+        assert!(!p.restore(false));
+        for _ in 0..HISTORY_STEPS{assert!(p.restore(true));}
+        assert!(!p.restore(true));assert_eq!(p.image.get_pixel(10,10).0,[80,20,30,255]);
+        assert_eq!(p.image,p.stack.composite());
+        p.restore(false);p.snapshot();p.color=[99,20,30,255];let region=p.mark(10,10).unwrap();p.changed_region(region);
+        assert!(!p.restore(true));assert_eq!(p.image.get_pixel(10,10).0,[99,20,30,255]);
+    }
     #[test]fn dimensions_and_memory_limits(){
         assert!(Stack::allowed(4096,4096,2));assert!(!Stack::allowed(4096,4096,3));assert!(!Stack::allowed(16,16,33));assert!(!Stack::allowed(0,16,1));
         let mut p=Pixel::new(RgbaImage::new(2,3));p.stack.layers.push(Layer::new("two".into(),RgbaImage::new(2,3)));
