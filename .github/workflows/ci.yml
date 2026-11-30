@@ -39,7 +39,7 @@ jobs:
           $rows = @(Get-Content -LiteralPath $log | ForEach-Object {
             if ($_ -match 'PACKSMITH_PERF (\{.*\})') { $Matches[1] | ConvertFrom-Json }
           })
-          $names = @("catalog_50000_repeated_search","pixel_2048_two_layers_16x16_region","depth_4096_faces_unchanged_vertex_bytes")
+          $names = @("catalog_50000_repeated_search","pixel_2048_two_layers_16x16_region","depth_4096_faces_unchanged_vertex_bytes","depth_4096_faces_bulk_unchanged_compare","depth_4096_faces_bulk_changed_copy")
           if ($rows.Count -ne $names.Count) { throw "Missing benchmark evidence" }
           foreach ($name in $names) {
             $row = @($rows | Where-Object benchmark -eq $name)

@@ -203,16 +203,22 @@ impl RawTextures{
 // The VBO belongs to this GPU instance and is only written here. Compare
 // exact native bytes, not floating point equality or a potentially colliding
 // hash: signed zeros and NaN payloads are part of the uploaded representation.
+fn vertex_bytes(data:&[f32])->&[u8]{
+    // SAFETY: f32 is four initialized bytes with no padding; every bit
+    // pattern (including NaNs) may be observed as u8. The input slice is
+    // valid for size_of_val(data) bytes in one allocation, and u8 has
+    // alignment 1. The returned shared borrow cannot outlive or mutate
+    // the input. Empty slices also retain a non-null aligned pointer.
+    unsafe{std::slice::from_raw_parts(data.as_ptr().cast::<u8>(),std::mem::size_of_val(data))}
+}
 #[derive(Default)]
 struct VertexUpload{bytes:Vec<u8>,initialized:bool}
 impl VertexUpload{
     fn update(&mut self,data:&[f32])->bool{
-        if self.initialized&&self.bytes.len()==data.len()*4&&self.bytes.chunks_exact(4).zip(data).all(|(old,value)|old==value.to_ne_bytes().as_slice()){
-            return false;
-        }
+        let bytes=vertex_bytes(data);
+        if self.initialized&&self.bytes.as_slice()==bytes{return false;}
         self.bytes.clear();
-        self.bytes.reserve(data.len()*4);
-        for value in data{self.bytes.extend_from_slice(&value.to_ne_bytes());}
+        self.bytes.extend_from_slice(bytes);
         self.initialized=true;
         true
     }
@@ -398,6 +404,46 @@ mod tests{
             ||{black_box(old());},
             ||{assert!(!cache.update(black_box(&data)));black_box(&cache.bytes);});
         assert_eq!(cache.bytes,old());
+    }
+    // Reference implementation from PR #182, kept only for diagnostics.
+    fn previous_vertex_update(cache:&mut VertexUpload,data:&[f32])->bool{
+        if cache.initialized&&cache.bytes.len()==data.len()*4&&cache.bytes.chunks_exact(4).zip(data).all(|(old,value)|old==value.to_ne_bytes().as_slice()){return false;}
+        cache.bytes.clear();cache.bytes.reserve(data.len()*4);
+        for value in data{cache.bytes.extend_from_slice(&value.to_ne_bytes());}
+        cache.initialized=true;true
+    }
+    #[test]
+    #[ignore = "diagnostic benchmark; run explicitly in release mode"]
+    fn perf_benchmark_vertex_bulk_comparison(){
+        use std::hint::black_box;
+        let data:Vec<f32>=(0..4096*6*STRIDE).map(|i|(i%997)as f32/997.).collect();
+        let mut previous=VertexUpload::default();let mut current=VertexUpload::default();
+        assert!(previous_vertex_update(&mut previous,&data));assert!(current.update(&data));
+        assert_eq!(previous.bytes,current.bytes);
+        crate::perf_bench::compare("depth_4096_faces_bulk_unchanged_compare",30,
+            ||{assert!(!previous_vertex_update(&mut previous,black_box(&data)));black_box(&previous.bytes);},
+            ||{assert!(!current.update(black_box(&data)));black_box(&current.bytes);});
+        assert_eq!(previous.bytes,current.bytes);
+        let mut changed=data.clone();changed[0]=-0.;let n=changed.len();changed[n-1]=f32::from_bits(0x7fc0_0042);
+        let mut a=false;let mut b=false;
+        crate::perf_bench::compare("depth_4096_faces_bulk_changed_copy",30,
+            ||{a=!a;let input=if a{&changed}else{&data};assert!(previous_vertex_update(&mut previous,black_box(input)));black_box(&previous.bytes);},
+            ||{b=!b;let input=if b{&changed}else{&data};assert!(current.update(black_box(input)));black_box(&current.bytes);});
+        assert_eq!(a,b);assert_eq!(previous.bytes,current.bytes);
+        assert_eq!(current.bytes,vertex_bytes(if b{&changed}else{&data}));
+    }
+    #[test]fn bulk_vertex_bytes_match_native_serialization_for_subslices(){
+        let data:Vec<f32>=(0..4096u32).map(|i|f32::from_bits(i.wrapping_mul(2654435761))).collect();
+        for range in [0..0,0..data.len(),1..data.len()-1,19..20]{
+            let input=&data[range];
+            let expected:Vec<u8>=input.iter().flat_map(|v|v.to_ne_bytes()).collect();
+            assert_eq!(vertex_bytes(input),expected.as_slice());
+        }
+        let mut previous=VertexUpload::default();let mut current=VertexUpload::default();
+        for input in [&data[..],&data[..],&data[1..],&data[1..],&data[..0],&data[..0],&data[..]]{
+            assert_eq!(current.update(input),previous_vertex_update(&mut previous,input));
+            assert_eq!(current.bytes,previous.bytes);
+        }
     }
     #[test]fn vertex_upload_reuses_exact_bytes_and_handles_empty_and_bit_changes(){
         let mut cache=VertexUpload::default();
