@@ -5,6 +5,8 @@ Set-Location (Join-Path $PSScriptRoot "..")
 . (Join-Path $PSScriptRoot "release_signature.ps1")
 . (Join-Path $PSScriptRoot "dependency_notices.ps1")
 $dist = (Get-Item -LiteralPath $OutputDirectory).FullName
+$reportPath = Join-Path $dist "release-verification.json"
+Clear-PacksmithVerificationReport -Path $reportPath
 $metadata = cargo metadata --no-deps --format-version 1 --locked
 if ($LASTEXITCODE -ne 0) { throw "Cargo metadata failed" }
 $package = ($metadata | ConvertFrom-Json).packages | Where-Object { $_.name -eq "packsmith-studio" }
@@ -30,21 +32,14 @@ try {
     # Generated local archive only, not an arbitrary downloaded ZIP.
     Expand-Archive -LiteralPath $zip -DestinationPath $stage
     $manifest = Get-Content -LiteralPath (Join-Path $stage "manifest.json") -Raw | ConvertFrom-Json
-    if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.architecture -ne "x64" -or $manifest.channel -ne "source-preview") { throw "Unexpected package manifest" }
+    if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.architecture -ne "x64" -or $manifest.platform -ne "windows" -or $manifest.channel -ne "source-preview") { throw "Unexpected package manifest" }
     $innerExe = Join-Path $stage "PacksmithStudio.exe"
     if ((Get-FileHash -LiteralPath $innerExe -Algorithm SHA256).Hash -ne $exeHash -or $manifest.executable.sha256 -ne $exeHash -or (Get-Item -LiteralPath $innerExe).Length -ne $manifest.executable.bytes) { throw "Packaged executable mismatch" }
     $innerSignature = Get-PacksmithSignature -Path $innerExe
     Assert-PacksmithSignature -Signature $innerSignature -RequireSigned:$RequireSigned -ExpectedThumbprint $ExpectedThumbprint
     if ($manifest.authenticode.status -ne $innerSignature.status -or $manifest.authenticode.signer_thumbprint -ne $innerSignature.signer_thumbprint -or $manifest.authenticode.timestamp_present -ne $innerSignature.timestamp_present) { throw "Package signature metadata mismatch" }
     Test-DependencyNotices -Payload $stage
-    foreach ($pair in @(
-        @{Name="Cargo.lock";Hash=$manifest.dependency_inventory.cargo_lock_sha256},
-        @{Name="dependency-inventory.json";Hash=$manifest.dependency_inventory.sha256},
-        @{Name="third-party-index.json";Hash=$manifest.third_party_notices.index_sha256},
-        @{Name="THIRD-PARTY-NOTICES.txt";Hash=$manifest.third_party_notices.summary_sha256}
-    )) {
-        if ((Get-FileHash -LiteralPath (Join-Path $stage $pair.Name) -Algorithm SHA256).Hash -ne $pair.Hash) { throw "Packaged metadata hash mismatch: $($pair.Name)" }
-    }
+    Test-PacksmithPayloadHashes -Payload $stage -Manifest $manifest
     $report = [ordered]@{
         schema_version = 1
         version = $version
@@ -58,7 +53,7 @@ try {
         installer_payload_signature_verified = $false
         license_review = "pending_manual_review"
     }
-    $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dist "release-verification.json") -Encoding UTF8
+    Write-PacksmithVerificationReport -Path $reportPath -Report $report
     Write-Host "Distribution signature/checksum verification passed ($($report.policy)); not public release approval"
 } finally {
     Remove-Item -LiteralPath $stage -Recurse -Force

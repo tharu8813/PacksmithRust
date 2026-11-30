@@ -32,8 +32,8 @@ try {
     $payload = Join-Path $stage "payload"
     Expand-Archive -LiteralPath $zip -DestinationPath $payload
     $manifest = Get-Content -LiteralPath (Join-Path $payload "manifest.json") -Raw | ConvertFrom-Json
-    if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.platform -ne "windows" -or $manifest.architecture -ne "x64") { throw "Installer payload version or architecture mismatch" }
-    if ((Get-FileHash -LiteralPath (Join-Path $payload "PacksmithStudio.exe") -Algorithm SHA256).Hash -ne $manifest.executable.sha256) { throw "Installer executable checksum mismatch" }
+    if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.platform -ne "windows" -or $manifest.architecture -ne "x64" -or $manifest.channel -ne "source-preview") { throw "Installer payload version or architecture mismatch" }
+    Test-PacksmithPayloadHashes -Payload $payload -Manifest $manifest
     Assert-PacksmithSignature -Signature (Get-PacksmithSignature -Path (Join-Path $payload "PacksmithStudio.exe"))
     Test-DependencyNotices -Payload $payload
     $script = Join-Path (Get-Location).Path "installer/PacksmithStudio.iss"
