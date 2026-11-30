@@ -30,7 +30,7 @@ $stage = Join-Path $dist (".installer-" + [Guid]::NewGuid().ToString("N"))
 [void](New-Item -ItemType Directory -Path $stage)
 try {
     $payload = Join-Path $stage "payload"
-    Expand-Archive -LiteralPath $zip -DestinationPath $payload
+    [void](Expand-PacksmithArchive -Path $zip -Destination $payload)
     $manifest = Get-Content -LiteralPath (Join-Path $payload "manifest.json") -Raw | ConvertFrom-Json
     if ($manifest.schema_version -ne 1 -or $manifest.version -ne $version -or $manifest.platform -ne "windows" -or $manifest.architecture -ne "x64" -or $manifest.channel -ne "source-preview") { throw "Installer payload version or architecture mismatch" }
     Test-PacksmithPayloadHashes -Payload $payload -Manifest $manifest
