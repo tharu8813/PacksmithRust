@@ -21,13 +21,21 @@ Idle counts exclude boundary updates after 3 s settling; at most 20 interior upd
 
 The original 12 input steps cover search, editing, save/close and import recovery. Steps 13–14 verify the compact 960×640 logical viewport and keyboard tab activation. Steps 15–22 verify cyclic document shortcuts, JSON inspector toggles, cancellation of dirty close, saved bytes and clean close. Steps 23–28 verify pixel and GLSL inspector toggles and preservation of clean pixel/source/diagnostic state. Fixture creation is programmatic; input actions use native events. Command-level workflow is separate. No physical keyboard or audio-device claim.
 
-## Manual acceptance checklist (all outstanding)
+## Physical desktop evidence
+
+| Date | Commit | Environment | Steps | Result |
+|---|---|---|---|---|
+| 2026-11-30 | `8275027` (debug build) | Windows 11 Home 10.0.26300, NVIDIA GeForce RTX 5060, system driver OpenGL 3.3.0 NVIDIA 621.01, 1440×900 smoke window | `scripts/test_native_gui.ps1 -Executable target/debug/packsmith-studio.exe` (no `-SoftwareGl`, no input injection) | Pass: renderer reported as above, 10 editor command steps, framebuffer validated (224 sampled colors), clean exit |
+
+This covers startup and rendering on one hardware driver only. It is not a release build and does not cover DPI scaling, resizing, or interactive input; those rows below remain outstanding.
+
+## Manual acceptance checklist (outstanding unless noted above)
 
 Use a disposable project and back up real projects before testing. Record commit, OS, driver/renderer, resolution, DPI, steps, expected/actual result and evidence. Do not run hosted-CI input injection on a user's desktop.
 
 | Area | Reproduction / pass criteria |
 |---|---|
-| Windows hardware GL | Launch using system driver, record actual renderer and version; no blank screen or startup failure. |
+| Windows hardware GL | Launch using system driver, record actual renderer and version; no blank screen or startup failure. Partially verified on one NVIDIA driver (see above); other vendors and release builds outstanding. |
 | DPI and resize | At 100/125/150/200% scaling, resize and maximize; header actions reachable, tab scroll works, long names readable, dialogs stay in viewport. |
 | Inspector geometry | Resize JSON/pixel panels then shrink window; reopen panels and check canvas space, control accessibility and unchanged data. |
 | Keyboard/accessibility | Tab/Shift+Tab, Enter, Ctrl+S/Shift+S/W/PageUp/PageDown, text entry and Korean IME; visible focus, no unintended edits, screen reader naming and ordering. |
