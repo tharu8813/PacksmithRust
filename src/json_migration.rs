@@ -24,21 +24,34 @@ impl Draft{
     pub(crate) fn omitted(&self)->usize{self.omitted}
 }
 fn note(d:&mut Draft,msg:String){if d.issues.len()<256{d.issues.push(msg);}else{d.omitted+=1;}}
-struct Rewrite<'a>{map:&'a BTreeMap<String,String>,source:&'a BTreeSet<String>,target:&'a BTreeSet<String>,edits:Vec<Edit>,issues:Vec<String>,overflow:bool}
+struct Rewrite<'a>{map:&'a BTreeMap<String,String>,source:&'a BTreeSet<String>,target:&'a BTreeSet<String>,overrides:&'a BTreeSet<String>,edits:Vec<Edit>,issues:Vec<String>,overflow:bool}
 impl Rewrite<'_>{
     fn issue(&mut self,msg:String){if self.issues.len()<64{self.issues.push(msg);}else{self.overflow=true;}}
     fn field(&mut self,v:&mut Value,folder:&str,ext:&str,field:String){
-        let Some(id)=v.as_str()else{return;};
-        let Some(old)=references::target(id,folder,ext)else{return;};
-        if self.target.contains(&old){return;}
+        let Some(id)=v.as_str()else{self.issue(format!("{field}: 리소스 ID는 문자열이어야 합니다"));return;};
+        // Texture aliases and built-in model IDs are not ordinary file references.
+        if folder=="textures"&&id.starts_with('#'){return;}
+        if folder=="models"&&matches!(id.strip_prefix("minecraft:").unwrap_or(id),"builtin/generated"|"builtin/entity"){return;}
+        let Some(old)=references::target(id,folder,ext)else{
+            self.issue(format!("{field}: 잘못되었거나 지원하지 않는 리소스 ID · {}",id.chars().take(256).collect::<String>()));return;
+        };
+        // The combined migration retains saved overrides, even if vanilla
+        // removed that path. Never redirect a reference away from such a file.
+        if self.target.contains(&old)||self.overrides.contains(&old){return;}
         let Some(new)=self.map.get(&old)else{
-            if self.source.contains(&old){self.issue(format!("{field}: {id} · 이동 후보 수동 확인 필요"));}
+            let detail=if self.source.contains(&old){"대상 바닐라에서 제거됨 · 이동 후보 수동 확인 필요"}else{"원본/대상 바닐라 및 저장된 수정본에 없음 · 참조 누락 후보"};
+            self.issue(format!("{field}: {} · {detail}",id.chars().take(256).collect::<String>()));
             return;
         };
-        let Some((ns,tail))=new.strip_prefix("assets/").and_then(|x|x.split_once('/'))else{return;};
-        let Some(path)=tail.strip_prefix(&format!("{folder}/")).and_then(|x|x.strip_suffix(&format!(".{ext}")))else{return;};
-        let next=if ns=="minecraft"&&!id.contains(':'){path.to_owned()}else{format!("{ns}:{path}")};
-        if references::target(&next,folder,ext).as_deref()!=Some(new.as_str())||!self.target.contains(new){return;}
+        let candidate=(||{
+            let (ns,tail)=new.strip_prefix("assets/")?.split_once('/')?;
+            let path=tail.strip_prefix(&format!("{folder}/"))?.strip_suffix(&format!(".{ext}"))?;
+            let next=if ns=="minecraft"&&!id.contains(':'){path.to_owned()}else{format!("{ns}:{path}")};
+            (references::target(&next,folder,ext).as_deref()==Some(new.as_str())&&self.target.contains(new)&&!self.overrides.contains(new)).then_some(next)
+        })();
+        let Some(next)=candidate else{
+            self.issue(format!("{field}: 변환 후보 경로 또는 충돌 검증 실패 · {}",id.chars().take(256).collect::<String>()));return;
+        };
         if self.edits.len()>=MAX_CHANGES{self.overflow=true;return;}
         self.edits.push(Edit{field,old:id.to_owned(),new:next.clone()});*v=Value::String(next);
     }
@@ -99,7 +112,7 @@ fn prepare<F:FnMut(&str,u64)->Result<Vec<u8>>>(source:&BTreeSet<String>,target:&
             read_left-=b.len()as u64;
             let mut v:Value=serde_json::from_slice(b.strip_prefix(&[0xef,0xbb,0xbf]).unwrap_or(&b))?;
             if !v.is_object(){bail!("JSON root must be an object");}
-            let mut rw=Rewrite{map,source,target,edits:vec![],issues:vec![],overflow:false};
+            let mut rw=Rewrite{map,source,target,overrides,edits:vec![],issues:vec![],overflow:false};
             rw.document(name,&mut v);
             let bytes=if rw.edits.is_empty(){vec![]}else{serde_json::to_vec_pretty(&v)?};
             Ok((bytes,rw))
@@ -142,7 +155,7 @@ fn export(d:&Draft,selected:&BTreeSet<usize>,path:&Path)->Result<()>{
 pub(crate) struct View{selected:BTreeSet<usize>,index:usize,confirmed:bool,notice:Option<String>}
 impl View{
     pub(crate) fn show(&mut self,ui:&mut Ui,d:&Draft){
-        ui.weak("저장된 JSON 기준 · 유일 해시 후보만 참조 변환 제안 · 파일 이동 없음 · 실제 게임 규격 변환 아님");
+        ui.weak("저장된 JSON 기준 · 대상 바닐라 + 저장된 수정본 경로 검사 · 유일 해시 후보만 변환 제안 · 파일 이동/오버레이 적용/게임 규격 검증 아님");
         ui.label(format!("검사 {}개 · 변환안 {}개 · 진단 {}개 (생략 {})",d.checked,d.files.len(),d.issues.len(),d.omitted));
         if !d.issues.is_empty(){crate::ui_kit::section(ui,"수동 검토 필요","▷","수동 검토 필요",false,|ui|{egui::ScrollArea::vertical().id_salt("json-migration-issues").max_height(220.).show(ui,|ui|{for s in &d.issues{ui.colored_label(Color32::YELLOW,s);}});});}
         if d.files.is_empty(){return;}
@@ -182,19 +195,54 @@ mod tests{
         let old=path("textures","blocks/a","png");let new=path("textures","block/a","png");
         let source=BTreeSet::from([old.clone()]);let target=BTreeSet::from([new.clone()]);let map=BTreeMap::from([(old,new)]);
         let mut v=json!({"parent":"builtin/generated","textures":{"a":"blocks/a","b":"#a"},"elements":[{"faces":{"north":{"texture":"minecraft:blocks/a","uv":[0,0,16,16]}}}],"custom":"blocks/a"});
-        let mut rw=Rewrite{map:&map,source:&source,target:&target,edits:vec![],issues:vec![],overflow:false};
+        let overrides=BTreeSet::new();
+        let mut rw=Rewrite{map:&map,source:&source,target:&target,overrides:&overrides,edits:vec![],issues:vec![],overflow:false};
         rw.document("assets/minecraft/models/block/a.json",&mut v);
         assert_eq!(rw.edits.len(),2);assert_eq!(v["textures"]["a"],"block/a");assert_eq!(v["textures"]["b"],"#a");assert_eq!(v["elements"][0]["faces"]["north"]["texture"],"minecraft:block/a");assert_eq!(v["custom"],"blocks/a");assert_eq!(v["parent"],"builtin/generated");
     }
     #[test]fn blockstate_and_typed_item_nodes(){
         let old=path("models","item/old","json");let new=path("models","item/new","json");
         let source=BTreeSet::from([old.clone()]);let target=BTreeSet::from([new.clone()]);let map=BTreeMap::from([(old,new)]);
-        let mut rw=Rewrite{map:&map,source:&source,target:&target,edits:vec![],issues:vec![],overflow:false};
+        let overrides=BTreeSet::new();
+        let mut rw=Rewrite{map:&map,source:&source,target:&target,overrides:&overrides,edits:vec![],issues:vec![],overflow:false};
         let mut b=json!({"variants":{"":[{"model":"item/old"}]},"multipart":[{"apply":{"model":"item/old"}}]});
         rw.document("assets/minecraft/blockstates/a.json",&mut b);
         let mut i=json!({"model":{"type":"minecraft:condition","on_true":{"type":"minecraft:model","model":"item/old"},"on_false":{"type":"minecraft:special","base":"item/old","model":{"type":"minecraft:shield"}}}});
         rw.document("assets/minecraft/items/a.json",&mut i);
         assert_eq!(rw.edits.len(),4);assert_eq!(i["model"]["on_false"]["base"],"item/new");assert_eq!(i["model"]["on_false"]["model"]["type"],"minecraft:shield");
+    }
+    #[test]fn missing_custom_reference_blocks_partial_rewrite_but_saved_override_resolves(){
+        let old=path("textures","blocks/a","png");let new=path("textures","block/a","png");
+        let custom="assets/example/textures/custom.png".to_owned();
+        let n=path("models","block/custom","json");
+        let source=BTreeSet::from([old.clone()]);let target=BTreeSet::from([new.clone()]);
+        let map=BTreeMap::from([(old,new)]);let c=AtomicBool::new(false);
+        let raw=br##"{"textures":{"a":"blocks/a","custom":"example:custom","alias":"#a"},"parent":"builtin/generated"}"##;
+        let mut overrides=BTreeSet::from([n.clone()]);
+        let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
+        assert!(d.files.is_empty());assert!(d.diagnostics().any(|x|x.contains("example:custom")&&x.contains("참조 누락")));
+        overrides.insert(custom);
+        let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
+        assert!(d.issues.is_empty());assert_eq!(d.files.len(),1);
+        let v:Value=serde_json::from_slice(&d.files[0].bytes).unwrap();
+        assert_eq!(v["textures"]["a"],"block/a");assert_eq!(v["textures"]["custom"],"example:custom");
+        assert_eq!(v["textures"]["alias"],"#a");assert_eq!(v["parent"],"builtin/generated");
+    }
+    #[test]fn saved_source_override_never_redirected_and_bad_candidate_is_diagnostic(){
+        let old=path("textures","blocks/a","png");let new=path("textures","block/a","png");
+        let n=path("models","block/custom","json");
+        let source=BTreeSet::from([old.clone()]);let target=BTreeSet::from([new.clone()]);
+        let map=BTreeMap::from([(old.clone(),new.clone())]);let c=AtomicBool::new(false);
+        let raw=br#"{"textures":{"a":"blocks/a"}}"#;
+        let overrides=BTreeSet::from([n.clone(),old.clone()]);
+        let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
+        assert!(d.files.is_empty()&&d.issues.is_empty());
+        let overrides=BTreeSet::from([n.clone(),new]);
+        let d=prepare(&source,&target,&overrides,&map,|_,_|Ok(raw.to_vec()),&c).unwrap();
+        assert!(d.files.is_empty());assert!(d.diagnostics().any(|x|x.contains("충돌 검증 실패")));
+        let invalid=br##"{"textures":{"a":"Example:bad","b":42},"parent":"#invalid"}"##;
+        let d=prepare(&source,&target,&BTreeSet::from([n]),&map,|_,_|Ok(invalid.to_vec()),&c).unwrap();
+        assert!(d.files.is_empty());assert_eq!(d.issues.len(),3);
     }
     #[test]fn unresolved_blocks_partial_output_and_zip_no_clobber(){
         let old=path("textures","blocks/a","png");let new=path("textures","block/a","png");let missing=path("textures","blocks/b","png");
