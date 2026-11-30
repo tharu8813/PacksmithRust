@@ -207,7 +207,7 @@ jobs:
           assert r["schema_version"] == 1 and r["clean_exit"] is True
           assert r["frames"] >= 3 and r["width"] >= 320 and r["height"] >= 240
           assert r["sampled_distinct_colors"] >= 8
-          assert r["editor_steps"] == 16, "Incomplete editor workflow"
+          assert r["editor_steps"] == 25, "Incomplete editor workflow"
           assert r["input_steps"] == 28, "Incomplete X11 input workflow"
           idle = r["idle"]
           assert 2000 <= idle["elapsed_ms"] <= 5000 and 0 <= idle["updates"] <= 20, "Welcome idle repaint regression"

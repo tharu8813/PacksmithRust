@@ -172,6 +172,7 @@ impl Preview{
     pub(crate) fn gpu_allocated(&self)->bool{self.depth.gpu_allocated()}
     pub(crate) fn gpu_has_vertices(&self)->bool{self.depth.gpu_has_vertices()}
     pub(crate) fn gpu_error(&self)->Option<String>{self.depth.error()}
+    pub(crate) fn texture_size(&self,name:&str)->Option<[usize;2]>{self.textures.get(name).map(TextureHandle::size)}
     pub fn collect_retired_gpu(&self,gl:&eframe::glow::Context){self.depth.collect_retired(gl);}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;self.faces=Default::default();}

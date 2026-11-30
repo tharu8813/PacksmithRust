@@ -12,7 +12,44 @@ const ORIGINAL:&[u8]=br#"{"block.smoke.test":"Original"}"#;
 const EDITED:&str="Saved by native workflow";
 const MODEL:&str="assets/smoke/models/block/native_preview.json";
 const TEXTURE:&str="assets/smoke/textures/block/native_preview.png";
-pub(crate) const STEPS:u32=16;
+const OTHER_ONLY:&str="assets/smoke/lang/other_project.json";
+pub(crate) const STEPS:u32=25;
+fn write_model_fixture(p:&Project,other:bool)->Result<()>{
+    let width=if other{8}else{16};
+    let model=json!({"textures":{"all":"smoke:block/native_preview"},
+        "elements":[{"from":[0,0,0],"to":[width,16,16],"faces":{
+            "south":{"texture":"#all"},"east":{"texture":"#all"},"up":{"texture":"#all"}
+        }}]});
+    p.save(MODEL,&serde_json::to_vec(&model)?)?;
+    let mut png=std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(width,16,|x,y|
+        if other{image::Rgba([190,20+x as u8*9,30+y as u8*8,255])}
+        else{image::Rgba([40+x as u8*9,55+y as u8*8,120,255])}
+    )).write_to(&mut png,image::ImageFormat::Png)?;
+    p.save(TEXTURE,&png.into_inner())?;
+    Ok(())
+}
+fn preview_drawn(app:&App,expected_width:f32)->Result<bool>{
+    ensure!(app.preview.open&&app.live.root.as_deref()==Some(MODEL),"Expected open model preview");
+    if let Some(error)=&app.live.error{anyhow::bail!("Model preview worker failed: {error}");}
+    if let Some(error)=app.preview.gpu_error(){anyhow::bail!("Model depth renderer failed: {error}");}
+    let Some((name,_,mesh))=&app.resolved_model else{return Ok(false);};
+    ensure!(name==MODEL&&mesh.complete&&!mesh.surfaces.is_empty(),"Unexpected project model mesh");
+    ensure!(mesh.bounds==Some(([0.;3],[expected_width,1.,1.])),"Wrong project model bounds: {:?}",mesh.bounds);
+    if !app.preview.gpu_has_vertices(){return Ok(false);}
+    ensure!(app.live.status().is_none()&&!app.preview.gpu_release_pending(),"Preview still pending after draw");
+    let size=app.preview.texture_size(TEXTURE);
+    ensure!(size==Some([(expected_width*16.)as usize,16]),"Wrong project preview texture dimensions: {size:?}");
+    Ok(true)
+}
+fn retired(app:&App)->Result<()>{
+    ensure!(!app.preview.open&&app.live.root.is_none()&&app.resolved_model.is_none(),"Old model session retained");
+    ensure!(!app.preview.gpu_release_pending()&&!app.preview.gpu_allocated(),"Old model GPU state retained");
+    ensure!(!app.state_view.open&&app.state_live.source().is_none()&&app.state_snapshot.is_none(),"Old blockstate session retained");
+    ensure!(!app.item_view.open&&app.item_live.source().is_none()&&app.item_snapshot.is_none(),"Old item session retained");
+    ensure!(app.preview.texture_size(TEXTURE).is_none(),"Old model texture retained");
+    Ok(())
+}
 #[derive(Default)]
 pub(crate) struct Workflow{stage:u32}
 impl Workflow{
@@ -35,15 +72,7 @@ impl Workflow{
                 p.save(LANG,ORIGINAL)?;
                 p.save(SHADER,b"#version 150\nvoid main(){}\n")?;
                 // Entirely local fixture: no vanilla assets or network required.
-                let model=json!({"textures":{"all":"smoke:block/native_preview"},
-                    "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
-                        "south":{"texture":"#all"},"east":{"texture":"#all"},"up":{"texture":"#all"}
-                    }}]});
-                p.save(MODEL,&serde_json::to_vec(&model)?)?;
-                let mut png=std::io::Cursor::new(Vec::new());
-                image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(16,16,|x,y|
-                    image::Rgba([40+x as u8*9,55+y as u8*8,120,255]))).write_to(&mut png,image::ImageFormat::Png)?;
-                p.save(TEXTURE,&png.into_inner())?;
+                write_model_fixture(&p,false)?;
                 app.set_project(Project::open(dir,&app.cache)?)?;
                 ensure!(app.docs.is_empty()&&app.active.is_none(),"Initial tabs not empty");
                 ensure!(app.entries.iter().any(|e|e.name==LANG)&&app.entries.iter().any(|e|e.name==SHADER),"Fixture catalog entries missing");
@@ -128,6 +157,69 @@ impl Workflow{
                 }else{
                     ensure!(app.docs.len()==1&&app.active==Some(0)&&app.docs[0].name==LANG&&!app.any_dirty(),"Model tab close did not restore clean language tab");
                 }
+            }
+            16=>{
+                let dir=app.cache.join("native-preview-other-project");
+                let v=Vanilla::open(&app.cache,"1.20.1")?;
+                let p=Project::create(dir,"Other preview fixture".into(),v,(15,0))?;
+                write_model_fixture(&p,true)?;
+                p.save(OTHER_ONLY,br#"{"project":"other"}"#)?;
+                app.open_resource(MODEL.into(),ctx);
+            }
+            17=>{
+                ensure!(app.docs.len()==2&&app.active==Some(1)&&app.docs[1].name==MODEL&&!app.any_dirty(),"Original model tab missing");
+                app.request_preview(MODEL.into());
+            }
+            18=>{
+                if !preview_drawn(app,1.)?{return Ok(());}
+                let path=app.project.as_ref().and_then(|p|p.local(TEXTURE)).context("Original texture missing")?;
+                let Some(thumb)=app.thumbs.cached(TEXTURE)else{app.thumbs.request(TEXTURE,path);return Ok(());};
+                let thumb=thumb.context("Original thumbnail decode failed")?;
+                let [w,h]=thumb.size();ensure!(w==h,"Original thumbnail must be square");
+                // Start a second actual worker, then switch projects on the
+                // next update before its receiver is drained.
+                app.request_preview(MODEL.into());
+            }
+            19=>{
+                ensure!(app.live.is_running(),"Expected original preview worker awaiting drain");
+                ensure!(app.preview.gpu_has_vertices()&&!app.any_dirty(),"Original preview not ready for clean switch");
+                app.open_project_path(app.cache.join("native-preview-other-project"))?;
+                ensure!(app.project.as_ref().is_some_and(|p|p.dir==app.cache.join("native-preview-other-project")),"Project switch failed");
+                ensure!(app.docs.is_empty()&&app.active.is_none()&&app.recent.is_empty(),"Old tabs or recent resources retained");
+                ensure!(app.thumbs.cached(TEXTURE).is_none(),"Same-name old thumbnail survived project switch");
+                ensure!(app.live.root.is_none()&&app.resolved_model.is_none()&&!app.preview.open,"Old model session not cleared");
+                ensure!(app.preview.gpu_release_pending(),"Old renderer not retired");
+                ensure!(app.entries.iter().any(|e|e.name==OTHER_ONLY)&&!app.entries.iter().any(|e|e.name==SHADER),"Catalog mixed across projects");
+            }
+            20=>{
+                retired(app)?;
+                if app.live.is_running(){return Ok(());}
+                ensure!(app.live.error.is_none()&&app.resolved_model.is_none(),"Old worker result accepted in new project");
+                app.open_resource(MODEL.into(),ctx);
+            }
+            21=>{
+                ensure!(app.docs.len()==1&&app.active==Some(0)&&app.docs[0].name==MODEL&&!app.any_dirty(),"Other model tab missing");
+                app.request_preview(MODEL.into());
+            }
+            22=>{
+                if !preview_drawn(app,0.5)?{return Ok(());}
+                let path=app.project.as_ref().and_then(|p|p.local(TEXTURE)).context("Other texture missing")?;
+                let Some(thumb)=app.thumbs.cached(TEXTURE)else{app.thumbs.request(TEXTURE,path);return Ok(());};
+                let thumb=thumb.context("Other thumbnail decode failed")?;
+                let [w,h]=thumb.size();ensure!(w*2==h,"Same-name thumbnail came from wrong project");
+                app.open_project_path(app.cache.join("native-smoke-project"))?;
+                ensure!(app.thumbs.cached(TEXTURE).is_none(),"Other thumbnail survived return switch");
+                ensure!(app.docs.is_empty()&&app.active.is_none(),"Other model tab survived return switch");
+            }
+            23=>{
+                retired(app)?;
+                ensure!(app.entries.iter().any(|e|e.name==SHADER)&&!app.entries.iter().any(|e|e.name==OTHER_ONLY),"Original catalog not restored");
+                app.open_resource(LANG.into(),ctx);
+            }
+            24=>{
+                ensure!(app.docs.len()==1&&app.active==Some(0)&&!app.any_dirty(),"Original clean language tab not restored");
+                let doc=&app.docs[0];
+                ensure!(doc.name==LANG&&matches!(&doc.content,Content::Json{value,..} if value["block.smoke.test"]==json!(EDITED)),"Original saved content changed");
             }
             _=>unreachable!(),
         }
