@@ -17,6 +17,10 @@ Source: PR [#160](https://github.com/tharu8813/PacksmithRust/pull/160), exact he
 
 Idle counts exclude boundary updates after 3 s settling; at most 20 interior updates in the 2–5 s accepted sample. They are not FPS, utilization, battery, or a before/after benchmark. The native smoke fixtures verify state, not every visual pixel or every editor operation.
 
+## Recent automated revalidation
+
+PR [#177](https://github.com/tharu8813/PacksmithRust/pull/177) exact head `fd664c4e9828031ccf868b28acc573ac98346375`, CI [#935](https://github.com/tharu8813/PacksmithRust/actions/runs/46364386911), passed all three required jobs. Windows Rust tests: 542 passed, 0 failed, 4 ignored; Linux pinned live Minecraft tests: 4 passed. Linux X11 report: 960×640, 394 frames, 288 sampled colors, 10 editor command and 28 native input stages, clean exit, 1 interior update in 2024 ms. The required Windows Mesa input/idle checks passed; the ordinary hosted system OpenGL diagnostic again logged the OpenGL 2.0+ requirement error. The non-gating workflow step's success does not mean that the diagnostic application launched successfully. Earlier physical desktop evidence below remains limited to its recorded commit and debug build.
+
 ## Automated coverage
 
 The original 12 input steps cover search, editing, save/close and import recovery. Steps 13–14 verify the compact 960×640 logical viewport and keyboard tab activation. Steps 15–22 verify cyclic document shortcuts, JSON inspector toggles, cancellation of dirty close, saved bytes and clean close. Steps 23–28 verify pixel and GLSL inspector toggles and preservation of clean pixel/source/diagnostic state. Fixture creation is programmatic; input actions use native events. Command-level workflow is separate. No physical keyboard or audio-device claim.
@@ -47,4 +51,4 @@ Use a disposable project and back up real projects before testing. Record commit
 
 ## Handoff
 
-Automated UI implementation and regression milestone is accepted for the above environments. Physical release acceptance remains open. Prioritize version-specific resource-pack compatibility, migration preflight/export integrity and tests next. Keep 28 input stages, idle budget, framebuffer and clean-exit gates mandatory; do not lower checks to hide regressions. Reopen UI tasks when manual evidence identifies defects.
+Automated UI implementation and regression milestone is accepted for the above environments. Physical release acceptance remains open. The planned version-compatibility and distribution-hardening implementation stages have been exercised by CI through PR #177. See [release readiness](RELEASE_READINESS.md) for remaining public-release blockers. Prioritize physical release-build acceptance, real client tests, accessibility and measured performance next. Keep 28 input stages, idle budget, framebuffer and clean-exit gates mandatory; do not lower checks to hide regressions. Reopen UI tasks when manual evidence identifies defects.
