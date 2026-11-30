@@ -23,6 +23,8 @@ PR [#177](https://github.com/tharu8813/PacksmithRust/pull/177) exact head `fd664
 
 ## Native preview lifecycle extension (pending CI)
 
+Initial #975/#976 failed at stage 12 in both required native GUI jobs because the renderer used the legacy GL_DEPTH_BITS query in a core context. Correct the production query to the actual draw framebuffer's depth attachment size; retain the minimum 16 bits and all 16 command/28 OS input checks. Corrected native CI pending.
+
 The command-level native fixture now adds six stages after the original ten: open a generated local cube model with a 16x16 texture, request its real background preview, wait for a nonempty vertex snapshot produced by the actual Glow callback, close the window via its open flag, verify the session and GL state are retired, reopen and draw, then close the clean model tab and verify retirement again. The original clean language tab is restored before the unchanged 28 OS input stages. Windows and Linux report validators require 16 command stages. This is not an OS click on the window close button, a framebuffer comparison of the model, a VRAM measurement, or physical hardware acceptance. Existing historical 10-stage evidence is retained below.
 
 ## Automated coverage

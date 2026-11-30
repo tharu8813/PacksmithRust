@@ -244,7 +244,15 @@ impl Gpu{
         Ok(program)
     }
     unsafe fn new(gl:&glow::Context)->Result<Self,String>{
-        if gl.get_parameter_i32(glow::DEPTH_BITS)<16{return Err("No usable framebuffer depth buffer".into());}
+        // GL_DEPTH_BITS is not a valid glGetIntegerv pname in desktop
+        // core profiles. Query the attachment of the actual draw framebuffer
+        // (default window or user FBO) instead; do not assume requested bits.
+        let binding=gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+        let attachment=if binding==0{glow::DEPTH}else{glow::DEPTH_ATTACHMENT};
+        let object=gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER,attachment,glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+        if object==glow::NONE as i32{return Err(format!("No usable framebuffer depth buffer (draw framebuffer {binding}, no depth attachment)"));}
+        let bits=gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER,attachment,glow::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE);
+        if bits<16{return Err(format!("No usable framebuffer depth buffer (draw framebuffer {binding}, depth bits {bits})"));}
         let program=Self::compile(gl,FRAGMENT)?;
         let vao=match gl.create_vertex_array(){Ok(x)=>x,Err(e)=>{gl.delete_program(program);return Err(e)}};
         let vbo=match gl.create_buffer(){Ok(x)=>x,Err(e)=>{gl.delete_vertex_array(vao);gl.delete_program(program);return Err(e)}};
