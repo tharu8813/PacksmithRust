@@ -154,7 +154,8 @@ mod tests{
         assert!(root_allowed(&serde_json::json!({"parent":"block/cube"})));
         assert!(root_allowed(&Value::String("x".repeat(MAX_ROOT_BYTES-2))));
         assert!(!root_allowed(&Value::String("x".repeat(MAX_ROOT_BYTES-1))));
-        assert!(!root_allowed(&Value::String("돌".repeat(MAX_ROOT_BYTES/3))));
+        assert!(root_allowed(&Value::String("돌".repeat(MAX_ROOT_BYTES/3))));
+        assert!(!root_allowed(&Value::String("돌".repeat(MAX_ROOT_BYTES/3+1))));
     }
     #[test]fn snapshot_budgets_are_enforced(){
         let mut inputs=Inputs::default();
