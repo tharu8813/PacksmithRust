@@ -443,6 +443,112 @@ mod tests{
         panel=Panel::default();
         assert!(panel.game_review.is_none());
     }
+    // Real comparison -> actual converter drafts -> selected plan -> ZIP -> import.
+    // All vanilla data is a deterministic local fixture, not a Minecraft install.
+    #[test]fn combined_migration_roundtrip_uses_real_converter_drafts(){
+        use crate::{core::{self,Ready},migration_preflight::{self,Destination}};
+        use image::{Rgba,RgbaImage};
+        use serde_json::{json,Value};
+        use std::{io::{Cursor,Read},path::Path};
+        fn png(im:&RgbaImage)->Vec<u8>{
+            let mut out=Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(im.clone()).write_to(&mut out,image::ImageFormat::Png).unwrap();
+            out.into_inner()
+        }
+        fn prepare_cache(cache:&Path,version:&str,format:(u32,u32),assets:&[(&str,Vec<u8>)]){
+            let folder=cache.join("versions").join(version);
+            let mut ready=Ready{format:Some(format),..Default::default()};
+            for (name,bytes) in assets{
+                core::atomic(&folder.join("jar_assets").join(name),bytes).unwrap();
+                ready.files.insert((*name).to_owned());
+            }
+            core::atomic(&folder.join("ready.json"),&serde_json::to_vec(&ready).unwrap()).unwrap();
+        }
+        let t=tempfile::tempdir().unwrap();let cache=t.path().join("cache");
+        let source="1.20.1";let target="1.21.9";
+        let atlas="assets/minecraft/textures/gui/widgets.png";
+        let changed_sprite="assets/minecraft/textures/gui/sprites/hud/hotbar.png";
+        let same_sprite="assets/minecraft/textures/gui/sprites/hud/hotbar_selection.png";
+        let old_tex="assets/minecraft/textures/block/old_test.png";
+        let new_tex="assets/minecraft/textures/block/new_test.png";
+        let item_tex="assets/minecraft/textures/item/test.png";
+        let item_model="assets/minecraft/models/item/test.json";
+        let item_def="assets/minecraft/items/test.json";
+        let custom_model="assets/example/models/block/custom.json";
+        let shader="assets/minecraft/shaders/core/test.fsh";
+        let include="assets/minecraft/shaders/include/test.glsl";
+        let baseline=RgbaImage::from_pixel(256,256,Rgba([1,2,3,255]));
+        let mut saved=baseline.clone();saved.put_pixel(0,0,Rgba([40,50,60,77]));
+        let atlas_bytes=png(&saved);
+        let texture=png(&RgbaImage::from_pixel(2,2,Rgba([21,22,23,255])));
+        let item_texture=png(&RgbaImage::from_pixel(2,2,Rgba([31,32,33,255])));
+        let item_bytes=serde_json::to_vec(&json!({"parent":"builtin/generated","textures":{"layer0":"item/test"},"custom":42})).unwrap();
+        let custom_bytes=serde_json::to_vec(&json!({"textures":{"all":"block/old_test","alias":"#all"},"custom":"block/old_test"})).unwrap();
+        let shader_bytes=b"#version 150\n#moj_import <test.glsl>\nvoid main(){}\n";
+        let target_shader=b"#version 330 core\n#moj_import <test.glsl>\nvoid main(){}\n";
+        let include_bytes=b"float testValue(){return 1.0;}\n";
+        prepare_cache(&cache,source,(15,0),&[
+            (atlas,png(&baseline)),(old_tex,texture.clone()),(item_tex,item_texture.clone()),
+            (item_model,item_bytes.clone()),(shader,shader_bytes.to_vec()),(include,include_bytes.to_vec()),
+        ]);
+        prepare_cache(&cache,target,(69,0),&[
+            (changed_sprite,png(&RgbaImage::from_pixel(182,22,Rgba([4,5,6,255])))),
+            (same_sprite,png(&RgbaImage::from_pixel(24,24,Rgba([7,8,9,255])))),
+            (new_tex,texture),(item_tex,item_texture),(item_model,item_bytes.clone()),
+            (item_def,serde_json::to_vec(&json!({"model":{"type":"minecraft:model","model":"minecraft:item/test"}})).unwrap()),
+            (shader,target_shader.to_vec()),(include,include_bytes.to_vec()),
+        ]);
+        let p=Project::create(t.path().join("source"),"Source".into(),Vanilla::open(&cache,source).unwrap(),(15,0)).unwrap();
+        for (name,bytes) in [(atlas,atlas_bytes.as_slice()),(item_model,item_bytes.as_slice()),(custom_model,custom_bytes.as_slice()),(shader,shader_bytes.as_slice())]{
+            p.save(name,bytes).unwrap();
+        }
+        let flag=AtomicBool::new(false);
+        let saved_names=p.migration_export_names(&flag).unwrap();
+        let stamp=p.migration_stamp(&saved_names,&flag).unwrap();
+        let report=run(&p,target,&saved_names,&AtomicUsize::new(0),&flag).unwrap();
+        assert_eq!(report.atlas.planned().collect::<Vec<_>>(),vec![(atlas,changed_sprite)]);
+        assert_eq!(report.json.planned().collect::<Vec<_>>(),vec![custom_model]);
+        assert_eq!(report.item_schema.planned().collect::<Vec<_>>(),vec![(item_model,item_def)]);
+        let view=migration_preflight::View::default();
+        assert!(view.export_ready(&report.preflight));
+        let dest=t.path().join("converted.zip");
+        let publish=|path:&Path|migration_preflight::export_combined(&p,target,view.export_request(&report.preflight).unwrap(),&report.atlas,&report.json,&report.item_schema,&report.metadata,Destination::Zip(path.to_owned()),&flag);
+        let summary=publish(&dest).unwrap();
+        assert_eq!(summary.files,saved_names.len()+2);
+        assert_eq!(summary.shader.version_review,1);assert_eq!(summary.shader.missing,0);
+        assert_eq!(summary.audit.missing,0);
+        summary.verify_disk(&flag).unwrap();
+        let mut z=zip::ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+        let mut actual=BTreeMap::new();
+        for i in 0..z.len(){
+            let mut entry=z.by_index(i).unwrap();let name=entry.name().to_owned();let mut bytes=Vec::new();entry.read_to_end(&mut bytes).unwrap();
+            assert!(actual.insert(name,bytes).is_none());
+        }
+        drop(z);
+        let mut expected=saved_names.clone();expected.insert(changed_sprite.into());expected.insert(item_def.into());
+        assert_eq!(actual.keys().cloned().collect::<BTreeSet<_>>(),expected);
+        assert_eq!(actual[atlas],atlas_bytes);assert_eq!(actual[item_model],item_bytes);assert_eq!(actual[shader],shader_bytes);
+        assert!(!actual.contains_key(same_sprite));
+        let sprite=crate::hud_preview::decode(&actual[changed_sprite]).unwrap();
+        assert_eq!(sprite.dimensions(),(182,22));assert_eq!(sprite.get_pixel(0,0).0,[40,50,60,77]);
+        let model:Value=serde_json::from_slice(&actual[custom_model]).unwrap();
+        assert_eq!(model["textures"]["all"],"block/new_test");assert_eq!(model["textures"]["alias"],"#all");assert_eq!(model["custom"],"block/old_test");
+        let definition:Value=serde_json::from_slice(&actual[item_def]).unwrap();
+        assert_eq!(definition["model"]["model"],"minecraft:item/test");
+        let metadata:Value=serde_json::from_slice(&actual["pack.mcmeta"]).unwrap();
+        assert_eq!(core::declared_pack_support(&metadata,Some((69,0))).unwrap(),core::DeclaredSupport::Included);
+        let imported=Project::create(t.path().join("imported"),"Imported".into(),Vanilla::open(&cache,target).unwrap(),(69,0)).unwrap();
+        imported.import_zip(&dest).unwrap();
+        for (name,bytes) in &actual{assert_eq!(&std::fs::read(imported.pack().join(name)).unwrap(),bytes);}
+        let report_path=t.path().join("report.json");summary.save_report(&p,&report_path).unwrap();
+        let data:Value=serde_json::from_slice(&std::fs::read(report_path).unwrap()).unwrap();
+        assert_eq!(data["shader"]["version_review"],1);
+        assert_eq!(p.migration_stamp(&saved_names,&flag).unwrap(),stamp);
+        let before=std::fs::read(&dest).unwrap();assert!(publish(&dest).is_err());assert_eq!(std::fs::read(&dest).unwrap(),before);
+        p.save(custom_model,b"{}").unwrap();
+        let stale=t.path().join("stale.zip");assert!(publish(&stale).is_err());assert!(!stale.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(),before);
+    }
     #[test]fn classifies_paths_and_marks_overrides(){
         let a=names(&["old","same","changed","unknown"]);let b=names(&["new","same","changed","unknown"]);let o=names(&["custom","old","new"]);
         let (rows,counts)=compare(&a,&b,&o,|right,n|{
