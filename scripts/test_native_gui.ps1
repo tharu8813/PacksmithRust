@@ -78,7 +78,7 @@ try {
     }
     if (-not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Missing native readback report" }
     $r = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    if ($r.schema_version -ne 1 -or $r.clean_exit -ne $true -or $r.frames -lt 3 -or $r.width -lt 320 -or $r.height -lt 240 -or $r.sampled_distinct_colors -lt 8 -or $r.editor_steps -ne 25) { throw "Invalid native smoke evidence" }
+    if ($r.schema_version -ne 1 -or $r.clean_exit -ne $true -or $r.frames -lt 3 -or $r.width -lt 320 -or $r.height -lt 240 -or $r.sampled_distinct_colors -lt 8 -or $r.editor_steps -ne 37) { throw "Invalid native smoke evidence" }
     $expectedInputSteps = if ($InputSmoke) { 28 } else { 0 }
     if ($r.input_steps -ne $expectedInputSteps) { throw "Incomplete native input evidence" }
     if ($InputSmoke) {
