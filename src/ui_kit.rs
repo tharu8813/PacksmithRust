@@ -357,6 +357,7 @@ impl Widget for Action<'_> {
             let h = ease(ui, response.id.with("h"), live && response.hovered());
             let pressed = live && response.is_pointer_button_down_on();
             let (fill, stroke, fg) = match self.tone {
+                Tone::Primary if !live => (RAISED, BORDER, MUTED),
                 Tone::Primary => (ACCENT.lerp_to_gamma(Color32::from_rgb(150, 245, 210), h * 0.6), Color32::TRANSPARENT, CANVAS),
                 Tone::Secondary => (RAISED.lerp_to_gamma(HOVER, h), BORDER.lerp_to_gamma(ACCENT.gamma_multiply(0.6), h), TEXT),
                 Tone::Ghost => (HOVER.gamma_multiply(h), Color32::TRANSPARENT, SOFT.lerp_to_gamma(TEXT, h)),
@@ -646,14 +647,60 @@ pub fn modal_frame() -> egui::Frame {
 
 /// Title row used inside dialogs.
 pub fn dialog_title(ui: &mut Ui, icon: &str, color: Color32, title: &str) {
+    dialog_header(ui, icon, color, title, false);
+}
+
+/// Dialog heading; with `closable`, a close button on the right. Returns true when it was clicked.
+pub fn dialog_header(ui: &mut Ui, icon: &str, color: Color32, title: &str, closable: bool) -> bool {
+    let mut close = false;
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
         ui.painter().rect_filled(rect, CornerRadius::same(10), color.gamma_multiply(0.16));
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::proportional(16.0), color);
         ui.add_space(4.0);
         ui.label(egui::RichText::new(title).size(17.0).strong().color(TEXT));
+        if closable {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.add(Action::ghost("").icon("✖").small()).on_hover_text("닫기 (Esc)").clicked();
+            });
+        }
     });
     ui.add_space(8.0);
+    close
+}
+
+/// Short, unique label for a resource path: folder/stem without `assets/<ns>/` or extension.
+pub fn resource_label(name: &str) -> String {
+    let tail = name.splitn(3, '/').nth(2).filter(|_| name.starts_with("assets/")).unwrap_or(name);
+    let tail = tail.strip_suffix(".png.mcmeta").map(|t| format!("{t}.mcmeta")).unwrap_or_else(|| tail.rsplit_once('.').map_or(tail, |(s, _)| s).to_owned());
+    tail.strip_prefix("textures/").map(str::to_owned).unwrap_or(tail)
+}
+
+/// Wrapped chips for related resources; shows `limit` and a toggle for the rest.
+/// Returns the resource name that was clicked.
+pub fn resource_chips(ui: &mut Ui, id: impl std::hash::Hash, names: &[String], limit: usize) -> Option<String> {
+    let id = ui.make_persistent_id(id);
+    let mut expanded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let mut go = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+        let shown = if expanded { names.len() } else { names.len().min(limit) };
+        for name in &names[..shown] {
+            let kind = crate::catalog::kind(name);
+            let text = egui::RichText::new(format!("{} {}", kind_glyph(kind), resource_label(name))).size(12.0).color(SOFT);
+            if ui.add(egui::Button::new(text).corner_radius(CornerRadius::same(255)).stroke(Stroke::new(1.0_f32, kind_color(kind).gamma_multiply(0.35)))).on_hover_text(name).clicked() {
+                go = Some(name.clone());
+            }
+        }
+        if names.len() > limit {
+            let label = if expanded { "접기".to_owned() } else { format!("+{}개 더", names.len() - limit) };
+            if ui.add(Action::ghost(&label).small()).clicked() {
+                expanded = !expanded;
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(id, expanded));
+    go
 }
 
 // ─── Editor building blocks ────────────────────────────────────────────

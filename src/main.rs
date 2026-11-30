@@ -244,7 +244,7 @@ fn report(&mut self,r:Result<()>) {if let Err(e)=r{diagnostics::event("error","r
 fn refresh(&mut self)->Result<()>{self.hud.clear();self.container.clear();self.gui_scaling.clear();self.gui_workspace.invalidate();self.gui_compat.clear();self.version_compare.clear();self.animation.clear();self.timeline.clear();self.entries=if let Some(p)=&self.project{catalog::build(p)?}else{vec![]};self.refs=self.entries.iter().filter_map(|e|{let mut p=e.name.splitn(3,'/');if p.next()? !="assets"{return None;}let ns=p.next()?;let tail=p.next()?;let tail=tail.strip_prefix("textures/").or_else(||tail.strip_prefix("models/"))?;Some(format!("{ns}:{}",tail.rsplit_once('.')?.0))}).collect();self.refs.sort();self.refs.dedup();self.reference_graph=None;self.live.invalidate();self.state_live.invalidate();self.item_live.invalidate();self.groups=groups::build(&self.entries);self.thumbs.reset();Ok(())}
 fn any_dirty(&self)->bool{self.docs.iter().any(Doc::dirty)||self.gui_workspace.dirty()}
 fn project_switch_ok(&mut self)->bool{if self.any_dirty(){self.error=Some("저장하지 않은 편집 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 다시 시도하세요.".into());false}else{true}}
-fn set_project(&mut self,p:Project)->Result<()>{self.status=format!("{} / {}",p.meta.name,p.meta.version);self.clear_preview();self.event_player.stop();self.gui_workspace=Default::default();self.version_compare=Default::default();self.hud=Default::default();self.container=Default::default();self.project=Some(p);self.docs.clear();self.active=None;self.page=0;self.category=Category::All;self.search.clear();self.kind="ALL".into();self.namespace="ALL".into();self.recent.clear();self.selected_group=None;self.refresh()?;if let Some(p)=&self.project{self.settings.prefs.remember(&p.dir);}diagnostics::event("operation_ok","project_opened");Ok(())}
+fn set_project(&mut self,p:Project)->Result<()>{self.status=format!("프로젝트 열림 · {} / {}",p.meta.name,p.meta.version);self.clear_preview();self.event_player.stop();self.gui_workspace=Default::default();self.version_compare=Default::default();self.hud=Default::default();self.container=Default::default();self.project=Some(p);self.docs.clear();self.active=None;self.page=0;self.category=Category::All;self.search.clear();self.kind="ALL".into();self.namespace="ALL".into();self.recent.clear();self.selected_group=None;self.refresh()?;if let Some(p)=&self.project{self.settings.prefs.remember(&p.dir);}diagnostics::event("operation_ok","project_opened");Ok(())}
 fn start_versions(&mut self,ctx:&egui::Context){if self.pending.is_some(){return;}let cache=self.cache.clone();self.pending=Some(job("버전 목록 다운로드",ctx,move|c,_|{let(v,cached)=core::versions(&cache,&c)?;Ok(Outcome::Versions(v,cached))}));}
 fn prepare(&mut self,ctx:&egui::Context,refresh:bool){let Some(v)=self.versions.iter().find(|v|v.id==self.new.version).cloned()else{self.error=Some("버전을 먼저 선택하세요.".into());return};let cache=self.cache.clone();let full=self.new.full;self.pending=Some(job("원본 리소스 준비",ctx,move|c,tx|{let vanilla=Vanilla::open(&cache,&v.id)?.prepare(&v,full,&c,&|s|{let _=tx.send(Message::Progress(s));})?;Ok(if refresh{Outcome::Refreshed(vanilla)}else{Outcome::Prepared(vanilla)})}));}
 fn poll(&mut self){let mut done=None;if let Some(p)=&mut self.pending{loop{match p.rx.try_recv(){Ok(Message::Progress(s))=>{p.label=s;},Ok(Message::Done(x))=>{done=Some(x);break;},Err(mpsc::TryRecvError::Empty)=>break,Err(mpsc::TryRecvError::Disconnected)=>{done=Some(Err(anyhow::anyhow!("Background worker stopped")));break;}}}}if let Some(x)=done{self.pending=None;let r=(||->Result<()>{match x?{Outcome::Versions(v,cached)=>{self.versions=v;if self.new.version.is_empty(){self.new.version=self.versions.iter().find(|v|v.kind=="release").map(|v|v.id.clone()).unwrap_or_default();}self.status=if cached{"캐시된 버전 목록을 사용합니다."}else{"버전 목록 갱신 완료"}.into();},Outcome::Prepared(v)=>{self.manual_format=v.ready.format.unwrap_or((0,0));self.prepared=Some(v);self.status="원본 리소스 준비 완료. 프로젝트를 생성하세요.".into();},Outcome::Refreshed(v)=>{if let Some(p)=&mut self.project{p.vanilla=v;}self.refresh()?;self.status="원본 캐시 갱신 완료".into();},Outcome::Opened(n,b)=>{let mut d=Doc::new(n.clone(),b)?;if let (Some(project),Content::Pixel(pixel))=(&self.project,&mut d.content){match pixel.restore_layers(project,&n,&d.saved){Ok(true)=>self.status="저장된 편집 레이어 복원 완료".into(),Ok(false)=>{},Err(e)=>self.error=Some(format!("레이어 복원 실패 · 합성 PNG로 열었습니다. 기존 레이어 파일은 유지됩니다.\n{e:#}"))}}self.docs.push(d);self.active=Some(self.docs.len()-1);self.recent.retain(|x|x!=&n);self.recent.insert(0,n);self.recent.truncate(100);},Outcome::OpenedModel(n,b)=>{let d=Doc::new(n.clone(),b)?;if !matches!(&d.content,Content::Json{..}){bail!("Model is not JSON");}self.docs.push(d);self.active=Some(self.docs.len()-1);self.recent.retain(|x|x!=&n);self.recent.insert(0,n.clone());self.recent.truncate(100);self.request_preview(n);},Outcome::Exported=>self.status="리소스팩 ZIP 내보내기 완료".into(),Outcome::Imported=>{self.clear_preview();self.docs.clear();self.active=None;self.refresh()?;self.status="ZIP 가져오기 완료".into();},Outcome::ReferenceGraph(n,g)=>{self.reference_graph=Some((n,g));self.status="리소스 참조 분석 완료".into();},Outcome::Compiler(n,d)=>{if let Some(doc)=self.docs.iter_mut().find(|x|x.name==n){if let Content::Shader{diagnostics,compiled,..}=&mut doc.content{*compiled=true;*diagnostics=d;}}self.status="GLSL 컴파일러 검사 완료".into();}}Ok(())})();self.report(r);}}
@@ -527,13 +527,13 @@ fn editor_ui(&mut self,ui:&mut egui::Ui,ctx:&egui::Context,i:usize){let n=self.d
     }
     let response=ui.add(Action::ghost("탭 닫기").icon("✖"));if let Some(smoke)=&mut self.native_smoke{smoke.capture("close",&response);}close=response.clicked();if ui.add_enabled(!matches!(&self.docs[i].content,Content::Sound{preview,..} if preview.draft_dirty()),Action::secondary("외부 파일로 교체").icon("⬇")).clicked(){replace=true;}if ui.add(Action::danger("원본 복원 / 수정본 삭제").icon("⟲")).clicked(){self.confirm_revert=Some(i);}if is_json{let response=ui.toggle_value(&mut self.inspector_open,"◐ 인스펙터").on_hover_text("참조 · 관련 리소스 · 모델 분석 패널");if let Some(smoke)=&mut self.native_smoke{smoke.capture("json-inspector",&response);}}else if is_pixel{let response=ui.toggle_value(&mut self.pixel_inspector_open,"◐ 픽셀 도구").on_hover_text("레이어 · 선택 · 팔레트 · 필터 패널 표시 또는 숨기기");if let Some(smoke)=&mut self.native_smoke{smoke.capture("pixel-inspector",&response);}}});});ui.add_space(4.0);
 if replace{if let Some(path)=rfd::FileDialog::new().pick_file(){let r=(||->Result<()>{let bytes=std::fs::read(path)?;let mut d=Doc::new(n.clone(),bytes)?;d.saved=self.docs[i].saved.clone();d.saved_pixel=self.docs[i].saved_pixel.clone();d.saved_json=self.docs[i].saved_json.clone();if let Content::Pixel(pixel)=&mut d.content{pixel.mark_replaced();}self.docs[i]=d;changed=true;Ok(())})();self.report(r);}}
-let related_names:Vec<(String,String)>=self.entries.iter().find(|e|e.name==n).map(|e|self.entries.iter().filter(|x|x.namespace==e.namespace&&x.name!=n&&(x.group==e.group||x.group.starts_with(&format!("{}_",e.group))||e.group.starts_with(&format!("{}_",x.group)))).take(16).map(|r|(r.name.clone(),format!("{} · {}",r.kind,r.group))).collect()).unwrap_or_default();
+let related_names:Vec<String>=self.entries.iter().find(|e|e.name==n).map(|e|self.entries.iter().filter(|x|x.namespace==e.namespace&&x.name!=n&&(x.group==e.group||x.group.starts_with(&format!("{}_",e.group))||e.group.starts_with(&format!("{}_",x.group)))).take(24).map(|r|r.name.clone()).collect()).unwrap_or_default();
 if is_json{
     let (min,default,max)=ui_kit::inspector_widths(ui.available_width(),360.,620.);
     egui::SidePanel::right(egui::Id::new(("inspector",&n))).resizable(true).default_width(default).min_width(min).max_width(max).frame(ui_kit::inspector_frame()).show_animated_inside(ui,self.inspector_open,|ui|{
         egui::ScrollArea::vertical().id_salt((&n,"inspector")).auto_shrink([false,false]).show(ui,|ui|{
             ui_kit::section_label(ui,"인스펙터");
-            if !related_names.is_empty(){ui_kit::section(ui,"related","🔗","관련 리소스",true,|ui|{ui.horizontal_wrapped(|ui|{for (name,label) in &related_names{if ui.small_button(label).on_hover_text(name).clicked(){go=Some(name.clone());}}});});}
+            if !related_names.is_empty(){ui_kit::section(ui,"related","🔗",&format!("관련 리소스 · {}",related_names.len()),true,|ui|{if let Some(name)=ui_kit::resource_chips(ui,"related_chips",&related_names,8){go=Some(name);}});}
 if let Content::Json{value,..}=&self.docs[i].content { if references::supported(&n) { self.reference_ui(ui,i,&n,value,&mut go,&mut graph_req); } }
 if blockstate::supported(&n){if let Content::Json{value,..}=&self.docs[i].content{if let Some(p)=&self.project{blockstate::show(ui,&p.dir,&n,value,&self.entries,&mut go,&mut state_model_req,&mut state_preview_req);}}}
 if item_definition::supported(&n){if let (Some(p),Content::Json{value,..})=(&self.project,&self.docs[i].content){item_definition::show(ui,&p.dir,&n,value,&self.entries,&mut go,&mut state_model_req,&mut item_preview_req);}}
@@ -541,7 +541,7 @@ if model_resolver::supported(&n)&&matches!(&self.docs[i].content,Content::Json{.
 
         });
     });
-}else if !related_names.is_empty(){ui.horizontal_wrapped(|ui|{ui.label(RichText::new("관련 리소스").size(11.5).color(ui_kit::MUTED));for (name,label) in &related_names{if ui.small_button(label).on_hover_text(name).clicked(){go=Some(name.clone());}}});}
+}else if !related_names.is_empty(){ui_kit::section(ui,("related_inline",&n),"🔗",&format!("관련 리소스 · {}",related_names.len()),false,|ui|{if let Some(name)=ui_kit::resource_chips(ui,"related_chips",&related_names,10){go=Some(name);}});}
 egui::CentralPanel::default().frame(egui::Frame::NONE).show_inside(ui,|ui|{let p=self.project.as_ref().unwrap();
 if n=="pack.mcmeta"{
     if let Content::Json{value,..}=&self.docs[i].content{
@@ -665,8 +665,10 @@ self.header_ui(ctx,blocked);
 self.status_ui(ctx);
 self.sidebar_ui(ctx,blocked);
 self.central_ui(ctx,editor_enabled);self.new_ui(ctx);self.add_ui(ctx);self.tick_preview(ctx);
+// Floating 3D windows belong to one document; show them only while that tab is active.
+let active_name=self.active.and_then(|i|self.docs.get(i)).map(|d|d.name.clone());
 
-if let Some((name,resolved,baked))=&self.resolved_model{
+if let Some((name,resolved,baked))=self.resolved_model.as_ref().filter(|(n,_,_)|active_name.as_deref()==Some(n.as_str())){
     let root_value=self.docs.iter().find(|d|d.name==*name).and_then(|doc|match &doc.content{
         Content::Json{value,..}=>Some(value),
         _=>None
@@ -728,10 +730,10 @@ if let Some((name,resolved,baked))=&self.resolved_model{
         })();
         self.report(result);
     }
-}else if self.preview.open{
+}else if self.preview.open&&self.resolved_model.is_none()&&active_name.is_some()&&active_name.as_deref()==self.live.root.as_deref(){
 let mut open=true;egui::Window::new("3D 모델 작업 공간").id(egui::Id::new("model_viewport")).open(&mut open).show(ctx,|ui|{ui.label(self.live.status().unwrap_or("모델 준비 중…"));});self.preview.open=open;}
 self.tick_item_preview(ctx);
-if self.item_view.open{
+if self.item_view.open&&active_name.is_some()&&active_name.as_deref()==self.item_live.source(){
     if let Some((plan,mesh))=&self.item_snapshot{
         self.item_view.show_item(ctx,plan,mesh,!blocked,self.item_live.status());
     }else{
@@ -744,7 +746,7 @@ if self.item_view.open{
     if !self.item_view.open{self.clear_item_preview();}
 }
 self.tick_state_preview(ctx);
-if self.state_view.open{
+if self.state_view.open&&active_name.is_some()&&active_name.as_deref()==self.state_live.source(){
     if let Some((plan,mesh))=&self.state_snapshot{
         self.state_view.show_state(ctx,plan,mesh,!blocked,self.state_live.status());
     }else{

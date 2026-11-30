@@ -678,10 +678,10 @@ impl Preview{
             }else if !p.sink.is_paused(){ui.ctx().request_repaint_after(Duration::from_millis(50));}
         }
         crate::ui_kit::toolbar_frame().show(ui,|ui|{
-        ui.strong("OGG 사운드 미리보기");
+        ui.label(egui::RichText::new("🔊  OGG 사운드 미리보기").strong().color(crate::ui_kit::TEXT));
         ui.weak(format!("원본 OGG · {} bytes · PCM 초안은 별도 관리",bytes.len()));
         ui.horizontal_wrapped(|ui|{
-            if ui.add_enabled(!self.busy()&&self.draft.is_none()&&self.playback.is_none()&&bytes.len()<=MAX_INPUT,egui::Button::new("파형 분석")).clicked(){self.start(bytes,ui.ctx(),false,false);}
+            if ui.add_enabled(!self.busy()&&self.draft.is_none()&&self.playback.is_none()&&bytes.len()<=MAX_INPUT,crate::ui_kit::Action::secondary("파형 분석").icon("🔊").small()).clicked(){self.start(bytes,ui.ctx(),false,false);}
             if let Some(p)=&self.pending{
                 ui.spinner();
                 if ui.button(if p.playback{"재생 준비 취소"}else if p.editing.is_some(){"편집 준비 취소"}else{"분석 취소"}).clicked(){p.cancel.store(true,Ordering::Relaxed);}
@@ -689,12 +689,12 @@ impl Preview{
         });
         ui.horizontal_wrapped(|ui|{
             if let Some(p)=&self.playback{
-                if ui.button(if p.sink.is_paused(){"재개"}else{"일시정지"}).clicked(){
+                if ui.add(crate::ui_kit::Action::primary(if p.sink.is_paused(){"재개"}else{"일시정지"}).small()).clicked(){
                     if p.sink.is_paused(){p.sink.play();}else{p.sink.pause();}
                     ui.ctx().request_repaint();
                 }
-            }else if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,egui::Button::new("재생")).clicked(){if self.draft.is_some(){self.play_draft();}else{self.start(bytes,ui.ctx(),true,false);}}
-            if ui.add_enabled(self.playback.is_some()||self.pending.as_ref().is_some_and(|p|p.playback),egui::Button::new("정지")).clicked(){self.stop_playback();}
+            }else if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,crate::ui_kit::Action::primary("재생").icon("▶").small()).clicked(){if self.draft.is_some(){self.play_draft();}else{self.start(bytes,ui.ctx(),true,false);}}
+            if ui.add_enabled(self.playback.is_some()||self.pending.as_ref().is_some_and(|p|p.playback),crate::ui_kit::Action::ghost("정지").icon("■").small()).clicked(){self.stop_playback();}
             if ui.add(egui::Slider::new(&mut self.volume,0..=100).text("볼륨 %")).changed(){
                 if let Some(p)=&self.playback{p.sink.set_volume(volume_gain(self.volume));}
             }
@@ -830,7 +830,7 @@ impl Preview{
         ui.separator();
         ui.strong("오디오 편집 (PCM 초안)");
         if self.draft.is_none(){
-            if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,egui::Button::new("편집 시작 · 모노/스테레오")).clicked(){self.start(bytes,ui.ctx(),false,true);}
+            if ui.add_enabled(!self.busy()&&bytes.len()<=MAX_INPUT,crate::ui_kit::Action::secondary("편집 시작 · 모노/스테레오").icon("✏").small()).clicked(){self.start(bytes,ui.ctx(),false,true);}
         }else{
             ui.weak("편집 초안은 저장에 성공할 때까지 유지됩니다. OGG 인코딩은 손실 압축이며 원본 태그는 유지되지 않습니다.");
             let (undo,redo)=self.draft.as_ref().map(|d|(!d.undo.is_empty(),!d.redo.is_empty())).unwrap_or_default();
