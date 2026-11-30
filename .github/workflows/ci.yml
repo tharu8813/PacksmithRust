@@ -52,6 +52,10 @@ jobs:
           $rejected = $false
           try { ./scripts/verify_distribution.ps1 -RequireSigned -ExpectedThumbprint ("A" * 40) } catch { $rejected = $true }
           if (-not $rejected) { throw "Unsigned CI artifacts unexpectedly passed strict signing policy" }
+          if (Test-Path -LiteralPath "dist/release-verification.json") { throw "Failed verification left stale success report" }
+          ./scripts/verify_distribution.ps1
+          $report = Get-Content -LiteralPath "dist/release-verification.json" -Raw | ConvertFrom-Json
+          if ($report.policy -ne "unsigned_preview_allowed" -or $report.public_release_approved -ne $false -or $report.payload_inventory.dependency_count -le 0 -or $report.portable_zip.manifest_sha256 -notmatch '\A[0-9a-f]{64}\z') { throw "Missing or inconsistent final preview verification evidence" }
       - name: Ensure application version and lockfile were not changed
         run: git diff --exit-code -- Cargo.toml Cargo.lock
       - uses: actions/upload-artifact@v4

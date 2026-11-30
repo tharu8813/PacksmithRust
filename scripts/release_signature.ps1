@@ -86,3 +86,71 @@ function Write-PacksmithVerificationReport {
         if (Test-Path -LiteralPath $tmp -PathType Leaf) { Remove-Item -LiteralPath $tmp -Force }
     }
 }
+
+# The hashes bind bytes to a manifest, not the consistency of those documents.
+# Validate the generated inventories against each other and the current lockfile.
+function Test-PacksmithPayloadInventory {
+    param(
+        [Parameter(Mandatory)][string]$Payload,
+        [Parameter(Mandatory)]$Manifest,
+        [Parameter(Mandatory)][string]$ExpectedTarget,
+        [Parameter(Mandatory)][string]$ExpectedLockHash
+    )
+    $inventory = Get-Content -LiteralPath (Join-Path $Payload "dependency-inventory.json") -Raw | ConvertFrom-Json
+    $notices = Get-Content -LiteralPath (Join-Path $Payload "third-party-index.json") -Raw | ConvertFrom-Json
+    if ($inventory.schema_version -ne 1 -or $notices.schema_version -ne 1 -or
+        $inventory.target -cne $ExpectedTarget -or
+        $ExpectedLockHash -notmatch '^[0-9A-Fa-f]{64}$' -or
+        $inventory.cargo_lock_sha256 -ne $ExpectedLockHash -or
+        $Manifest.dependency_inventory.cargo_lock_sha256 -ne $ExpectedLockHash) {
+        throw "Payload dependency schema, target or current lockfile mismatch"
+    }
+    $dependencies = @($inventory.dependencies)
+    $packages = @($notices.packages)
+    if ($dependencies.Count -eq 0 -or $dependencies.Count -ne $packages.Count -or
+        $dependencies.Count -ne $inventory.dependency_count -or
+        $dependencies.Count -ne $notices.package_count -or
+        $dependencies.Count -ne $Manifest.dependency_inventory.count) {
+        throw "Payload dependency/notice package count mismatch"
+    }
+    $missing = 0
+    $noText = 0
+    $warnings = 0
+    $noticeFiles = 0L
+    for ($i = 0; $i -lt $dependencies.Count; $i++) {
+        $dep = $dependencies[$i]
+        $row = $packages[$i]
+        # Generated from the same sorted Cargo graph. Compare in order to
+        # retain multiplicity even for equal name/version from different sources.
+        if ([string]::IsNullOrWhiteSpace($dep.name) -or [string]::IsNullOrWhiteSpace($dep.version) -or
+            $dep.name -cne $row.package -or $dep.version -cne $row.version -or
+            $dep.declared_license -cne $row.declared_license) {
+            throw "Payload dependency/notice row mismatch at index $i"
+        }
+        if ([string]::IsNullOrWhiteSpace($dep.declared_license)) { $missing++ }
+        if ($null -eq $row.files -or $null -eq $row.review_notes) { throw "Missing notice lists at index $i" }
+        $fileCount = @($row.files).Count
+        $noticeFiles += $fileCount
+        if ($fileCount -eq 0) { $noText++ }
+        if (@($row.review_notes).Count -gt 0) { $warnings++ }
+    }
+    if ($missing -ne $inventory.missing_declared_license_count -or
+        $missing -ne $Manifest.dependency_inventory.missing_declared_license_count -or
+        $noticeFiles -ne $notices.notice_file_count -or
+        $noticeFiles -ne $Manifest.third_party_notices.file_count -or
+        $noText -ne $notices.packages_without_collected_text -or
+        $noText -ne $Manifest.third_party_notices.packages_without_collected_text -or
+        $warnings -ne $notices.packages_with_collection_warnings -or
+        $warnings -ne $Manifest.third_party_notices.packages_with_collection_warnings) {
+        throw "Payload inventory summary counts mismatch"
+    }
+    [ordered]@{
+        target = $ExpectedTarget
+        cargo_lock_sha256 = $ExpectedLockHash.ToLowerInvariant()
+        dependency_count = $dependencies.Count
+        missing_declared_license_count = $missing
+        notice_file_count = $noticeFiles
+        packages_without_collected_text = $noText
+        packages_with_collection_warnings = $warnings
+    }
+}

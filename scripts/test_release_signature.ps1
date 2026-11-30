@@ -59,6 +59,56 @@ try {
     $manifest.dependency_inventory.name = "dependency-inventory.json"
     Test-PacksmithPayloadHashes -Payload $payload -Manifest $manifest
 
+    # Generated metadata can be internally inconsistent even if its hashes
+    # have been recomputed. Use a pair of inventory rows including missing text.
+    $lockHash = $hashes["Cargo.lock"]
+    $target = "x86_64-pc-windows-msvc"
+    $inventory = @{
+        schema_version=1; target=$target; cargo_lock_sha256=$lockHash; dependency_count=2; missing_declared_license_count=1
+        dependencies=@(@{name="a";version="1.0.0";declared_license="MIT"},@{name="b";version="2.0.0";declared_license=$null})
+    }
+    $noticeIndex = @{
+        schema_version=1; package_count=2; notice_file_count=1; packages_without_collected_text=1; packages_with_collection_warnings=1
+        packages=@(
+            @{package="a";version="1.0.0";declared_license="MIT";files=@(@{path="third-party/0001-001.txt"});review_notes=@()},
+            @{package="b";version="2.0.0";declared_license=$null;files=@();review_notes=@("manual review")}
+        )
+    }
+    $manifest.dependency_inventory.count=2
+    $manifest.dependency_inventory.missing_declared_license_count=1
+    $manifest.third_party_notices.file_count=1
+    $manifest.third_party_notices.packages_without_collected_text=1
+    $manifest.third_party_notices.packages_with_collection_warnings=1
+    function Write-InventoryFixture {
+        $inventory | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $payload "dependency-inventory.json") -Encoding UTF8
+        $noticeIndex | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $payload "third-party-index.json") -Encoding UTF8
+        $manifest.dependency_inventory.sha256=(Get-FileHash -LiteralPath (Join-Path $payload "dependency-inventory.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manifest.third_party_notices.index_sha256=(Get-FileHash -LiteralPath (Join-Path $payload "third-party-index.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+        Test-PacksmithPayloadHashes -Payload $payload -Manifest $manifest
+    }
+    Write-InventoryFixture
+    $evidence=Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash
+    if ($evidence.dependency_count -ne 2 -or $evidence.packages_without_collected_text -ne 1) { throw "Inventory evidence mismatch" }
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget "i686-pc-windows-msvc" -ExpectedLockHash $lockHash }
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash ("0"*64) }
+    $noticeIndex.packages[0].version="9.0.0"
+    Write-InventoryFixture
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash }
+    $noticeIndex.packages[0].version="1.0.0"
+    $noticeIndex.packages[0].declared_license="Apache-2.0"
+    Write-InventoryFixture
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash }
+    $noticeIndex.packages[0].declared_license="MIT"
+    $noticeIndex.packages_without_collected_text=0
+    Write-InventoryFixture
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash }
+    $noticeIndex.packages_without_collected_text=1
+    Write-InventoryFixture
+    $manifest.dependency_inventory.count=3
+    Assert-Rejected { Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash }
+    $manifest.dependency_inventory.count=2
+    [void](Test-PacksmithPayloadInventory -Payload $payload -Manifest $manifest -ExpectedTarget $target -ExpectedLockHash $lockHash)
+
     $reportPath = Join-Path $root "release-verification.json"
     Write-PacksmithVerificationReport -Path $reportPath -Report @{version="old";public_release_approved=$false}
     Assert-Rejected { Write-PacksmithVerificationReport -Path $reportPath -Report @{version="unexpected"} }
