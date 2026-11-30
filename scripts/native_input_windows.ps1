@@ -197,20 +197,24 @@ public static class PacksmithSmokeInput {
                 "search" { Wait-TextFocus $step; Send-Text "test.fsh" }
                 "edit" { Wait-TextFocus $step; Send-Chord 0x23; Send-Key 0x0D; Send-Text "// input smoke" }
                 "keyboard-tab" {
-                    $ack = Join-Path $InputDirectory "focus-$step.txt"
-                    for ($attempt=0; $attempt -lt 16; $attempt++) {
+                    $focused = $false
+                    for ($attempt=1; $attempt -le 16; $attempt++) {
+                        $ack = Join-Path $InputDirectory "tab-$step-$attempt.txt"
                         Send-Key 0x09
                         $wait = [Diagnostics.Stopwatch]::StartNew()
-                        while (-not (Test-Path -LiteralPath $ack -PathType Leaf) -and $wait.Elapsed.TotalMilliseconds -lt 350) {
+                        while (-not (Test-Path -LiteralPath $ack -PathType Leaf)) {
                             Assert-Focus
+                            if ($wait.Elapsed.TotalSeconds -gt 3) { throw "Tab release not acknowledged at attempt $attempt" }
                             Start-Sleep -Milliseconds 25
                         }
-                        if (Test-Path -LiteralPath $ack -PathType Leaf) { break }
+                        $status = Get-Content -LiteralPath $ack -Raw
+                        if ($status -ceq "focused") { $focused = $true; break }
+                        if ($status -cne "not-focused") { throw "Invalid Tab release acknowledgment" }
                     }
-                    if (-not (Test-Path -LiteralPath $ack -PathType Leaf)) { throw "Document tab keyboard focus not acknowledged" }
-                    Wait-TextFocus $step
+                    if (-not $focused) { throw "Document tab keyboard focus not acknowledged" }
+                    Assert-Focus
                     Send-Key 0x0D
-                    Write-Host "Activated compact document tab by keyboard"
+                    Write-Host "Sent Enter after acknowledged Tab release; awaiting document activation"
                 }
                 "next-tab" { Send-Chord 0x22 }
                 "previous-tab" { Send-Chord 0x21 }

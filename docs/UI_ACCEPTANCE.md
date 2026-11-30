@@ -62,3 +62,7 @@ Use a disposable project and back up real projects before testing. Record commit
 ## Handoff
 
 Automated UI implementation and regression milestone is accepted for the above environments. Physical release acceptance remains open. The planned version-compatibility and distribution-hardening implementation stages have been exercised by CI through PR #177. See [release readiness](RELEASE_READINESS.md) for remaining public-release blockers. Prioritize physical release-build acceptance, real client tests, accessibility and measured performance next. Keep 28 input stages, idle budget, framebuffer and clean-exit gates mandatory; do not lower checks to hide regressions. Reopen UI tasks when manual evidence identifies defects.
+
+## Keyboard focus handshake hardening (pending CI)
+
+PR #189 initial push #985 timed out in Windows Mesa input stage 13 after 25 command stages. Same head #986 passed all jobs. Tab and focus were observed but activation did not complete. To avoid an outstanding Tab racing a stale focus acknowledgment, both drivers now wait for a numbered acknowledgment of each actual Tab release and current widget focus before retrying traversal or sending Enter. Maximum 16 attempts, three seconds per acknowledgment within unchanged overall deadlines. The next stage still requires actual active document state, no programmatic focus or activation. Timeout diagnostics record live focus, observed Enter and tab click. This addresses a plausible timing race; the precise original missed activation mechanism is not proven. Corrected CI pending.

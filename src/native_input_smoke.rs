@@ -17,20 +17,32 @@ const PANEL_PNG:&str="assets/smoke/textures/block/native_panel.png";
 const PANEL_SHADER:&str="assets/smoke/shaders/core/native_panel.fsh";
 const PANEL_SOURCE:&str="#version 150\nvoid main(){\n";
 const PANEL_COLOR:[u8;4]=[21,72,143,255];
+// A Tab attempt is acknowledged only after its release has reached the
+// actual UI. Never queue a second Tab based on a wall-clock focus timeout.
+#[derive(Default)]
+struct TabHandshake{pending:bool,attempts:u32}
+impl TabHandshake{
+    fn pressed(&mut self){self.pending=true;}
+    fn released(&mut self,focused:bool)->Option<(u32,&'static str)>{
+        if !self.pending{return None;}
+        self.pending=false;self.attempts+=1;
+        Some((self.attempts,if focused{"focused"}else{"not-focused"}))
+    }
+}
 #[derive(Serialize)]
 struct Command{step:u32,action:&'static str,x:i32,y:i32}
-pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>,resize_requested:bool,compact_ready:bool,tab_seen:bool,viewport_size:egui::Vec2}
+pub(crate) struct Input{dir:PathBuf,stage:u32,issued:bool,last_center:Option<(i32,i32)>,focused:bool,search_len:usize,search_prefix:bool,pointer_ready:bool,observations:u32,last_observation:Option<String>,batch_ready:bool,recovery_dir:Option<PathBuf>,resize_requested:bool,compact_ready:bool,tab_seen:bool,tab_handshake:TabHandshake,tab_focus_now:bool,enter_seen:bool,tab_clicked:bool,viewport_size:egui::Vec2}
 impl Input{
     pub(crate) fn from_env()->Result<Option<Self>>{
         let Some(dir)=std::env::var_os("PACKSMITH_NATIVE_INPUT_DIR")else{return Ok(None);};
         let dir=PathBuf::from(dir);
         ensure!(dir.is_absolute()&&dir.is_dir(),"Expected existing absolute smoke input directory");
         ensure!(std::fs::read_dir(&dir)?.next().is_none(),"Smoke input directory must be empty");
-        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false,recovery_dir:None,resize_requested:false,compact_ready:false,tab_seen:false,viewport_size:egui::Vec2::ZERO}))
+        Ok(Some(Self{dir,stage:0,issued:false,last_center:None,focused:false,search_len:0,search_prefix:true,pointer_ready:false,observations:0,last_observation:None,batch_ready:false,recovery_dir:None,resize_requested:false,compact_ready:false,tab_seen:false,tab_handshake:Default::default(),tab_focus_now:false,enter_seen:false,tab_clicked:false,viewport_size:egui::Vec2::ZERO}))
     }
     pub(crate) fn completed(&self)->u32{self.stage}
     pub(crate) fn active(&self)->bool{self.stage<STEPS}
-    pub(crate) fn diagnostic(&self)->String{format!("issued={}, pointer_ready={}, widget_focus={}, search_len={}, expected_prefix={}, compact_ready={}, viewport={:?}, tab_seen={}",self.issued,self.pointer_ready,self.focused,self.search_len,self.search_prefix,self.compact_ready,self.viewport_size,self.tab_seen)}
+    pub(crate) fn diagnostic(&self)->String{format!("issued={}, pointer_ready={}, widget_focus={}, search_len={}, expected_prefix={}, compact_ready={}, viewport={:?}, tab_seen={}, tab_attempts={}, tab_pending={}, tab_focus_now={}, enter_seen={}, tab_clicked={}",self.issued,self.pointer_ready,self.focused,self.search_len,self.search_prefix,self.compact_ready,self.viewport_size,self.tab_seen,self.tab_handshake.attempts,self.tab_handshake.pending,self.tab_focus_now,self.enter_seen,self.tab_clicked)}
     pub(crate) fn capture(&mut self,target:&str,response:&egui::Response)->Result<()>{
         if !response.enabled(){return Ok(());}
         let (expected,action)=match self.stage{
@@ -70,7 +82,20 @@ impl Input{
                     self.pointer_ready=true;
                 }
             }
-            if (matches!(self.stage,1|3)||(self.stage==13&&self.tab_seen))&&response.has_focus()&&!self.focused{
+            if self.stage==13{
+                self.tab_focus_now=response.has_focus();
+                self.enter_seen|=response.ctx.input(|i|i.key_pressed(egui::Key::Enter));
+                self.tab_clicked|=response.clicked();
+                if response.ctx.input(|i|i.key_released(egui::Key::Tab)){
+                    if let Some((attempt,status))=self.tab_handshake.released(self.tab_focus_now){
+                        let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
+                        tmp.write_all(status.as_bytes())?;tmp.as_file().sync_all()?;
+                        tmp.persist_noclobber(self.dir.join(format!("tab-{}-{attempt}.txt",self.stage)))?;
+                        self.focused=self.tab_focus_now;
+                    }
+                }
+            }
+            if matches!(self.stage,1|3)&&response.has_focus()&&!self.focused{
                 // Acknowledge egui focus, not just foreground OS window.
                 // No content is written, and no programmatic focus is requested.
                 let mut tmp=tempfile::NamedTempFile::new_in(&self.dir)?;
@@ -152,7 +177,7 @@ impl Input{
         if self.stage==13{
             self.viewport_size=ctx.screen_rect().size();
             ensure!((self.viewport_size.x-960.0).abs()<=4.0&&(self.viewport_size.y-640.0).abs()<=4.0,"Compact viewport changed during keyboard navigation");
-            if self.issued&&ctx.input(|i|i.key_pressed(egui::Key::Tab)){self.tab_seen=true;}
+            if self.issued&&ctx.input(|i|i.key_pressed(egui::Key::Tab)){self.tab_seen=true;self.tab_handshake.pressed();}
         }
         if self.stage>=14{
             self.viewport_size=ctx.screen_rect().size();
@@ -282,5 +307,19 @@ impl Input{
         };
         if advance{self.stage+=1;self.issued=false;self.last_center=None;self.focused=false;self.pointer_ready=false;self.observations=0;self.last_observation=None;}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::TabHandshake;
+    #[test]fn tab_attempt_acknowledges_release_once_and_current_focus(){
+        let mut h=TabHandshake::default();
+        assert_eq!(h.released(true),None);
+        h.pressed();h.pressed(); // repeated press does not create another attempt
+        assert_eq!(h.released(false),Some((1,"not-focused")));
+        assert_eq!(h.released(true),None);
+        h.pressed();assert_eq!(h.released(true),Some((2,"focused")));
+        assert_eq!(h.attempts,2);assert!(!h.pending);
     }
 }
