@@ -200,7 +200,24 @@ impl RawTextures{
     }
     unsafe fn destroy(self,gl:&glow::Context){for t in [self.normal,self.specular].into_iter().flatten(){gl.delete_texture(t);}}
 }
-struct Gpu{program:glow::Program,pbr_program:Option<glow::Program>,pbr_error:Option<String>,materials:BTreeMap<egui::TextureId,RawTextures>,vao:glow::VertexArray,vbo:glow::Buffer}
+// The VBO belongs to this GPU instance and is only written here. Compare
+// exact native bytes, not floating point equality or a potentially colliding
+// hash: signed zeros and NaN payloads are part of the uploaded representation.
+#[derive(Default)]
+struct VertexUpload{bytes:Vec<u8>,initialized:bool}
+impl VertexUpload{
+    fn update(&mut self,data:&[f32])->bool{
+        if self.initialized&&self.bytes.len()==data.len()*4&&self.bytes.chunks_exact(4).zip(data).all(|(old,value)|old==value.to_ne_bytes().as_slice()){
+            return false;
+        }
+        self.bytes.clear();
+        self.bytes.reserve(data.len()*4);
+        for value in data{self.bytes.extend_from_slice(&value.to_ne_bytes());}
+        self.initialized=true;
+        true
+    }
+}
+struct Gpu{program:glow::Program,pbr_program:Option<glow::Program>,pbr_error:Option<String>,materials:BTreeMap<egui::TextureId,RawTextures>,vao:glow::VertexArray,vbo:glow::Buffer,vertex_upload:VertexUpload}
 impl Gpu{
     unsafe fn program(gl:&glow::Context,prefix:&str,fragment:&str)->Result<glow::Program,String>{
         let program=gl.create_program()?;
@@ -231,7 +248,7 @@ impl Gpu{
             gl.vertex_attrib_pointer_f32(loc,n,glow::FLOAT,false,(STRIDE*4)as i32,offset);
         }
         gl.bind_vertex_array(None);
-        Ok(Self{program,pbr_program:None,pbr_error:None,materials:BTreeMap::new(),vao,vbo})
+        Ok(Self{program,pbr_program:None,pbr_error:None,materials:BTreeMap::new(),vao,vbo,vertex_upload:Default::default()})
     }
     unsafe fn compile(gl:&glow::Context,fragment:&str)->Result<glow::Program,String>{
         Self::program(gl,"#version 330 core",fragment).or_else(|first|Self::program(gl,"#version 300 es\nprecision highp float;",fragment).map_err(|second|format!("{first}; {second}")))
@@ -267,9 +284,9 @@ impl Gpu{
         gl.disable(glow::BLEND);gl.disable(glow::CULL_FACE);
         gl.use_program(Some(program));gl.bind_vertex_array(Some(self.vao));
         gl.bind_buffer(glow::ARRAY_BUFFER,Some(self.vbo));
-        let mut bytes=Vec::with_capacity(packet.data.len()*4);
-        for value in &packet.data{bytes.extend_from_slice(&value.to_ne_bytes());}
-        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER,&bytes,glow::STREAM_DRAW);
+        if self.vertex_upload.update(&packet.data){
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER,&self.vertex_upload.bytes,glow::STREAM_DRAW);
+        }
         gl.uniform_1_i32(gl.get_uniform_location(program,"tex").as_ref(),0);
         gl.uniform_1_i32(gl.get_uniform_location(program,"wire").as_ref(),i32::from(wire));
         if let Some(s)=active{
@@ -364,6 +381,38 @@ mod tests{
             m.surfaces.push(Surface{element:i,direction:Direction::South,first_index:m.indices.len(),texture:Some("tex".into()),tint_index:None,cull_face:None,shade:true});
             m.indices.extend([base,base+1,base+2,base,base+2,base+3]);
         }m
+    }
+    #[test]fn vertex_upload_reuses_exact_bytes_and_handles_empty_and_bit_changes(){
+        let mut cache=VertexUpload::default();
+        assert!(cache.update(&[]));assert!(!cache.update(&[]));
+        let nan=f32::from_bits(0x7fc0_0001);
+        let data=[0.,1.,nan];
+        assert!(cache.update(&data));
+        let expected:Vec<u8>=data.iter().flat_map(|x|x.to_ne_bytes()).collect();
+        assert_eq!(cache.bytes,expected);
+        assert!(!cache.update(&data));
+        assert!(cache.update(&[-0.,1.,nan]));assert!(!cache.update(&[-0.,1.,nan]));
+        assert!(cache.update(&[-0.,1.,f32::from_bits(0x7fc0_0002)]));
+        assert!(cache.update(&[1.]));assert!(!cache.update(&[1.]));
+        assert!(cache.update(&[]));assert!(!cache.update(&[]));
+        // A fresh GL buffer always receives its first packet.
+        assert!(VertexUpload::default().update(&[]));
+    }
+    #[test]fn vertex_upload_changes_for_projection_selection_and_alpha_pass(){
+        let mesh=fixture();let tex=|_:Option<&str>|Some((egui::TextureId::Managed(0),AlphaMode::Opaque));
+        let mut cache=VertexUpload::default();
+        let a=packet_selected(&mesh,[0.;3],1.,[1.;2],|p|p,false,false,tex,None);
+        assert!(cache.update(&a.data));assert!(!cache.update(&a.data));
+        let b=packet_selected(&mesh,[0.;3],1.,[2.,1.],|p|p,false,false,tex,None);
+        assert!(cache.update(&b.data));
+        let c=packet_selected(&mesh,[0.;3],1.,[2.,1.],|p|p,false,false,tex,Some(0));
+        assert!(cache.update(&c.data));
+        let d=packet_selected(&mesh,[0.;3],1.,[2.,1.],|p|p,false,false,|_|Some((egui::TextureId::Managed(0),AlphaMode::Translucent)),Some(0));
+        assert!(cache.update(&d.data));assert!(!cache.update(&d.data));
+        // Fresh batches are still used even if texture identity changes with
+        // identical vertices; the cache concerns only the vertex buffer.
+        let e=packet_selected(&mesh,[0.;3],1.,[2.,1.],|p|p,false,false,|_|Some((egui::TextureId::Managed(42),AlphaMode::Translucent)),Some(0));
+        assert!(!cache.update(&e.data));assert_eq!(e.batches[0].texture,egui::TextureId::Managed(42));
     }
     #[test]fn near_depth_is_smaller_and_texture_batches_merge(){
         let p=packet(&fixture(),[0.;3],1.,[1.;2],|x|x,false,true,|_|Some((egui::TextureId::Managed(0),AlphaMode::Opaque)));

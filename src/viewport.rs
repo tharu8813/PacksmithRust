@@ -30,10 +30,11 @@ fn decode(path:&Path)->Result<ColorImage>{
 fn preview_image(image:&image::RgbaImage)->ColorImage{
     let (w,h)=image.dimensions();
     // Preserve pixel art and the source aspect ratio. Animation strips remain intact.
-    let rgba=if w.max(h)>PREVIEW_SIDE{
-        let scale=PREVIEW_SIDE as f32/w.max(h) as f32;
-        image::imageops::resize(image,((w as f32*scale).round()as u32).max(1),((h as f32*scale).round()as u32).max(1),image::imageops::FilterType::Nearest)
-    }else{image.clone()};
+    if w.max(h)<=PREVIEW_SIDE{
+        return ColorImage::from_rgba_unmultiplied([w as usize,h as usize],image.as_raw());
+    }
+    let scale=PREVIEW_SIDE as f32/w.max(h) as f32;
+    let rgba=image::imageops::resize(image,((w as f32*scale).round()as u32).max(1),((h as f32*scale).round()as u32).max(1),image::imageops::FilterType::Nearest);
     ColorImage::from_rgba_unmultiplied([rgba.width()as usize,rgba.height()as usize],rgba.as_raw())
 }
 pub fn prepare(project:&Project,mesh:&Mesh,cancel:&AtomicBool)->Result<Prepared>{
@@ -88,11 +89,14 @@ struct Camera{yaw:f32,pitch:f32,zoom:f32}
 impl Default for Camera{fn default()->Self{Self{yaw:35f32.to_radians(),pitch:25f32.to_radians(),zoom:1.}}}
 impl Camera{
     // The camera is located in positive view Z; larger Z is nearer.
-    fn rotate(self,p:[f32;3])->[f32;3]{
+    fn rotation(self)->impl Fn([f32;3])->[f32;3]{
         let (sy,cy)=self.yaw.sin_cos();let(sp,cp)=self.pitch.sin_cos();
-        let x=p[0]*cy-p[2]*sy;let z=p[0]*sy+p[2]*cy;
-        [x,p[1]*cp-z*sp,p[1]*sp+z*cp]
+        move|p|{
+            let x=p[0]*cy-p[2]*sy;let z=p[0]*sy+p[2]*cy;
+            [x,p[1]*cp-z*sp,p[1]*sp+z*cp]
+        }
     }
+    fn rotate(self,p:[f32;3])->[f32;3]{self.rotation()(p)}
     fn orbit(&mut self,delta:Vec2){
         self.yaw=(self.yaw-delta.x*0.012).rem_euclid(std::f32::consts::TAU);
         self.pitch=(self.pitch+delta.y*0.012).clamp(-1.5,1.5);
@@ -834,7 +838,8 @@ impl Preview{
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
         let gpu=self.use_depth&&self.depth.error().is_none();
-        let hit=crate::picking::pick(mesh,[(pos.x-rect.center().x)/scale,(rect.center().y-pos.y)/scale],|p|self.camera.rotate(std::array::from_fn(|k|p[k]-center[k])),|n|self.camera.rotate(n),self.two_sided,|path,uv|{
+        let rotate=self.camera.rotation();
+        let hit=crate::picking::pick(mesh,[(pos.x-rect.center().x)/scale,(rect.center().y-pos.y)/scale],|p|rotate(std::array::from_fn(|k|p[k]-center[k])),|n|rotate(n),self.two_sided,|path,uv|{
             let alpha=path.and_then(|n|self.alpha_masks.get(n)).map_or(255,|m|m.sample(uv));
             if gpu&&!self.blend_alpha{alpha>=128}else{alpha>0}
         });
@@ -846,7 +851,7 @@ impl Preview{
         let(center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
         let depth_range=mesh.vertices.iter().map(|v|(0..3).map(|i|(v.position[i]-center[i]).powi(2)).sum::<f32>().sqrt()).fold(diameter,f32::max).max(0.001)*1.001;
-        let mut packet=crate::depth_preview::packet_selected(mesh,center,depth_range,[2.*scale/rect.width(),2.*scale/rect.height()],|p|self.camera.rotate(p),self.two_sided,self.unlit,|path|{
+        let mut packet=crate::depth_preview::packet_selected(mesh,center,depth_range,[2.*scale/rect.width(),2.*scale/rect.height()],self.camera.rotation(),self.two_sided,self.unlit,|path|{
             use crate::depth_preview::AlphaMode;
             if let Some((name,t))=path.and_then(|n|self.textures.get(n).map(|t|(n,t))){
                 let mode=self.alpha_modes.get(name).copied().unwrap_or(AlphaMode::Opaque);
@@ -860,16 +865,17 @@ impl Preview{
     fn paint(&self,painter:&egui::Painter,rect:Rect,mesh:&Mesh,bounds:([f32;3],[f32;3])){
         let (center,diameter)=framing(bounds);
         let scale=rect.width().min(rect.height())*0.8*self.camera.zoom/diameter;
+        let rotate=self.camera.rotation();
         let mut projected=Vec::with_capacity(mesh.vertices.len());
         for v in &mesh.vertices{
-            let p=self.camera.rotate(std::array::from_fn(|i|v.position[i]-center[i]));
+            let p=rotate(std::array::from_fn(|i|v.position[i]-center[i]));
             projected.push((rect.center()+Vec2::new(p[0]*scale,-p[1]*scale),p[2]));
         }
         let mut surfaces=Vec::new();
         for (i,s) in mesh.surfaces.iter().enumerate(){
             let Some(indices)=mesh.indices.get(s.first_index..s.first_index+6)else{continue;};
             if indices.iter().any(|&j|j as usize>=projected.len()){continue;}
-            let normal=self.camera.rotate(mesh.vertices[indices[0]as usize].normal);
+            let normal=rotate(mesh.vertices[indices[0]as usize].normal);
             if !self.two_sided&&normal[2]<=0.00001{continue;}
             let depth=indices.iter().map(|&j|projected[j as usize].1).sum::<f32>()/6.;
             surfaces.push((depth,i,normal));
@@ -922,6 +928,23 @@ mod tests{
         let mut c=Camera::default();c.orbit(Vec2::new(10000.,10000.));
         assert!(c.pitch<=1.5);assert!((0.0..std::f32::consts::TAU).contains(&c.yaw));
         let r=c.rotate([1.,2.,3.]);assert!((r.iter().map(|x|x*x).sum::<f32>()-14.).abs()<1e-4);
+    }
+    #[test]fn reusable_camera_rotation_matches_original_formula(){
+        for (yaw,pitch) in [(0.,0.),(0.7,0.4),(3.2,-1.5)]{
+            let camera=Camera{yaw,pitch,zoom:1.};let rotate=camera.rotation();
+            let (sy,cy)=yaw.sin_cos();let(sp,cp)=pitch.sin_cos();
+            for p in [[0.,0.,0.],[1.,2.,3.],[-2.,9.,-4.]]{
+                let x=p[0]*cy-p[2]*sy;let z=p[0]*sy+p[2]*cy;
+                let expected=[x,p[1]*cp-z*sp,p[1]*sp+z*cp];
+                assert_eq!(rotate(p).map(f32::to_bits),expected.map(f32::to_bits));
+            }
+        }
+    }
+    #[test]fn small_preview_preserves_rgba_conversion(){
+        let source=image::RgbaImage::from_fn(17,9,|x,y|image::Rgba([x as u8,y as u8,87,((x+y)*5)as u8]));
+        let expected=ColorImage::from_rgba_unmultiplied([17,9],source.as_raw());
+        let actual=preview_image(&source);
+        assert_eq!(actual.size,expected.size);assert_eq!(actual.pixels,expected.pixels);
     }
     #[test]fn preview_decode_preserves_aspect_and_alpha(){
         let t=tempfile::tempdir().unwrap();let path=t.path().join("test.png");
