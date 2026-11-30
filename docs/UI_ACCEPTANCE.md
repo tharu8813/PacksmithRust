@@ -21,11 +21,15 @@ Idle counts exclude boundary updates after 3 s settling; at most 20 interior upd
 
 PR [#177](https://github.com/tharu8813/PacksmithRust/pull/177) exact head `fd664c4e9828031ccf868b28acc573ac98346375`, CI [#935](https://github.com/tharu8813/PacksmithRust/actions/runs/46364386911), passed all three required jobs. Windows Rust tests: 542 passed, 0 failed, 4 ignored; Linux pinned live Minecraft tests: 4 passed. Linux X11 report: 960×640, 394 frames, 288 sampled colors, 10 editor command and 28 native input stages, clean exit, 1 interior update in 2024 ms. The required Windows Mesa input/idle checks passed; the ordinary hosted system OpenGL diagnostic again logged the OpenGL 2.0+ requirement error. The non-gating workflow step's success does not mean that the diagnostic application launched successfully. Earlier physical desktop evidence below remains limited to its recorded commit and debug build.
 
-## Native preview lifecycle extension (pending CI)
+## Native preview lifecycle extension (verified)
 
-Initial #975/#976 failed at stage 12 in both required native GUI jobs because the renderer used the legacy GL_DEPTH_BITS query in a core context. Correct the production query to the actual draw framebuffer's depth attachment size; retain the minimum 16 bits and all 16 command/28 OS input checks. Corrected native CI pending.
+Initial #975/#976 failed at stage 12 in both required native GUI jobs because the renderer used the legacy GL_DEPTH_BITS query in a core context. Correct the production query to the actual draw framebuffer's depth attachment size; retain the minimum 16 bits and all 16 command/28 OS input checks. Corrected exact-head CI #977/#978 passed; #978 Windows Mesa report had 16 command and 28 input stages, Linux X11 report had 16 command and 28 input stages, 533 frames, 960×640, 236 sampled colors, clean exit and 1 interior idle update in 2014 ms.
 
 The command-level native fixture now adds six stages after the original ten: open a generated local cube model with a 16x16 texture, request its real background preview, wait for a nonempty vertex snapshot produced by the actual Glow callback, close the window via its open flag, verify the session and GL state are retired, reopen and draw, then close the clean model tab and verify retirement again. The original clean language tab is restored before the unchanged 28 OS input stages. Windows and Linux report validators require 16 command stages. This is not an OS click on the window close button, a framebuffer comparison of the model, a VRAM measurement, or physical hardware acceptance. Existing historical 10-stage evidence is retained below.
+
+## Project isolation extension (pending CI)
+
+Extend the native command workflow to 25 stages with two isolated projects sharing the same model and PNG paths but different geometry and texture dimensions. Observe the original real GL draw and square thumbnail, start another actual preview worker, switch via the normal clean-project path while its receiver is still occupied, verify CPU session/caches cleared and GL state retired, drain the old generation, open and draw the second model, check half-width geometry and 8x16 texture with tall thumbnail, return to the first project and verify the original saved language tab and catalog. This verifies dimensions and identities, not framebuffer color comparison or physical memory use. Blockstate/item empty-session checks do not exercise actual blockstate/item draws. Keep existing 28 OS input steps and idle/framebuffer/time limits. Corrected CI pending.
 
 ## Automated coverage
 
