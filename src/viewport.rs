@@ -169,6 +169,9 @@ impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::defau
 impl Preview{
     pub fn clear(&mut self){self.depth.request_release();let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
     pub fn gpu_release_pending(&self)->bool{self.depth.release_pending()}
+    pub(crate) fn gpu_allocated(&self)->bool{self.depth.gpu_allocated()}
+    pub(crate) fn gpu_has_vertices(&self)->bool{self.depth.gpu_has_vertices()}
+    pub(crate) fn gpu_error(&self)->Option<String>{self.depth.error()}
     pub fn collect_retired_gpu(&self,gl:&eframe::glow::Context){self.depth.collect_retired(gl);}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;self.faces=Default::default();}

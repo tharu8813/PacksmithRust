@@ -244,7 +244,15 @@ impl Gpu{
         Ok(program)
     }
     unsafe fn new(gl:&glow::Context)->Result<Self,String>{
-        if gl.get_parameter_i32(glow::DEPTH_BITS)<16{return Err("No usable framebuffer depth buffer".into());}
+        // GL_DEPTH_BITS is not a valid glGetIntegerv pname in desktop
+        // core profiles. Query the attachment of the actual draw framebuffer
+        // (default window or user FBO) instead; do not assume requested bits.
+        let binding=gl.get_parameter_i32(glow::DRAW_FRAMEBUFFER_BINDING);
+        let attachment=if binding==0{glow::DEPTH}else{glow::DEPTH_ATTACHMENT};
+        let object=gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER,attachment,glow::FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE);
+        if object==glow::NONE as i32{return Err(format!("No usable framebuffer depth buffer (draw framebuffer {binding}, no depth attachment)"));}
+        let bits=gl.get_framebuffer_attachment_parameter_i32(glow::DRAW_FRAMEBUFFER,attachment,glow::FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE);
+        if bits<16{return Err(format!("No usable framebuffer depth buffer (draw framebuffer {binding}, depth bits {bits})"));}
         let program=Self::compile(gl,FRAGMENT)?;
         let vao=match gl.create_vertex_array(){Ok(x)=>x,Err(e)=>{gl.delete_program(program);return Err(e)}};
         let vbo=match gl.create_buffer(){Ok(x)=>x,Err(e)=>{gl.delete_vertex_array(vao);gl.delete_program(program);return Err(e)}};
@@ -369,6 +377,10 @@ impl Depth{
     pub fn pbr_error(&self)->Option<String>{self.state.lock().ok().and_then(|s|if s.release_pending{None}else{s.gpu.as_ref().and_then(|g|g.pbr_error.clone())})}
     pub fn request_release(&self){if let Ok(mut s)=self.state.lock(){s.request_release();}}
     pub fn release_pending(&self)->bool{self.state.lock().is_ok_and(|s|s.release_pending)}
+    // Read-only native smoke observations. No synthetic GL context or test
+    // bypass: the vertex snapshot is populated by the actual draw callback.
+    pub(crate) fn gpu_allocated(&self)->bool{self.state.lock().is_ok_and(|s|s.gpu.is_some())}
+    pub(crate) fn gpu_has_vertices(&self)->bool{self.state.lock().is_ok_and(|s|!s.release_pending&&s.gpu.as_ref().is_some_and(|g|g.vertex_upload.initialized&&!g.vertex_upload.bytes.is_empty()))}
     pub fn collect_retired(&self,gl:&glow::Context){
         if let Ok(mut s)=self.state.lock(){if s.release_pending{s.release(gl);}}
     }

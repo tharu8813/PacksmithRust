@@ -10,7 +10,9 @@ const LANG:&str="assets/smoke/lang/en_us.json";
 const SHADER:&str="assets/smoke/shaders/core/test.fsh";
 const ORIGINAL:&[u8]=br#"{"block.smoke.test":"Original"}"#;
 const EDITED:&str="Saved by native workflow";
-pub(crate) const STEPS:u32=10;
+const MODEL:&str="assets/smoke/models/block/native_preview.json";
+const TEXTURE:&str="assets/smoke/textures/block/native_preview.png";
+pub(crate) const STEPS:u32=16;
 #[derive(Default)]
 pub(crate) struct Workflow{stage:u32}
 impl Workflow{
@@ -32,6 +34,16 @@ impl Workflow{
                 let p=Project::create(dir.clone(),"Native smoke".into(),v,(15,0))?;
                 p.save(LANG,ORIGINAL)?;
                 p.save(SHADER,b"#version 150\nvoid main(){}\n")?;
+                // Entirely local fixture: no vanilla assets or network required.
+                let model=json!({"textures":{"all":"smoke:block/native_preview"},
+                    "elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{
+                        "south":{"texture":"#all"},"east":{"texture":"#all"},"up":{"texture":"#all"}
+                    }}]});
+                p.save(MODEL,&serde_json::to_vec(&model)?)?;
+                let mut png=std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(16,16,|x,y|
+                    image::Rgba([40+x as u8*9,55+y as u8*8,120,255]))).write_to(&mut png,image::ImageFormat::Png)?;
+                p.save(TEXTURE,&png.into_inner())?;
                 app.set_project(Project::open(dir,&app.cache)?)?;
                 ensure!(app.docs.is_empty()&&app.active.is_none(),"Initial tabs not empty");
                 ensure!(app.entries.iter().any(|e|e.name==LANG)&&app.entries.iter().any(|e|e.name==SHADER),"Fixture catalog entries missing");
@@ -81,6 +93,41 @@ impl Workflow{
                 let d=&app.docs[0];
                 let Content::Json{value,..}=&d.content else{anyhow::bail!("Reopened document not JSON");};
                 ensure!(value["block.smoke.test"]==json!(EDITED)&&!d.dirty(),"Reopened edit missing or dirty");
+            }
+            10=>app.open_resource(MODEL.into(),ctx),
+            11=>{
+                ensure!(app.docs.len()==2&&app.active==Some(1)&&app.docs[1].name==MODEL&&!app.any_dirty(),"Model fixture did not open");
+                app.request_preview(MODEL.into());
+            }
+            12|14=>{
+                ensure!(app.preview.open&&app.live.root.as_deref()==Some(MODEL),"Expected open model preview");
+                if let Some(error)=&app.live.error{anyhow::bail!("Model preview worker failed: {error}");}
+                if let Some(error)=app.preview.gpu_error(){anyhow::bail!("Model depth renderer failed: {error}");}
+                let Some((name,_,mesh))=&app.resolved_model else{return Ok(());};
+                ensure!(name==MODEL&&mesh.complete&&!mesh.surfaces.is_empty(),"Unexpected model mesh");
+                // Wait across actual native update/paint passes, not a
+                // synthetic packet test. The nonempty VBO snapshot is set
+                // only from the real Glow callback.
+                if !app.preview.gpu_has_vertices(){return Ok(());}
+                ensure!(app.live.status().is_none()&&!app.preview.gpu_release_pending(),"Preview still pending after draw");
+                if self.stage==12{
+                    // Command-level equivalent of the window close flag.
+                    // App::update must observe and retire the session.
+                    app.preview.open=false;
+                }else{
+                    app.request_close(1);
+                    ensure!(app.confirm_close.is_none(),"Clean model tab close was deferred");
+                }
+            }
+            13|15=>{
+                ensure!(!app.preview.open&&app.live.root.is_none()&&app.resolved_model.is_none(),"Closed model session retained CPU data");
+                ensure!(!app.preview.gpu_release_pending()&&!app.preview.gpu_allocated(),"Retired model retained GPU state");
+                if self.stage==13{
+                    ensure!(app.docs.len()==2&&app.active==Some(1)&&!app.any_dirty(),"Window close modified its document");
+                    app.request_preview(MODEL.into());
+                }else{
+                    ensure!(app.docs.len()==1&&app.active==Some(0)&&app.docs[0].name==LANG&&!app.any_dirty(),"Model tab close did not restore clean language tab");
+                }
             }
             _=>unreachable!(),
         }
