@@ -167,7 +167,9 @@ pub struct Preview{
 }
 impl Default for Preview{fn default()->Self{Self{open:false,camera:Camera::default(),wireframe:false,two_sided:false,unlit:false,prepared:Prepared::default(),textures:BTreeMap::new(),fallback:None,depth:Default::default(),use_depth:true,blend_alpha:true,alpha_modes:BTreeMap::new(),alpha_masks:BTreeMap::new(),selected:None,selected_face:None,draft:None,move_axis:None,captured_axis:None,tool:Tool::Move,ring_drag:None,add_texture:"#all".into(),delete_confirm:None,pending_selection:None,uv:None,faces:Default::default(),add_browser:Default::default(),uv_browser:Default::default(),inspector:Inspector::Elements,compact:CompactPane::Viewport,inspector_width:360.,display_context:None,animation_clock:Default::default(),animation_cursor:0,material_inspector:Default::default(),pbr_enabled:false,pbr_light:Default::default()}}}
 impl Preview{
-    pub fn clear(&mut self){let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
+    pub fn clear(&mut self){self.depth.request_release();let depth=self.depth.clone();let width=self.inspector_width;*self=Self::default();self.depth=depth;self.inspector_width=width;}
+    pub fn gpu_release_pending(&self)->bool{self.depth.release_pending()}
+    pub fn collect_retired_gpu(&self,gl:&eframe::glow::Context){self.depth.collect_retired(gl);}
     pub fn destroy_gpu(&self,gl:&eframe::glow::Context){self.depth.destroy(gl);}
     pub fn clear_selection(&mut self){self.selected=None;self.selected_face=None;self.draft=None;self.move_axis=None;self.captured_axis=None;self.ring_drag=None;self.delete_confirm=None;self.uv=None;self.faces=Default::default();}
     pub fn select_after_refresh(&mut self,result:crate::element_edit::ListResult){self.clear_selection();self.pending_selection=Some((result.elements,result.selection));}
@@ -965,6 +967,6 @@ mod tests{
     }
     #[test]fn clearing_model_keeps_layout_width_but_not_drafts(){
         let mut p=Preview::default();p.inspector_width=410.;p.selected=Some(7);p.open=true;
-        p.clear();assert_eq!(p.inspector_width,410.);assert_eq!(p.selected,None);assert!(!p.open);
+        p.clear();assert_eq!(p.inspector_width,410.);assert_eq!(p.selected,None);assert!(!p.open);assert!(p.gpu_release_pending());
     }
 }

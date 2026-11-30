@@ -110,6 +110,21 @@ mod save_shortcut_tests{
     }
 
     #[test]
+    fn closed_model_preview_clears_only_its_own_session(){
+        let temp=tempfile::tempdir().unwrap();let ctx=egui::Context::default();
+        let _=ctx.run(egui::RawInput::default(),|ctx|{
+            let mut app=App::new(ctx,user_settings::Store::load(temp.path()),temp.path().to_owned());
+            app.live.select("assets/test/models/block/example.json".into());
+            app.preview.open=true;app.state_view.open=true;app.item_view.open=true;
+            app.clear_closed_model_preview();assert!(app.live.root.is_some());
+            app.preview.open=false;
+            app.clear_closed_model_preview();
+            assert!(app.live.root.is_none());assert!(app.resolved_model.is_none());
+            assert!(app.preview.gpu_release_pending());assert!(app.state_view.open);assert!(app.item_view.open);
+            assert!(!app.state_view.gpu_release_pending());assert!(!app.item_view.gpu_release_pending());
+        });
+    }
+    #[test]
     fn quick_save_survives_release_in_same_frame(){
         let ctx=egui::Context::default();
         let command=egui::Modifiers{ctrl:true,command:true,..Default::default()};
@@ -338,7 +353,7 @@ fn apply_document_shortcut(&mut self, command: DocumentShortcut) {
     }
 }
 fn request_close(&mut self,i:usize){if self.docs.get(i).is_some_and(Doc::dirty){self.confirm_close=Some(i);}else{self.close(i);}}
-fn close(&mut self,i:usize){if i>=self.docs.len(){return;}let removed=self.docs.remove(i);if self.event_player.owns(&removed.name){self.event_player.stop();}if removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.animation.clear();self.timeline.clear();self.gui_scaling.clear();}if self.item_live.source()==Some(removed.name.as_str()){self.clear_item_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.item_live.invalidate();}if self.state_live.source()==Some(removed.name.as_str()){self.clear_state_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.state_live.invalidate();}if self.live.root.as_deref()==Some(removed.name.as_str()){self.live.clear();self.preview.clear();self.resolved_model=None;}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.live.invalidate();}self.active=match self.active{Some(a)if a==i=>if self.docs.is_empty(){None}else{Some(i.min(self.docs.len()-1))},Some(a)if a>i=>Some(a-1),x=>x};}
+fn close(&mut self,i:usize){if i>=self.docs.len(){return;}let removed=self.docs.remove(i);if self.event_player.owns(&removed.name){self.event_player.stop();}if removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.animation.clear();self.timeline.clear();self.gui_scaling.clear();}if self.item_live.source()==Some(removed.name.as_str()){self.clear_item_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.item_live.invalidate();}if self.state_live.source()==Some(removed.name.as_str()){self.clear_state_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.state_live.invalidate();}if self.live.root.as_deref()==Some(removed.name.as_str()){self.clear_model_preview();}else if model_resolver::supported(&removed.name)||removed.name.ends_with(".png")||removed.name.ends_with(".png.mcmeta"){self.live.invalidate();}self.active=match self.active{Some(a)if a==i=>if self.docs.is_empty(){None}else{Some(i.min(self.docs.len()-1))},Some(a)if a>i=>Some(a-1),x=>x};}
 fn thumb(&mut self,_ctx:&egui::Context,e:&Entry)->Option<TextureHandle>{if e.kind!="PNG"{return None;}if let Some(t)=self.thumbs.cached(&e.name){return t;}if let Some(path)=self.project.as_ref().and_then(|p|p.local(&e.name)){self.thumbs.request(&e.name,path);}None}
 
 
@@ -389,7 +404,11 @@ fn reference_ui(&self, ui: &mut egui::Ui, _index: usize, name: &str, value: &Val
 
 fn clear_state_preview(&mut self){self.state_live.clear();self.state_view.clear();self.state_snapshot=None;}
 fn clear_item_preview(&mut self){self.item_live.clear();self.item_view.clear();self.item_snapshot=None;}
-fn clear_preview(&mut self){self.pixel_clipboard.clear();self.pixel_palette.clear();self.animation.clear();self.timeline.clear();self.live.clear();self.preview.clear();self.resolved_model=None;self.clear_state_preview();self.clear_item_preview();}
+fn clear_model_preview(&mut self){self.live.clear();self.preview.clear();self.resolved_model=None;}
+fn clear_closed_model_preview(&mut self){
+    if !self.preview.open&&self.live.root.is_some(){self.clear_model_preview();}
+}
+fn clear_preview(&mut self){self.pixel_clipboard.clear();self.pixel_palette.clear();self.animation.clear();self.timeline.clear();self.clear_model_preview();self.clear_state_preview();self.clear_item_preview();}
 fn request_preview(&mut self,name:String){
     if self.live.root.as_deref()!=Some(name.as_str()){
         self.preview.clear();self.resolved_model=None;
@@ -477,7 +496,7 @@ fn tick_preview(&mut self,ctx:&egui::Context){
     let Some(root)=self.live.root.clone()else{return;};
     let Some(project)=self.project.clone()else{return;};
     let Some(value)=self.docs.iter().find(|d|d.name==root).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None})else{
-        self.clear_preview();return;
+        self.clear_model_preview();return;
     };
     if !live_preview::root_allowed(value){self.live.fail("Model exceeds 2 MiB preview limit".into());return;}
     let inputs=self.preview_inputs(Some(&root));
@@ -647,7 +666,9 @@ if let Some(request)=item_preview_req{
 if let Some(n)=state_model_req{self.open_model_workbench(n,ctx);}else if let Some(n)=model_req{if self.docs.iter().any(|d|d.name==n){self.request_preview(n);}}else if let Some((n,value))=graph_req{if let Some(p)=self.project.clone(){let known=self.entries.iter().map(|e|e.name.clone()).collect();self.pending=Some(job("리소스 참조 분석",ctx,move|c,_|{let g=references::scan(&p,&n,&value,&known,&c)?;Ok(Outcome::ReferenceGraph(n,g))}));}}if let Some((n,src))=compile_req{if let (Some(p),Some(c))=(self.project.clone(),self.compiler.clone()){self.pending=Some(job("GLSL 컴파일 검사",ctx,move|_,_|{let d=shader::compile(&p,&n,&src,&c)?;Ok(Outcome::Compiler(n,d))}));}}
 }
 }
-impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.as_ref().is_some_and(|smoke|!smoke.idle_active())||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(16));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&self.project.is_some()&&ctx.input(|i|save_all_shortcut_pressed(&i.events)){let r=self.save_all();self.report(r);}else if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
+impl eframe::App for App{fn update(&mut self,ctx:&egui::Context,frame:&mut eframe::Frame){
+if let Some(gl)=frame.gl(){self.preview.collect_retired_gpu(gl);self.state_view.collect_retired_gpu(gl);self.item_view.collect_retired_gpu(gl);}
+self.poll();self.thumbs.poll(ctx);if let Some(mut smoke)=self.native_smoke.take(){smoke.drive(self,ctx);self.native_smoke=Some(smoke);}self.update_panel.tick(ctx,self.settings.prefs.auto_check_updates);let busy=self.pending.is_some();let editor_blocked=busy||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.error.is_some()||self.show_new||self.show_add;let blocked=self.native_smoke.as_ref().is_some_and(|smoke|!smoke.idle_active())||editor_blocked;let editor_enabled=!blocked||(!editor_blocked&&self.native_smoke.as_ref().is_some_and(native_smoke::Smoke::input_active));if busy{ctx.request_repaint_after(Duration::from_millis(16));}if ctx.input(|i|i.viewport().close_requested())&&self.any_dirty(){ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);self.error=Some("저장하지 않은 탭 또는 GUI 작업 공간이 있습니다. 저장하거나 변경을 취소한 뒤 종료하세요.".into());}if editor_enabled&&self.project.is_some()&&ctx.input(|i|save_all_shortcut_pressed(&i.events)){let r=self.save_all();self.report(r);}else if editor_enabled&&ctx.input(|i|save_shortcut_pressed(&i.events)){if let Some(i)=self.active{let r=self.save(i);self.report(r);}}
 // Dispatch once, using the existing editor/busy/modal gate. Save chords
 // retain priority; a close request must block the editor in this same frame.
 if editor_enabled && self.project.is_some() && self.error.is_none()
@@ -738,6 +759,7 @@ if let Some((name,resolved,baked))=self.resolved_model.as_ref().filter(|(n,_,_)|
     }
 }else if self.preview.open&&self.resolved_model.is_none()&&active_name.is_some()&&active_name.as_deref()==self.live.root.as_deref(){
 let mut open=true;egui::Window::new("3D 모델 작업 공간").id(egui::Id::new("model_viewport")).open(&mut open).show(ctx,|ui|{ui.label(self.live.status().unwrap_or("모델 준비 중…"));});self.preview.open=open;}
+self.clear_closed_model_preview();
 self.tick_item_preview(ctx);
 if self.item_view.open&&active_name.is_some()&&active_name.as_deref()==self.item_live.source(){
     if let Some((plan,mesh))=&self.item_snapshot{
@@ -779,6 +801,9 @@ if self.show_updates{
     egui::Window::new("Packsmith Studio 업데이트").default_width(520.).open(&mut self.show_updates).show(ctx,|ui|self.update_panel.show(ui,&self.cache,self.project.as_ref().map(|p|p.dir.as_path())));
 }
 self.toasts.observe_status(&self.status);self.toasts.show(ctx);
+// Clears can occur after this frame's GL callbacks have been queued.
+// Schedule one more frame to collect retired resources even if no 3D window is visible.
+if frame.gl().is_some()&&(self.preview.gpu_release_pending()||self.state_view.gpu_release_pending()||self.item_view.gpu_release_pending()){ctx.request_repaint();}
 self.sync_settings();self.settings.prefs.observe_window(ctx);self.settings.tick(ctx);if let Some(smoke)=&mut self.native_smoke{smoke.tick(ctx);}
 }
 fn on_exit(&mut self,gl:Option<&eframe::glow::Context>){self.sync_settings();self.settings.flush();self.event_player.stop();self.state_live.clear();self.item_live.clear();self.live.clear();if let Some(gl)=gl{self.preview.destroy_gpu(gl);self.state_view.destroy_gpu(gl);self.item_view.destroy_gpu(gl);}if let Some(smoke)=&self.native_smoke{smoke.exited();}}

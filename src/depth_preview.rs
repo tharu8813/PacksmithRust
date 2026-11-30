@@ -350,17 +350,37 @@ impl Gpu{
     }
 }
 #[derive(Default)]
-struct State{gpu:Option<Gpu>,error:Option<String>}
+struct State{gpu:Option<Gpu>,error:Option<String>,generation:u64,release_pending:bool}
+impl State{
+    fn request_release(&mut self){
+        self.generation=self.generation.wrapping_add(1);
+        self.error=None;self.release_pending=true;
+    }
+    fn accepts(&self,generation:u64)->bool{self.generation==generation}
+    fn release(&mut self,gl:&glow::Context){
+        if let Some(gpu)=self.gpu.take(){unsafe{gpu.destroy(gl);}}
+        self.error=None;self.release_pending=false;
+    }
+}
 #[derive(Clone,Default)]
 pub struct Depth{state:Arc<Mutex<State>>}
 impl Depth{
     pub fn error(&self)->Option<String>{self.state.lock().ok().and_then(|s|s.error.clone())}
-    pub fn pbr_error(&self)->Option<String>{self.state.lock().ok().and_then(|s|s.gpu.as_ref().and_then(|g|g.pbr_error.clone()))}
+    pub fn pbr_error(&self)->Option<String>{self.state.lock().ok().and_then(|s|if s.release_pending{None}else{s.gpu.as_ref().and_then(|g|g.pbr_error.clone())})}
+    pub fn request_release(&self){if let Ok(mut s)=self.state.lock(){s.request_release();}}
+    pub fn release_pending(&self)->bool{self.state.lock().is_ok_and(|s|s.release_pending)}
+    pub fn collect_retired(&self,gl:&glow::Context){
+        if let Ok(mut s)=self.state.lock(){if s.release_pending{s.release(gl);}}
+    }
     pub fn paint(&self,painter:&egui::Painter,rect:egui::Rect,packet:Packet,wire:bool){
+        let generation=match self.state.lock(){Ok(s)=>s.generation,Err(_)=>return};
         let state=self.state.clone();
         let ctx=painter.ctx().clone();
         painter.with_clip_rect(rect).add(egui::PaintCallback{rect,callback:Arc::new(egui_glow::CallbackFn::new(move|_,painter|{
             let Ok(mut state)=state.lock()else{return;};
+            // A queued callback from a retired model must not resurrect it.
+            if !state.accepts(generation){return;}
+            if state.release_pending{state.release(painter.gl());}
             if state.error.is_some(){return;}
             if state.gpu.is_none(){
                 match unsafe{Gpu::new(painter.gl())}{
@@ -371,7 +391,7 @@ impl Depth{
             if let Some(gpu)=&mut state.gpu{let had_error=gpu.pbr_error.is_some();unsafe{gpu.draw(painter,&packet,wire);}if !had_error&&gpu.pbr_error.is_some(){ctx.request_repaint();}}
         }))});
     }
-    pub fn destroy(&self,gl:&glow::Context){if let Ok(mut s)=self.state.lock(){if let Some(gpu)=s.gpu.take(){unsafe{gpu.destroy(gl);}}}}
+    pub fn destroy(&self,gl:&glow::Context){if let Ok(mut s)=self.state.lock(){s.request_release();s.release(gl);}}
 }
 
 #[cfg(test)]
@@ -444,6 +464,17 @@ mod tests{
             assert_eq!(current.update(input),previous_vertex_update(&mut previous,input));
             assert_eq!(current.bytes,previous.bytes);
         }
+    }
+    #[test]fn retired_depth_generation_rejects_old_callbacks_and_clears_errors(){
+        let depth=Depth::default();let shared=depth.clone();
+        let generation={let mut s=depth.state.lock().unwrap();s.error=Some("old context".into());s.generation};
+        assert_eq!(depth.error().as_deref(),Some("old context"));
+        depth.request_release();
+        assert!(shared.release_pending());assert!(shared.error().is_none());
+        {let s=shared.state.lock().unwrap();assert!(!s.accepts(generation));assert!(s.accepts(s.generation));}
+        let next=shared.state.lock().unwrap().generation;
+        shared.request_release();
+        assert!(!depth.state.lock().unwrap().accepts(next));
     }
     #[test]fn vertex_upload_reuses_exact_bytes_and_handles_empty_and_bit_changes(){
         let mut cache=VertexUpload::default();
