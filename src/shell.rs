@@ -455,7 +455,11 @@ impl App {
                             active = None;
                         }
                         for (i, d) in self.docs.iter().enumerate() {
-                            let name = d.name.rsplit('/').next().unwrap_or(&d.name);
+                            let file = d.name.rsplit('/').next().unwrap_or(&d.name);
+                            let shared = self.docs.iter().filter(|o| o.name.rsplit('/').next() == Some(file)).count() > 1;
+                            let folder = d.name.rsplit('/').nth(1).unwrap_or("");
+                            let label = if shared { format!("{file} · {folder}") } else { file.to_owned() };
+                            let name = label.as_str();
                             let t = ui.push_id(("document_tab", &d.name), |ui| {
                                 ui_kit::tab(ui, ui_kit::kind_glyph(catalog::kind(&d.name)), name, d.dirty(), active == Some(i), true)
                             }).inner;
@@ -717,7 +721,7 @@ impl App {
                         for (c, e) in row.iter().enumerate() {
                             let thumb = self.thumb(ctx, e);
                             let response = ui.push_id(&e.name, |ui| {
-                                ui_kit::card(ui, size, Card { thumb: thumb.as_ref(), kind: e.kind, title: &e.title, subtitle: &e.name, modified: e.modified, footer: Some(if e.modified { "● 수정됨" } else { "원본" }), appear: stagger(r * cols + c) })
+                                ui_kit::card(ui, size, Card { thumb: thumb.as_ref(), kind: e.kind, title: display_title(e), subtitle: &e.name, modified: e.modified, footer: Some(if e.modified { "● 수정됨" } else { "원본" }), appear: stagger(r * cols + c) })
                             }).inner.on_hover_text(&e.name);
                             if e.name == "assets/smoke/shaders/core/test.fsh" {
                                 if let Some(smoke) = &mut self.native_smoke {
@@ -735,7 +739,7 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, e) in slice.iter().enumerate() {
                     let thumb = self.thumb(ctx, e);
-                    let response = ui.push_id(&e.name, |ui| ui_kit::row(ui, thumb.as_ref(), e.kind, &e.title, &e.name, e.modified, stagger(i))).inner;
+                    let response = ui.push_id(&e.name, |ui| ui_kit::row(ui, thumb.as_ref(), e.kind, display_title(e), &e.name, e.modified, stagger(i))).inner;
                     if e.name == "assets/smoke/shaders/core/test.fsh" {
                         if let Some(smoke) = &mut self.native_smoke {
                             smoke.capture("shader-resource", &response);
@@ -897,17 +901,14 @@ impl App {
         }
         let mut open = true;
         let busy = self.pending.is_some();
-        egui::Window::new("새 리소스팩 프로젝트")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(540.0)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(ui_kit::modal_frame())
-            .show(ctx, |ui| {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        Self::modal(ctx, "new_project", |ui| {
                 ui.set_width(540.0);
-                ui.multiply_opacity(easing::cubic_out(ui_kit::appear(ctx, Id::new("new_project_dialog"), 0.2)));
-                ui_kit::dialog_title(ui, "✚", ACCENT, "새 리소스팩 프로젝트");
+                if ui_kit::dialog_header(ui, "✚", ACCENT, "새 리소스팩 프로젝트", !busy) {
+                    open = false;
+                }
                 if let Some(p) = &self.pending {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -997,16 +998,14 @@ impl App {
         }
         let mut open = true;
         let mut created = None;
-        egui::Window::new("리소스 생성")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(ui_kit::modal_frame())
-            .show(ctx, |ui| {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            open = false;
+        }
+        Self::modal(ctx, "add_resource", |ui| {
                 ui.set_width(460.0);
-                ui.multiply_opacity(easing::cubic_out(ui_kit::appear(ctx, Id::new("add_resource_dialog"), 0.2)));
-                ui_kit::dialog_title(ui, "✚", ACCENT, "새 리소스 만들기");
+                if ui_kit::dialog_header(ui, "✚", ACCENT, "새 리소스 만들기", true) {
+                    open = false;
+                }
                 let choices = [
                     ("🖼", "블록 텍스처", "textures/block", "png"),
                     ("🖼", "아이템 텍스처", "textures/item", "png"),
@@ -1426,4 +1425,13 @@ fn recent_row(ui: &mut egui::Ui, path: &std::path::Path, appear: f32) -> egui::R
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), path.display().to_string()));
     ui_kit::paint_focus(ui, &response, 10);
     response.on_hover_text(path.display().to_string()).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Entry title, falling back to the file name for resources without one.
+fn display_title(e: &catalog::Entry) -> &str {
+    if e.title.trim().is_empty() {
+        e.name.rsplit('/').next().unwrap_or(&e.name)
+    } else {
+        &e.title
+    }
 }
