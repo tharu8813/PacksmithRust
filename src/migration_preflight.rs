@@ -543,7 +543,7 @@ impl ExportSummary{
             "manual_review":{"count":self.review_count,"rows":self.review_rows,"omitted":self.review_count.saturating_sub(self.review_rows.len())},
             "references":{"checked":a.checked,"edges":a.edges,"missing":a.missing,"invalid":a.invalid,"skipped":a.skipped,"truncated":a.truncated,"vanilla_read":a.vanilla_checked,"vanilla_unreadable":a.vanilla_unreadable,"deferred":a.deferred,"parent_cycles":a.parent_cycles,"alias_contexts":a.alias_contexts,"alias_missing":a.alias_missing,"alias_cycles":a.alias_cycles,"alias_incomplete":a.alias_incomplete,"issues":a.issues,"omitted":a.omitted},
             "sound":{"documents":s.documents,"events":s.events,"files":s.files,"event_links":s.event_links,"missing":s.missing,"invalid":s.invalid,"cycles":s.cycles,"incomplete":s.incomplete,"issues":s.issues,"omitted":s.omitted},
-            "shader":{"documents":sh.documents,"vanilla":sh.vanilla,"imports":sh.imports,"stages":sh.stages,"missing":sh.missing,"invalid":sh.invalid,"cycles":sh.cycles,"incomplete":sh.incomplete,"issues":sh.issues,"omitted":sh.omitted}
+            "shader":{"documents":sh.documents,"vanilla":sh.vanilla,"imports":sh.imports,"stages":sh.stages,"missing":sh.missing,"invalid":sh.invalid,"cycles":sh.cycles,"incomplete":sh.incomplete,"version_review":sh.version_review,"issues":sh.issues,"omitted":sh.omitted}
         });
         let mut tmp=tempfile::NamedTempFile::new_in(&parent)?;
         serde_json::to_writer_pretty(&mut tmp,&report)?;tmp.as_file().sync_all()?;
