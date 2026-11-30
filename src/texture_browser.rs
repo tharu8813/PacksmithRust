@@ -90,7 +90,7 @@ impl Browser{
                             let (rect,response)=ui.allocate_exact_size(Vec2::splat(42.),egui::Sense::click());
                             let painter=ui.painter_at(rect);
                             for y in 0..4{for x in 0..4{painter.rect_filled(Rect::from_min_size(rect.min+Vec2::new(x as f32*10.5,y as f32*10.5),Vec2::splat(10.5)),0.,Color32::from_gray(if (x+y)%2==0{75}else{105}));}}
-                            if let Some(tex)=source.thumbnail(&entry.name){
+                            if let Some(tex)=crate::thumbnails::near_viewport(ui.clip_rect(),rect).then(||source.thumbnail(&entry.name)).flatten(){
                                 let size=tex.size_vec2();let scale=(42./size.x).min(42./size.y);
                                 painter.image(tex.id(),Rect::from_center_size(rect.center(),size*scale),Rect::from_min_max(Pos2::ZERO,Pos2::new(1.,1.)),Color32::WHITE);
                             }else{
