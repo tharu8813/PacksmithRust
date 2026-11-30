@@ -9,3 +9,103 @@ pub fn kind(n:&str)->&'static str{if n.ends_with(".png"){"PNG"}else if n.ends_wi
 fn stem(n:&str)->String{let p=n.rsplit('/').next().unwrap_or(n);p.strip_suffix(".png.mcmeta").or_else(||p.rsplit_once('.').map(|(s,_)|s)).unwrap_or(p).to_owned()}
 pub fn build(p:&Project)->Result<Vec<Entry>>{let overrides=p.overrides()?;let names:BTreeSet<_>=p.vanilla.ready.files.union(&overrides).cloned().collect();let mut labels=BTreeMap::new();if let Some(path)=p.local("assets/minecraft/lang/ko_kr.json"){if let Ok(b)=std::fs::read(path){if let Ok(v)=serde_json::from_slice::<BTreeMap<String,String>>(&b){labels=v;}}}Ok(names.into_iter().map(|name|{let category=classify(&name);let namespace=name.split('/').nth(1).filter(|_|name.starts_with("assets/")).unwrap_or("pack").to_owned();let group=stem(&name);let prefix=match category{Category::Block=>"block",Category::Item=>"item",_=>""};let title=labels.get(&format!("{prefix}.{namespace}.{group}")).cloned().unwrap_or_else(||group.replace('_'," "));Entry{kind:kind(&name),modified:overrides.contains(&name),name,title,namespace,category,group}}).collect())}
 #[cfg(test)]mod tests{use super::*;#[test]fn types(){assert_eq!(classify("assets/minecraft/shaders/core/test.fsh"),Category::Shader);assert_eq!(classify("assets/minecraft/textures/block/x.png"),Category::Block);assert_eq!(classify("assets/minecraft/textures/block/x.png.mcmeta"),Category::Animation);}}
+
+/// One cached query for the active library view. Indices are invalidated
+/// whenever App::refresh rebuilds entries/groups, including same-length edits.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct Query{category:Category,search:String,kind:String,namespace:String,grouped:bool}
+#[derive(Default)]
+pub(crate) struct BrowserCache{
+    counts:[usize;16],
+    pub namespaces:Vec<String>,
+    recent:Vec<String>,
+    query:Option<Query>,
+    pub matches:Vec<usize>,
+}
+fn in_category(e:&Entry,c:Category,recent:&BTreeSet<&str>)->bool{
+    match c{
+        Category::All=>true,Category::Modified=>e.modified,
+        Category::Recent=>recent.contains(e.name.as_str()),
+        Category::Model=>e.name.contains("/models/"),
+        x=>e.category==x,
+    }
+}
+impl BrowserCache{
+    pub fn rebuild(&mut self,entries:&[Entry]){
+        *self=Self::default();
+        let mut namespaces=BTreeSet::new();
+        self.counts[Category::All as usize]=entries.len();
+        for e in entries{
+            namespaces.insert(e.namespace.as_str());
+            if !matches!(e.category,Category::All|Category::Recent|Category::Modified|Category::Model){
+                self.counts[e.category as usize]+=1;
+            }
+            if e.name.contains("/models/"){self.counts[Category::Model as usize]+=1;}
+            if e.modified{self.counts[Category::Modified as usize]+=1;}
+        }
+        self.namespaces=namespaces.into_iter().map(str::to_owned).collect();
+    }
+    pub fn count(&self,c:Category)->usize{self.counts[c as usize]}
+    pub fn sync_recent(&mut self,entries:&[Entry],recent:&[String]){
+        if self.recent==recent{return;}
+        self.recent=recent.to_vec();
+        let names:BTreeSet<&str>=recent.iter().map(String::as_str).collect();
+        self.counts[Category::Recent as usize]=entries.iter().filter(|e|names.contains(e.name.as_str())).count();
+        if self.query.as_ref().is_some_and(|q|q.category==Category::Recent){self.query=None;}
+    }
+    /// Return true only when a new scan was required; page and grid/list
+    /// changes deliberately do not invalidate the single cached query.
+    pub fn filter(&mut self,entries:&[Entry],groups:&[crate::groups::Group],category:Category,search:&str,kind:&str,namespace:&str,grouped:bool)->bool{
+        let search=search.to_lowercase();
+        if self.query.as_ref().is_some_and(|q|q.category==category&&q.search==search&&q.kind==kind&&q.namespace==namespace&&q.grouped==grouped){return false;}
+        self.matches.clear();
+        if grouped{
+            self.matches.extend(groups.iter().enumerate().filter(|(_,g)|g.key.category()==category&&(namespace=="ALL"||namespace==g.key.namespace)&&g.matches(&search,kind)).map(|(i,_)|i));
+        }else{
+            let recent:BTreeSet<&str>=self.recent.iter().map(String::as_str).collect();
+            self.matches.extend(entries.iter().enumerate().filter(|(_,e)|in_category(e,category,&recent)&&(kind=="ALL"||kind==e.kind)&&(namespace=="ALL"||namespace==e.namespace)&&(search.is_empty()||e.name.to_lowercase().contains(&search)||e.title.to_lowercase().contains(&search))).map(|(i,_)|i));
+        }
+        self.query=Some(Query{category,search,kind:kind.into(),namespace:namespace.into(),grouped});
+        true
+    }
+}
+#[cfg(test)]
+mod browser_tests{
+    use super::*;
+    fn entry(name:String,title:String,modified:bool)->Entry{
+        Entry{category:classify(&name),kind:kind(&name),namespace:name.split('/').nth(1).unwrap_or("pack").into(),name,title,modified,group:String::new()}
+    }
+    #[test]
+    fn large_catalog_reuses_query_and_preserves_order_and_counts(){
+        let entries:Vec<_>=(0..50_000).map(|i|entry(format!("assets/minecraft/textures/block/test_{i:05}.png"),format!("돌 {i:05}"),i%10==0)).collect();
+        let mut cache=BrowserCache::default();cache.rebuild(&entries);
+        assert_eq!(cache.count(Category::All),50_000);assert_eq!(cache.count(Category::Block),50_000);assert_eq!(cache.count(Category::Modified),5000);
+        assert!(cache.filter(&entries,&[],Category::Block,"TEST_012","PNG","minecraft",false));
+        assert_eq!(cache.matches,(1200..1300).collect::<Vec<_>>());
+        for _ in 0..100{assert!(!cache.filter(&entries,&[],Category::Block,"test_012","PNG","minecraft",false));}
+        assert!(cache.filter(&entries,&[],Category::All,"돌 012","ALL","ALL",false));
+        assert_eq!(cache.matches,(1200..1300).collect::<Vec<_>>());
+        assert!(cache.filter(&entries,&[],Category::All,"","JSON","ALL",false));assert!(cache.matches.is_empty());
+    }
+    #[test]
+    fn refresh_recent_and_group_filters_invalidate_without_changing_semantics(){
+        let mut entries=vec![
+            entry("assets/a/models/block/stone.json".into(),"돌".into(),true),
+            entry("assets/a/textures/block/stone.png".into(),"돌".into(),false),
+            entry("assets/b/textures/item/apple.png".into(),"사과".into(),false),
+        ];
+        let groups=crate::groups::build(&entries);let mut cache=BrowserCache::default();cache.rebuild(&entries);
+        assert_eq!(cache.namespaces,vec!["a","b"]);assert_eq!(cache.count(Category::Model),1);assert_eq!(cache.count(Category::Block),2);
+        assert!(cache.filter(&entries,&groups,Category::Block,"돌","PNG","a",true));assert_eq!(cache.matches,vec![0]);
+        assert!(!cache.filter(&entries,&groups,Category::Block,"돌","PNG","a",true));
+        assert!(cache.filter(&entries,&groups,Category::Block,"돌","PNG","a",false));assert_eq!(cache.matches,vec![1]);
+        cache.sync_recent(&entries,&[entries[0].name.clone(),"missing".into()]);
+        assert_eq!(cache.count(Category::Recent),1);
+        assert!(cache.filter(&entries,&groups,Category::Recent,"","ALL","ALL",false));assert_eq!(cache.matches,vec![0]);
+        cache.sync_recent(&entries,&[entries[1].name.clone()]);
+        assert!(cache.filter(&entries,&groups,Category::Recent,"","ALL","ALL",false));assert_eq!(cache.matches,vec![1]);
+        entries[0].modified=false;cache.rebuild(&entries);assert_eq!(cache.count(Category::Modified),0);
+        cache.sync_recent(&entries,&[entries[1].name.clone()]);
+        assert!(cache.filter(&entries,&groups,Category::Recent,"","ALL","ALL",false));assert_eq!(cache.matches,vec![1]);
+    }
+}

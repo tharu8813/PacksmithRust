@@ -67,16 +67,6 @@ const NAV_GROUPS: [(&str, &[Category]); 3] = [
     ("프로젝트", &[Category::Pack]),
 ];
 
-fn in_category(app: &App, e: &catalog::Entry, c: Category) -> bool {
-    match c {
-        Category::All => true,
-        Category::Modified => e.modified,
-        Category::Recent => app.recent.contains(&e.name),
-        Category::Model => e.name.contains("/models/"),
-        x => e.category == x,
-    }
-}
-
 impl App {
     // ─── shared actions ─────────────────────────────────────────────────
 
@@ -371,6 +361,7 @@ impl App {
     // ─── navigation ─────────────────────────────────────────────────────
 
     pub(crate) fn sidebar_ui(&mut self, ctx: &egui::Context, blocked: bool) {
+        self.catalog_cache.sync_recent(&self.entries, &self.recent);
         let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin { left: 10, right: 10, top: 12, bottom: 10 });
         let width = sidebar_width(ctx.screen_rect().width());
         egui::SidePanel::left("navigation").resizable(false).exact_width(width).frame(frame).show(ctx, |ui| {
@@ -380,7 +371,7 @@ impl App {
                     for (title, cats) in NAV_GROUPS {
                         ui_kit::section_label(ui, title);
                         for &c in cats {
-                            let count = self.entries.iter().filter(|e| in_category(self, e, c)).count();
+                            let count = self.catalog_cache.count(c);
                             let selected = self.active.is_none() && self.category == c;
                             if ui_kit::nav_item(ui, category_icon(c), c.label(), self.project.is_some().then_some(count), selected).clicked() {
                                 self.category = c;
@@ -402,7 +393,7 @@ impl App {
                             let max_name_width = ui.available_width();
                             project_name_label(ui, &p.meta.name, max_name_width);
                             ui.label(RichText::new(format!("Minecraft {}", p.meta.version)).size(11.5).color(MUTED));
-                            let modified = self.entries.iter().filter(|e| e.modified).count();
+                            let modified = self.catalog_cache.count(Category::Modified);
                             ui.horizontal(|ui| {
                                 ui_kit::pill(ui, &format!("수정 {modified}"), ACCENT);
                                 ui_kit::pill(ui, &format!("탭 {}", self.docs.len()), VIOLET);
@@ -671,12 +662,11 @@ impl App {
                 }
                 let kinds = [("ALL".to_owned(), "전체"), ("PNG".to_owned(), "PNG"), ("JSON".to_owned(), "JSON"), ("GLSL".to_owned(), "GLSL"), ("OGG".to_owned(), "OGG"), ("FILE".to_owned(), "기타")];
                 reset |= ui_kit::segmented(ui, "kind_filter", &mut self.kind, &kinds);
-                let ns: std::collections::BTreeSet<_> = self.entries.iter().map(|e| e.namespace.clone()).collect();
                 let ns_label = if self.namespace == "ALL" { "전체 네임스페이스".to_owned() } else { self.namespace.clone() };
                 egui::ComboBox::from_id_salt("namespace").selected_text(ns_label).show_ui(ui, |ui| {
                     reset |= ui.selectable_value(&mut self.namespace, "ALL".into(), "전체 네임스페이스").changed();
-                    for n in ns {
-                        reset |= ui.selectable_value(&mut self.namespace, n.clone(), n).changed();
+                    for n in &self.catalog_cache.namespaces {
+                        reset |= ui.selectable_value(&mut self.namespace, n.clone(), n.as_str()).changed();
                     }
                 });
                 if matches!(self.category, Category::Block | Category::Item) {
@@ -694,18 +684,13 @@ impl App {
             self.group_ui(ui, ctx);
             return;
         }
-        let q = self.search.to_lowercase();
-        let found: Vec<_> = self
-            .entries
-            .iter()
-            .filter(|e| in_category(self, e, self.category))
-            .filter(|e| (self.kind == "ALL" || self.kind == e.kind) && (self.namespace == "ALL" || self.namespace == e.namespace) && (q.is_empty() || e.name.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q)))
-            .cloned()
-            .collect();
-        let max_page = found.len().saturating_sub(1) / PAGE;
+        self.catalog_cache.sync_recent(&self.entries, &self.recent);
+        self.catalog_cache.filter(&self.entries, &self.groups, self.category, &self.search, &self.kind, &self.namespace, false);
+        let count = self.catalog_cache.matches.len();
+        let max_page = count.saturating_sub(1) / PAGE;
         self.page = self.page.min(max_page);
-        self.pager(ui, found.len(), "개 리소스", max_page);
-        let slice: Vec<_> = found.into_iter().skip(self.page * PAGE).take(PAGE).collect();
+        self.pager(ui, count, "개 리소스", max_page);
+        let slice: Vec<_> = self.catalog_cache.matches.iter().skip(self.page * PAGE).take(PAGE).map(|&i| self.entries[i].clone()).collect();
         let mut open = None;
         let t = ui_kit::appear(ctx, Id::new(("catalog_page", self.category.label(), self.page, self.grid, &self.kind, &self.namespace)), 1.0);
         let stagger = |i: usize| ((t - i as f32 * 0.012) / 0.25).clamp(0.0, 1.0);
@@ -806,13 +791,12 @@ impl App {
             }
             self.selected_group = None;
         }
-        let q = self.search.to_lowercase();
-        let found: Vec<_> = self.groups.iter().filter(|g| g.key.category() == category && (self.namespace == "ALL" || self.namespace == g.key.namespace) && g.matches(&q, &self.kind)).collect();
-        let max_page = found.len().saturating_sub(1) / PAGE;
+        self.catalog_cache.filter(&self.entries, &self.groups, category, &self.search, &self.kind, &self.namespace, true);
+        let count = self.catalog_cache.matches.len();
+        let max_page = count.saturating_sub(1) / PAGE;
         self.page = self.page.min(max_page);
-        let count = found.len();
-        let slice: Vec<_> = found.into_iter().skip(self.page * PAGE).take(PAGE).cloned().collect();
         self.pager(ui, count, "개 그룹", max_page);
+        let slice: Vec<_> = self.catalog_cache.matches.iter().skip(self.page * PAGE).take(PAGE).map(|&i| self.groups[i].clone()).collect();
         let mut selected = None;
         let t = ui_kit::appear(ctx, Id::new(("group_page", self.category.label(), self.page, self.grid, &self.kind, &self.namespace)), 1.0);
         let stagger = |i: usize| ((t - i as f32 * 0.012) / 0.25).clamp(0.0, 1.0);
