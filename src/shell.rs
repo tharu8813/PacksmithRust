@@ -704,7 +704,7 @@ impl App {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for (c, e) in row.iter().enumerate() {
-                            let thumb = self.thumb(ctx, e);
+                            let thumb = crate::thumbnails::upcoming_visible(ui, size).then(|| self.thumb(ctx, e)).flatten();
                             let response = ui.push_id(&e.name, |ui| {
                                 ui_kit::card(ui, size, Card { thumb: thumb.as_ref(), kind: e.kind, title: display_title(e), subtitle: &e.name, modified: e.modified, footer: Some(if e.modified { "● 수정됨" } else { "원본" }), appear: stagger(r * cols + c) })
                             }).inner.on_hover_text(&e.name);
@@ -723,7 +723,7 @@ impl App {
             } else {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, e) in slice.iter().enumerate() {
-                    let thumb = self.thumb(ctx, e);
+                    let thumb = crate::thumbnails::upcoming_visible(ui, Vec2::new(ui.available_width(), 42.0)).then(|| self.thumb(ctx, e)).flatten();
                     let response = ui.push_id(&e.name, |ui| ui_kit::row(ui, thumb.as_ref(), e.kind, display_title(e), &e.name, e.modified, stagger(i))).inner;
                     if e.name == "assets/smoke/shaders/core/test.fsh" {
                         if let Some(smoke) = &mut self.native_smoke {
@@ -776,7 +776,7 @@ impl App {
                 egui::ScrollArea::vertical().id_salt("group_detail").auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     for (i, member) in group.members.iter().enumerate() {
-                        let thumb = self.thumb(ctx, &member.entry);
+                        let thumb = crate::thumbnails::upcoming_visible(ui, Vec2::new(ui.available_width(), 42.0)).then(|| self.thumb(ctx, &member.entry)).flatten();
                         let a = ((t - i as f32 * 0.04) / 0.3).clamp(0.0, 1.0);
                         let response = ui.push_id(&member.entry.name, |ui| ui_kit::row(ui, thumb.as_ref(), member.entry.kind, member.role.label(), &member.entry.name, member.entry.modified, a)).inner;
                         if response.on_hover_text("편집").clicked() {
@@ -811,7 +811,7 @@ impl App {
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         for (c, group) in row.iter().enumerate() {
-                            let thumb = group.members.iter().find(|m| m.role == groups::Role::Texture).and_then(|m| self.thumb(ctx, &m.entry));
+                            let thumb = crate::thumbnails::upcoming_visible(ui, size).then(|| group.members.iter().find(|m| m.role == groups::Role::Texture).and_then(|m| self.thumb(ctx, &m.entry))).flatten();
                             let sub = format!("{}:{}", group.key.namespace, group.key.id);
                             let foot = footer(group);
                             let modified = group.members.iter().any(|m| m.entry.modified);
@@ -828,7 +828,7 @@ impl App {
             } else {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 for (i, group) in slice.iter().enumerate() {
-                    let thumb = group.members.iter().find(|m| m.role == groups::Role::Texture).and_then(|m| self.thumb(ctx, &m.entry));
+                    let thumb = crate::thumbnails::upcoming_visible(ui, Vec2::new(ui.available_width(), 42.0)).then(|| group.members.iter().find(|m| m.role == groups::Role::Texture).and_then(|m| self.thumb(ctx, &m.entry))).flatten();
                     let path = format!("{}:{} · {}", group.key.namespace, group.key.id, footer(group));
                     let modified = group.members.iter().any(|m| m.entry.modified);
                     let response = ui.push_id((&group.key.namespace, &group.key.id), |ui| ui_kit::row(ui, thumb.as_ref(), "GROUP", &group.title, &path, modified, stagger(i))).inner;
