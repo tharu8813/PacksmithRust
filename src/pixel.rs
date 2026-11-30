@@ -89,20 +89,49 @@ fn compose(layers:&[Layer],dims:(u32,u32))->RgbaImage{
     }
     image
 }
+// Same straight-alpha rules as full composition, restricted to the edited
+// rectangle. Preserve the first visible layer's hidden RGB even at alpha 0.
+type DirtyRect=pixel_selection::Region;
+fn union_rect(a:Option<DirtyRect>,b:DirtyRect)->DirtyRect{
+    let Some(a)=a else{return b;};
+    let x=a.x.min(b.x);let y=a.y.min(b.y);
+    DirtyRect{x,y,w:(a.x+a.w).max(b.x+b.w)-x,h:(a.y+a.h).max(b.y+b.h)-y}
+}
+fn compose_region(layers:&[Layer],image:&mut RgbaImage,region:DirtyRect){
+    debug_assert!(region.fits(image.dimensions()));
+    let mut visible=layers.iter().filter(|l|l.visible&&l.opacity>0);
+    if let Some(first)=visible.next(){
+        for y in region.y..region.y+region.h{for x in region.x..region.x+region.w{
+            let mut p=*first.pixels.get_pixel(x,y);
+            if first.opacity!=255{p[3]=((p[3]as u16*first.opacity as u16+127)/255)as u8;}
+            image.put_pixel(x,y,p);
+        }}
+        for layer in visible{
+            for y in region.y..region.y+region.h{for x in region.x..region.x+region.w{
+                let mut p=*layer.pixels.get_pixel(x,y);
+                if p[3]==0{continue;}
+                p[3]=((p[3]as u16*layer.opacity as u16+127)/255)as u8;
+                if p[3]!=0{over(image.get_pixel_mut(x,y),p);}
+            }}
+        }
+    }else{
+        region.erase(image);
+    }
+}
 fn trim(history:&mut Vec<Stack>){
     // Conservative logical byte accounting even when Arc snapshots share memory.
     while history.len()>HISTORY_STEPS||history.iter().map(Stack::bytes).sum::<usize>()>HISTORY_BYTES{history.remove(0);}
 }
 #[derive(Clone,Copy,PartialEq)]enum Tool{Pen,Eraser,Fill,Pick,Select,Move,Line,Rectangle,RectangleFilled,Ellipse,EllipseFilled}
 pub struct Pixel{
-    pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,
+    pub image:RgbaImage,stack:Stack,tex:Option<TextureHandle>,refresh:bool,dirty_upload:Option<DirtyRect>,
     tool:Tool,color:[u8;4],zoom:f32,brush:u32,grid:bool,last:Option<(u32,u32)>,hover:Option<(u32,u32)>,
     undo:Vec<Stack>,redo:Vec<Stack>,width:u32,height:u32,serial:u64,saved_revision:u64,selection:pixel_selection::Selection,shape:Option<pixel_shapes::Gesture>,color_edit:pixel_palette::ColorEdit,outline_width:u32,effects:pixel_effects::Effects,filters:pixel_filters::Filters,quantize:pixel_quantize::Quantize,sheet:pixel_sheet::Sheet,structural_history:pixel_sheet_structure::History,batch:pixel_sheet_structure::BatchControl,pbr:pixel_pbr::Pbr,gui_atlas:pixel_gui_atlas::Atlas,
 }
 impl Pixel{
     pub fn new(image:RgbaImage)->Self{
         let(width,height)=image.dimensions();
-        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,hover:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default(),pbr:Default::default(),gui_atlas:Default::default()}
+        Self{stack:Stack::new(image.clone()),image,tex:None,refresh:true,dirty_upload:None,tool:Tool::Pen,color:[255;4],zoom:12.,brush:1,grid:true,last:None,hover:None,undo:vec![],redo:vec![],width,height,serial:0,saved_revision:0,selection:Default::default(),shape:None,color_edit:Default::default(),outline_width:1,effects:Default::default(),filters:Default::default(),quantize:Default::default(),sheet:Default::default(),structural_history:Default::default(),batch:Default::default(),pbr:Default::default(),gui_atlas:Default::default()}
     }
     pub fn mark_replaced(&mut self){self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;self.pbr.invalidate();}
     pub fn mark_saved(&mut self){self.saved_revision=self.stack.revision;}
@@ -114,7 +143,27 @@ impl Pixel{
         self.shape=None;self.selection.cancel_gesture();self.undo.push(self.stack.clone());trim(&mut self.undo);self.redo.clear();
         self.serial=self.serial.wrapping_add(1);self.stack.revision=self.serial;
     }
-    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;self.sheet.invalidate();self.pbr.invalidate();}
+    fn changed(&mut self){self.image=self.stack.composite();self.refresh=true;self.dirty_upload=None;self.sheet.invalidate();self.pbr.invalidate();}
+    fn changed_region(&mut self,region:DirtyRect){
+        if self.image.dimensions()!=self.stack.dims()||!region.fits(self.image.dimensions()){self.changed();return;}
+        compose_region(&self.stack.layers,&mut self.image,region);
+        if !self.refresh{self.dirty_upload=Some(union_rect(self.dirty_upload,region));}
+        self.sheet.invalidate();self.pbr.invalidate();
+    }
+    fn upload_canvas(&mut self,ctx:&egui::Context){
+        if self.refresh||self.tex.is_none(){
+            let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
+            if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ctx.load_texture("pixel-editor",im,TextureOptions::NEAREST));}
+            self.refresh=false;self.dirty_upload=None;
+        }else if let Some(region)=self.dirty_upload.take(){
+            if !region.fits(self.image.dimensions()){
+                self.refresh=true;self.upload_canvas(ctx);return;
+            }
+            let crop=image::imageops::crop_imm(&self.image,region.x,region.y,region.w,region.h).to_image();
+            let im=egui::ColorImage::from_rgba_unmultiplied([region.w as usize,region.h as usize],crop.as_raw());
+            if let Some(t)=&mut self.tex{t.set_partial([region.x as usize,region.y as usize],im,TextureOptions::NEAREST);}
+        }
+    }
     fn restore(&mut self,redo:bool)->bool{
         let (from,to)=if redo{(&mut self.redo,&mut self.undo)}else{(&mut self.undo,&mut self.redo)};
         let Some(stack)=from.pop()else{return false;};
@@ -174,13 +223,20 @@ impl Pixel{
             if !self.stack.editable(){ui.colored_label(Color32::YELLOW,"선택 레이어가 숨겨져 있거나 잠겨 있어 그릴 수 없습니다.");}
         });changed
     }
-    fn mark(&mut self,x:u32,y:u32){
+    fn mark(&mut self,x:u32,y:u32)->Option<DirtyRect>{
         let color=if self.tool==Tool::Eraser{[0;4]}else{self.color};
         let r=(self.brush as i32-1)/2;let brush=self.brush;let region=self.selection.region;let image=self.stack.active_mut();
+        let mut dirty=None;
         for yy in 0..brush as i32{for xx in 0..brush as i32{
             let(a,b)=(x as i32+xx-r,y as i32+yy-r);
-            if a>=0&&b>=0&&(a as u32)<image.width()&&(b as u32)<image.height()&&region.is_none_or(|q|q.contains(a as u32,b as u32)){image.put_pixel(a as u32,b as u32,Rgba(color));}
+            if a>=0&&b>=0&&(a as u32)<image.width()&&(b as u32)<image.height()&&region.is_none_or(|q|q.contains(a as u32,b as u32)){
+                let(a,b)=(a as u32,b as u32);
+                if *image.get_pixel(a,b)!=Rgba(color){
+                    image.put_pixel(a,b,Rgba(color));dirty=Some(union_rect(dirty,DirtyRect{x:a,y:b,w:1,h:1}));
+                }
+            }
         }}
+        dirty
     }
     fn fill(&mut self,x:u32,y:u32){
         let new=Rgba(self.color);let region=self.selection.region;if region.is_some_and(|q|!q.contains(x,y)){return;}let image=self.stack.active_mut();let old=*image.get_pixel(x,y);
@@ -278,12 +334,11 @@ impl Pixel{
     pub fn canvas_ui(&mut self,ui:&mut Ui,clipboard:&mut Clipboard,palette:&mut Palette)->bool{
         let changed=false;
         ui.horizontal_wrapped(|ui|{ui_kit::pill(ui,&format!("{} × {} px",self.image.width(),self.image.height()),ui_kit::INFO);ui_kit::pill(ui,&format!("레이어 {}개",self.stack.layers.len()),ui_kit::VIOLET);ui_kit::pill(ui,&format!("{:.1}×",self.zoom),ui_kit::MUTED);if let Some(p)=self.hover{ui_kit::pill(ui,&format!("x {} · y {}",p.0,p.1),ui_kit::ACCENT);}});
-        if self.refresh{
-            let im=egui::ColorImage::from_rgba_unmultiplied([self.image.width()as usize,self.image.height()as usize],self.image.as_raw());
-            if let Some(t)=&mut self.tex{t.set(im,TextureOptions::NEAREST);}else{self.tex=Some(ui.ctx().load_texture("pixel-editor",im,TextureOptions::NEAREST));}self.refresh=false;
-        }
+        self.upload_canvas(ui.ctx());
         let size=Vec2::new(self.image.width()as f32*self.zoom,self.image.height()as f32*self.zoom);
         let mut stroke_changed=false;
+        let mut brush_region=None;
+        let mut brush_stroke=false;
         egui::ScrollArea::both().id_salt("canvas").auto_shrink([false,false]).show(ui,|ui|{
             let avail=ui.available_size();let(outer,_)=ui.allocate_exact_size(Vec2::new(size.x.max(avail.x),size.y.max(avail.y)),egui::Sense::hover());
             let rect=egui::Rect::from_min_size(outer.min+((outer.size()-size)/2.).max(Vec2::ZERO).floor(),size);let r=ui.interact(rect,ui.id().with("pixel_canvas"),egui::Sense::click_and_drag());let painter=ui.painter_at(rect);
@@ -316,7 +371,9 @@ impl Pixel{
                     Tool::Pick=>self.color=self.image.get_pixel(x,y).0,
                     Tool::Fill=>{if self.last.is_none(){self.fill(x,y);stroke_changed=true;}},
                     _=>{let(a,b)=self.last.unwrap_or((x,y));let steps=a.abs_diff(x).max(b.abs_diff(y)).max(1);
-                        for i in 0..=steps{let t=i as f32/steps as f32;let px=(a as f32+(x as f32-a as f32)*t).round()as u32;let py=(b as f32+(y as f32-b as f32)*t).round()as u32;self.mark(px,py);}stroke_changed=true;}
+                        brush_stroke=true;
+                        for i in 0..=steps{let t=i as f32/steps as f32;let px=(a as f32+(x as f32-a as f32)*t).round()as u32;let py=(b as f32+(y as f32-b as f32)*t).round()as u32;if let Some(region)=self.mark(px,py){brush_region=Some(union_rect(brush_region,region));}}
+                        stroke_changed=true;}
                 }
                 self.last=Some((x,y));ui.ctx().request_repaint();
             }else{self.last=None;}
@@ -324,7 +381,14 @@ impl Pixel{
             self.selection.paint(ui,rect,self.zoom);
             if self.selection.preview_limited(){painter.text(rect.intersect(ui.clip_rect()).left_top()+Vec2::new(8.,8.),egui::Align2::LEFT_TOP,"대형 이미지 · 윤곽 미리보기",egui::FontId::proportional(13.),Color32::YELLOW);}
         });
-        if stroke_changed{if matches!(self.tool,Tool::Pen|Tool::Fill|Tool::Line|Tool::Rectangle|Tool::RectangleFilled|Tool::Ellipse|Tool::EllipseFilled){palette.record(self.color);}self.changed();ui.ctx().request_repaint();}
+        if stroke_changed{
+            if matches!(self.tool,Tool::Pen|Tool::Fill|Tool::Line|Tool::Rectangle|Tool::RectangleFilled|Tool::Ellipse|Tool::EllipseFilled){palette.record(self.color);}
+            if brush_stroke{
+                if let Some(region)=brush_region{self.changed_region(region);}
+                else{self.sheet.invalidate();self.pbr.invalidate();}
+            }else{self.changed();}
+            ui.ctx().request_repaint();
+        }
         changed||stroke_changed
     }
 }
@@ -354,6 +418,34 @@ mod tests{
         let mut s=Stack::new(solid([255,0,0,255]));s.layers.push(Layer::new("top".into(),solid([0,0,255,128])));s.active=1;
         let expected=s.composite();s.layers[0].locked=true;assert!(!s.merge_down());s.layers[0].locked=false;
         assert!(s.merge_down());assert_eq!(s.layers.len(),1);assert_eq!(s.composite(),expected);
+    }
+    #[test]fn region_composition_matches_full_including_hidden_rgb_and_opacity(){
+        let mut s=Stack::new(RgbaImage::from_fn(12,8,|x,y|Rgba([x as u8,y as u8,77,0])));
+        let mut top=Layer::new("top".into(),RgbaImage::from_fn(12,8,|x,y|Rgba([70,x as u8,y as u8,((x+y)*11)as u8])));
+        top.opacity=127;s.layers.push(top);s.active=0;
+        let mut cached=s.composite();
+        let region=DirtyRect{x:3,y:2,w:4,h:3};
+        for y in region.y..region.y+region.h{for x in region.x..region.x+region.w{s.active_mut().put_pixel(x,y,Rgba([13,21,51,179]));}}
+        compose_region(&s.layers,&mut cached,region);assert_eq!(cached,s.composite());
+        for visible in [false,true]{
+            s.layers[0].visible=visible;s.layers[0].opacity=73;s.layers[1].visible=false;
+            let expected=s.composite();compose_region(&s.layers,&mut cached,region);
+            for y in region.y..region.y+region.h{for x in region.x..region.x+region.w{assert_eq!(cached.get_pixel(x,y),expected.get_pixel(x,y));}}
+        }
+    }
+    #[test]fn brush_region_updates_union_and_full_fallback_preserve_history(){
+        let mut p=Pixel::new(RgbaImage::from_pixel(1024,1024,Rgba([1,2,3,255])));
+        p.refresh=false;p.brush=3;p.color=[9,8,7,128];p.snapshot();
+        p.selection.region=Some(DirtyRect{x:2,y:2,w:4,h:4});
+        let a=p.mark(2,2).unwrap();assert_eq!(a,DirtyRect{x:2,y:2,w:2,h:2});
+        p.changed_region(a);assert_eq!(p.image,p.stack.composite());
+        assert!(p.mark(2,2).is_none());
+        let b=p.mark(5,5).unwrap();p.changed_region(b);
+        assert_eq!(p.dirty_upload,Some(DirtyRect{x:2,y:2,w:4,h:4}));assert!(!p.refresh);
+        assert_eq!(p.image,p.stack.composite());
+        assert!(p.restore(false));assert!(p.refresh);assert!(p.dirty_upload.is_none());assert_eq!(p.image.get_pixel(2,2).0,[1,2,3,255]);
+        assert!(p.restore(true));assert_eq!(p.image,p.stack.composite());
+        assert!(p.refresh);assert!(p.dirty_upload.is_none());
     }
     #[test]fn dimensions_and_memory_limits(){
         assert!(Stack::allowed(4096,4096,2));assert!(!Stack::allowed(4096,4096,3));assert!(!Stack::allowed(16,16,33));assert!(!Stack::allowed(0,16,1));
