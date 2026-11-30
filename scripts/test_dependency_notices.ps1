@@ -29,6 +29,30 @@ try {
     $failed = $false
     try { Test-DependencyNotices -Payload $payload } catch { $failed = $true }
     if (-not $failed) { throw "Tampered notice was accepted" }
+    # Font license names and a hash-checked upstream supplement.
+    $c = Join-Path $root "c"; $d = Join-Path $root "d"; $sup = Join-Path $root "sup"; $payload2 = Join-Path $root "payload2"
+    foreach ($p in @($c,$d,$sup,$payload2,(Join-Path $c "fonts"),(Join-Path $sup "owner__repo__0123456789ab"))) { [void](New-Item -ItemType Directory -Path $p) }
+    [IO.File]::WriteAllBytes((Join-Path $c "fonts/OFL.txt"),[byte[]]@(0x48))
+    [IO.File]::WriteAllBytes((Join-Path $c "fonts/emoji-mit-license.txt"),[byte[]]@(0x49))
+    $text = [byte[]]@(0x4d,0x49,0x54)
+    [IO.File]::WriteAllBytes((Join-Path $sup "owner__repo__0123456789ab/LICENSE-MIT"),$text)
+    $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($text)).Replace("-","").ToLowerInvariant()
+    $manifest = [ordered]@{ schema_version = 1; sources = @([ordered]@{ repository = "https://github.com/owner/repo"; commit = ("0123456789ab" + ("0" * 28)); files = @([ordered]@{ upstream_path = "LICENSE-MIT"; path = "owner__repo__0123456789ab/LICENSE-MIT"; bytes = 3; sha256 = $hash }); packages = @([ordered]@{ name = "d"; version = "2.0.0" }) }) }
+    $manifest | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $sup "sources.json") -Encoding UTF8
+    $packages2 = @(
+        [pscustomobject]@{name="c";version="1.0.0";manifest_path=(Join-Path $c "Cargo.toml");license="OFL-1.1";license_file=$null},
+        [pscustomobject]@{name="d";version="2.0.0";manifest_path=(Join-Path $d "Cargo.toml");license="MIT";license_file=$null}
+    )
+    $index2 = New-DependencyNotices -Packages $packages2 -Payload $payload2 -Supplement $sup
+    if ($index2.notice_file_count -ne 3 -or $index2.packages_without_collected_text -ne 0 -or $index2.packages_with_collection_warnings -ne 0) { throw "Unexpected font/supplement totals" }
+    $cNames = @($index2.packages[0].files | ForEach-Object { $_.original_path })
+    if ($cNames -notcontains "fonts/OFL.txt" -or $cNames -notcontains "fonts/emoji-mit-license.txt") { throw "Font license discovery mismatch" }
+    if ($index2.packages[1].files[0].original_path -ne ("upstream:https://github.com/owner/repo@0123456789ab" + ("0" * 28) + "/LICENSE-MIT") -or @($index2.packages[1].upstream_supplement).Count -ne 1) { throw "Supplement mapping mismatch" }
+    Test-DependencyNotices -Payload $payload2
+    [IO.File]::WriteAllBytes((Join-Path $sup "owner__repo__0123456789ab/LICENSE-MIT"),[byte[]]@(0x58,0x49,0x54))
+    $failed = $false
+    try { [void](New-DependencyNotices -Packages $packages2 -Payload (Join-Path $root "payload3") -Supplement $sup) } catch { $failed = $true }
+    if (-not $failed) { throw "Tampered supplement was accepted" }
     Write-Host "Dependency notice fixture checks passed"
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

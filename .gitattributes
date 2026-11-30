@@ -1,0 +1,2 @@
+# Upstream license texts are hash-pinned; keep their bytes exact.
+third_party/licenses/** -text

@@ -1,8 +1,43 @@
 # Collect original notice bytes from the locally resolved Cargo package sources.
 # Conservative discovery, not a legal interpretation of license obligations.
+# Repository-maintained upstream license texts for packages whose published
+# crate source has none. Every file is checked against sources.json first.
+function Get-NoticeSupplement {
+    param([string]$Supplement)
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($Supplement)) { return $map }
+    $base = [IO.Path]::GetFullPath($Supplement).TrimEnd([char[]]@('\','/'))
+    $manifest = Get-Content -LiteralPath (Join-Path $base "sources.json") -Raw | ConvertFrom-Json
+    if ($manifest.schema_version -ne 1) { throw "Unsupported notice supplement schema" }
+    foreach ($source in $manifest.sources) {
+        if ($source.repository -cnotmatch '\Ahttps://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z' -or $source.commit -cnotmatch '\A[0-9a-f]{40}\z') { throw "Invalid notice supplement source" }
+        foreach ($file in $source.files) {
+            if ($file.path -cnotmatch '\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\z') { throw "Invalid notice supplement path: $($file.path)" }
+            $full = [IO.Path]::GetFullPath((Join-Path $base $file.path))
+            if (-not $full.StartsWith($base + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw "Notice supplement escapes its directory" }
+            $item = Get-Item -LiteralPath $full -Force
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -ne $file.bytes -or $item.Length -le 0) { throw "Invalid notice supplement file: $($file.path)" }
+            if ((Get-FileHash -LiteralPath $full -Algorithm SHA256).Hash.ToLowerInvariant() -ne $file.sha256) { throw "Notice supplement hash mismatch: $($file.path)" }
+        }
+        foreach ($pkg in $source.packages) {
+            $key = "$($pkg.name)@$($pkg.version)"
+            if (-not $map.ContainsKey($key)) { $map[$key] = [System.Collections.Generic.List[object]]::new() }
+            foreach ($file in $source.files) {
+                $map[$key].Add([pscustomobject]@{
+                    full = [IO.Path]::GetFullPath((Join-Path $base $file.path))
+                    original = "upstream:$($source.repository)@$($source.commit)/$($file.upstream_path)"
+                    source = "$($source.repository)@$($source.commit)"
+                })
+            }
+        }
+    }
+    return $map
+}
+
 function New-DependencyNotices {
-    param([object[]]$Packages, [string]$Payload)
+    param([object[]]$Packages, [string]$Payload, [string]$Supplement)
     $ErrorActionPreference = "Stop"
+    $supplements = Get-NoticeSupplement -Supplement $Supplement
     $rootOut = Join-Path $Payload "third-party"
     [void](New-Item -ItemType Directory -Path $rootOut)
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -58,6 +93,8 @@ function New-DependencyNotices {
                 $relative = $item.FullName.Substring($prefix.Length).Replace('\','/')
                 $isExplicit = ($null -ne $explicit -and [string]::Equals($item.FullName,$explicit,[StringComparison]::OrdinalIgnoreCase))
                 $isNotice = $item.Name -match '^(LICEN[CS]E|COPYING|COPYRIGHT|NOTICE|THIRD[-_ ]?PARTY)([._ -].*|S)?$'
+                # Font and asset licenses use names such as OFL.txt, UFL.txt or *-license.txt.
+                if (-not $isNotice) { $isNotice = $item.Name -match '^(OFL|UFL)\.txt$' -or $item.Name -match 'licen[cs]e[^/]*\.(txt|md)$' }
                 # Include files beneath conventional license directories, except nested source trees named "license".
                 $inLicenses = $relative -match '(?i)(^|/)(licenses|licences|third-party-licenses)/'
                 if (-not ($isExplicit -or $isNotice -or $inLicenses)) { continue }
@@ -106,6 +143,25 @@ function New-DependencyNotices {
                 if ($isExplicit) { $explicitFound = $true }
             }
         }
+        $supplementSources = [System.Collections.Generic.List[string]]::new()
+        $key = "$($pkg.name)@$($pkg.version)"
+        if ($supplements.ContainsKey($key)) {
+            foreach ($extra in $supplements[$key]) {
+                $bytes = [IO.File]::ReadAllBytes($extra.full)
+                if ($files.Count -ge 128 -or $totalFiles -ge 8192 -or $totalBytes + $bytes.Length -gt 67108864) { throw "Notice supplement exceeds collection limits" }
+                $fileName = "{0:D4}-{1:D3}.txt" -f $ordinal,($files.Count+1)
+                $dest = Join-Path $rootOut $fileName
+                [IO.File]::WriteAllBytes($dest,$bytes)
+                $files.Add([ordered]@{
+                    original_path = $extra.original
+                    path = "third-party/$fileName"
+                    bytes = $bytes.Length
+                    sha256 = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+                })
+                $totalFiles++; $totalBytes += $bytes.Length
+                if (-not $supplementSources.Contains($extra.source)) { $supplementSources.Add($extra.source) }
+            }
+        }
         if ($null -ne $explicit -and -not $explicitFound) { $notes.Add("Declared license file was not collected.") }
         if ($files.Count -eq 0) { $noText++; $notes.Add("No nonempty notice text collected; manual review required.") }
         if ($notes.Count -gt 0) { $incomplete++ }
@@ -114,6 +170,7 @@ function New-DependencyNotices {
             version = $pkg.version
             declared_license = $pkg.license
             files = @($files.ToArray())
+            upstream_supplement = @($supplementSources.ToArray())
             review_notes = @($notes.ToArray())
         })
     }
@@ -138,6 +195,7 @@ function New-DependencyNotices {
     foreach ($row in $rows) {
         $license = if ([string]::IsNullOrWhiteSpace($row.declared_license)) { "(not declared)" } else { $row.declared_license }
         $summary.Add("$($row.package) $($row.version) - $license - $(@($row.files).Count) file(s)")
+        foreach ($src in $row.upstream_supplement) { $summary.Add("  Text from upstream: $src") }
         foreach ($note in $row.review_notes) { $summary.Add("  Review: $note") }
     }
     $summary | Set-Content -LiteralPath (Join-Path $Payload "THIRD-PARTY-NOTICES.txt") -Encoding UTF8
