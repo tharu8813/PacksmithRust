@@ -395,59 +395,68 @@ fn request_preview(&mut self,name:String){
     }
     self.live.select(name);self.preview.open=true;
 }
+fn preview_start_allowed(&self,source:Option<&str>,open:bool)->bool{
+    let active=self.active.and_then(|i|self.docs.get(i)).map(|d|d.name.as_str());
+    live_preview::can_start(active,source,open,self.live.is_running()||self.state_live.is_running()||self.item_live.is_running())
+}
+fn preview_inputs(&self,skip:Option<&str>)->live_preview::Inputs{
+    let mut inputs=live_preview::Inputs::default();
+    for doc in &self.docs{
+        if skip==Some(doc.name.as_str())||!doc.dirty(){continue;}
+        match &doc.content{
+            Content::Json{value,..} if model_resolver::supported(&doc.name)||doc.name.ends_with(".png.mcmeta")=>inputs.add_model(&doc.name,value),
+            Content::Pixel(pixel)=>inputs.add_texture(&doc.name,&pixel.image),
+            _=>{}
+        }
+    }
+    inputs
+}
 fn tick_state_preview(&mut self,ctx:&egui::Context){
+    let was_running=self.state_live.is_running();
     if let Some(result)=self.state_live.poll(){
         match result{
             Ok(output)=>{self.state_view.replace(output.prepared);self.state_snapshot=Some((output.plan,output.mesh));},
             Err(error)=>self.state_live.error=Some(error),
         }
     }
-    if !self.state_view.open||self.pending.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
+    // Wake an earlier tick in the next frame even after a stale result
+    // was discarded by the generation gate.
+    if was_running&&!self.state_live.is_running(){ctx.request_repaint();}
+    if !self.preview_start_allowed(self.state_live.source(),self.state_view.open)||self.pending.is_some()||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
     if !self.state_live.ready(ctx){return;}
     let Some(selection)=self.state_live.selection.clone()else{return;};
     let Some(project)=self.project.clone()else{return;};
     let Some(value)=self.docs.iter().find(|d|d.name==selection.source).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None})else{
         self.clear_state_preview();return;
     };
-    if serde_json::to_vec(value).map_or(true,|b|b.len()>2*1024*1024){self.state_live.fail("Blockstate exceeds 2 MiB preview limit".into());return;}
-    let mut inputs=live_preview::Inputs::default();
-    for doc in &self.docs{
-        if !doc.dirty(){continue;}
-        match &doc.content{
-            Content::Json{value,..} if model_resolver::supported(&doc.name)||doc.name.ends_with(".png.mcmeta")=>inputs.add_model(&doc.name,value),
-            Content::Pixel(pixel)=>inputs.add_texture(&doc.name,&pixel.image),
-            _=>{}
-        }
-    }
+    if !live_preview::root_allowed(value){self.state_live.fail("Blockstate exceeds 2 MiB preview limit".into());return;}
+    let inputs=self.preview_inputs(None);
     self.state_live.start(ctx,project,selection,value.clone(),inputs);
 }
 fn tick_item_preview(&mut self,ctx:&egui::Context){
+    let was_running=self.item_live.is_running();
     if let Some(result)=self.item_live.poll(){
         match result{
             Ok(output)=>{self.item_view.replace(output.prepared);self.item_snapshot=Some((output.plan,output.mesh));},
             Err(error)=>self.item_live.error=Some(error),
         }
     }
-    if !self.item_view.open||self.pending.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
+    // Wake an earlier tick in the next frame even after a stale result
+    // was discarded by the generation gate.
+    if was_running&&!self.item_live.is_running(){ctx.request_repaint();}
+    if !self.preview_start_allowed(self.item_live.source(),self.item_view.open)||self.pending.is_some()||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
     if !self.item_live.ready(ctx){return;}
     let Some(selection)=self.item_live.selection.clone()else{return;};
     let Some(project)=self.project.clone()else{return;};
     let Some(value)=self.docs.iter().find(|d|d.name==selection.source).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None})else{
         self.clear_item_preview();return;
     };
-    if serde_json::to_vec(value).map_or(true,|b|b.len()>2*1024*1024){self.item_live.fail("Item definition exceeds 2 MiB preview limit".into());return;}
-    let mut inputs=live_preview::Inputs::default();
-    for doc in &self.docs{
-        if !doc.dirty(){continue;}
-        match &doc.content{
-            Content::Json{value,..} if model_resolver::supported(&doc.name)||doc.name.ends_with(".png.mcmeta")=>inputs.add_model(&doc.name,value),
-            Content::Pixel(pixel)=>inputs.add_texture(&doc.name,&pixel.image),
-            _=>{}
-        }
-    }
+    if !live_preview::root_allowed(value){self.item_live.fail("Item definition exceeds 2 MiB preview limit".into());return;}
+    let inputs=self.preview_inputs(None);
     self.item_live.start(ctx,project,selection,value.clone(),inputs);
 }
 fn tick_preview(&mut self,ctx:&egui::Context){
+    let was_running=self.live.is_running();
     if let Some(result)=self.live.poll(){
         match result{
             Ok(output)=>{
@@ -459,23 +468,19 @@ fn tick_preview(&mut self,ctx:&egui::Context){
             Err(error)=>self.live.error=Some(error),
         }
     }
-    if !self.preview.open||self.pending.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
+    // Wake an earlier tick in the next frame even after a stale result
+    // was discarded by the generation gate.
+    if was_running&&!self.live.is_running(){ctx.request_repaint();}
+    if !self.preview_start_allowed(self.live.root.as_deref(),self.preview.open)||self.pending.is_some()||self.import_recovery.is_some()||self.confirm_close.is_some()||self.confirm_revert.is_some()||self.show_new||self.show_add||self.error.is_some(){return;}
     if !self.live.ready(ctx){return;}
     let Some(root)=self.live.root.clone()else{return;};
     let Some(project)=self.project.clone()else{return;};
-    let Some(value)=self.docs.iter().find(|d|d.name==root).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value.clone()),_=>None})else{
+    let Some(value)=self.docs.iter().find(|d|d.name==root).and_then(|d|match &d.content{Content::Json{value,..}=>Some(value),_=>None})else{
         self.clear_preview();return;
     };
-    let mut inputs=live_preview::Inputs::default();
-    for doc in &self.docs{
-        if doc.name==root||!doc.dirty(){continue;}
-        match &doc.content{
-            Content::Json{value,..} if model_resolver::supported(&doc.name)||doc.name.ends_with(".png.mcmeta")=>inputs.add_model(&doc.name,value),
-            Content::Pixel(pixel)=>inputs.add_texture(&doc.name,&pixel.image),
-            _=>{}
-        }
-    }
-    self.live.start(ctx,project,root,value,inputs);
+    if !live_preview::root_allowed(value){self.live.fail("Model exceeds 2 MiB preview limit".into());return;}
+    let inputs=self.preview_inputs(Some(&root));
+    self.live.start(ctx,project,root,value.clone(),inputs);
 }
 
 fn model_ui(&mut self, ui:&mut egui::Ui, name:&str, go:&mut Option<String>, request:&mut Option<String>){
