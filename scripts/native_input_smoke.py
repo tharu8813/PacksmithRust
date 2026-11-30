@@ -69,27 +69,34 @@ def run():
                     xdo("key", "Return")
                     xdo("type", "--clearmodifiers", "--delay", "30", "// input smoke")
                 elif action == "keyboard-tab":
-                    ack = Path(tmp) / f"focus-{step}.txt"
-                    for _ in range(16):
+                    focused = False
+                    for attempt in range(1, 17):
+                        ack = Path(tmp) / f"tab-{step}-{attempt}.txt"
                         check()
                         focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
                         if focus.stdout.strip() != win:
                             raise RuntimeError("Smoke window lost focus before Tab")
                         xdo("key", "--clearmodifiers", "Tab")
-                        until = time.monotonic() + 0.35
-                        while not ack.is_file() and time.monotonic() < until:
+                        until = time.monotonic() + 3
+                        while not ack.is_file():
                             check()
+                            if time.monotonic() > until:
+                                raise TimeoutError(f"Tab release not acknowledged at attempt {attempt}")
                             time.sleep(0.025)
-                        if ack.is_file():
+                        status = ack.read_bytes()
+                        if status == b"focused":
+                            focused = True
                             break
-                    if not ack.is_file() or ack.read_bytes() != b"focused":
+                        if status != b"not-focused":
+                            raise RuntimeError("Invalid Tab release acknowledgment")
+                    if not focused:
                         raise RuntimeError("Document tab keyboard focus not acknowledged")
                     check()
                     focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
                     if focus.stdout.strip() != win:
                         raise RuntimeError("Smoke window lost focus before Enter")
                     xdo("key", "--clearmodifiers", "Return")
-                    print("Activated compact document tab by keyboard", flush=True)
+                    print("Sent Enter after acknowledged Tab release; awaiting document activation", flush=True)
                 elif action in ("next-tab", "previous-tab", "close-tab"):
                     check()
                     focus = subprocess.run(["xdotool", "getwindowfocus"], capture_output=True, text=True, check=True, timeout=5)
