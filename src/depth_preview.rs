@@ -382,6 +382,23 @@ mod tests{
             m.indices.extend([base,base+1,base+2,base,base+2,base+3]);
         }m
     }
+    #[test]
+    #[ignore = "diagnostic benchmark; run explicitly in release mode"]
+    fn perf_benchmark_vertex_reuse(){
+        use std::hint::black_box;
+        let data:Vec<f32>=(0..4096*6*STRIDE).map(|i|(i%997)as f32/997.).collect();
+        let old=||{
+            let mut bytes=Vec::with_capacity(data.len()*4);
+            for v in black_box(&data){bytes.extend_from_slice(&v.to_ne_bytes());}
+            bytes
+        };
+        let mut cache=VertexUpload::default();
+        assert!(cache.update(&data));assert_eq!(cache.bytes,old());
+        crate::perf_bench::compare("depth_4096_faces_unchanged_vertex_bytes",30,
+            ||{black_box(old());},
+            ||{assert!(!cache.update(black_box(&data)));black_box(&cache.bytes);});
+        assert_eq!(cache.bytes,old());
+    }
     #[test]fn vertex_upload_reuses_exact_bytes_and_handles_empty_and_bit_changes(){
         let mut cache=VertexUpload::default();
         assert!(cache.update(&[]));assert!(!cache.update(&[]));

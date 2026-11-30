@@ -88,6 +88,31 @@ mod browser_tests{
         assert!(cache.filter(&entries,&[],Category::All,"","JSON","ALL",false));assert!(cache.matches.is_empty());
     }
     #[test]
+    #[ignore = "diagnostic benchmark; run explicitly in release mode"]
+    fn perf_benchmark_catalog_repeated_search(){
+        use std::hint::black_box;
+        let entries:Vec<_>=(0..50_000).map(|i|entry(format!("assets/minecraft/textures/block/test_{i:05}.png"),format!("돌 {i:05}"),i%10==0)).collect();
+        let recent=BTreeSet::new();
+        let mut cache=BrowserCache::default();cache.rebuild(&entries);
+        let old=||{
+            let counts=Category::ALL.map(|c|entries.iter().filter(|e|in_category(e,c,&recent)).count());
+            let results:Vec<_>=entries.iter().filter(|e|in_category(e,Category::Block,&recent)&&e.kind=="PNG"&&e.namespace=="minecraft"&&(e.name.to_lowercase().contains("test_0")||e.title.to_lowercase().contains("test_0"))).cloned().collect();
+            let len=results.len();let page:Vec<_>=results.into_iter().take(crate::PAGE).collect();
+            (counts,len,page)
+        };
+        let new=|cache:&mut BrowserCache|{
+            let counts=Category::ALL.map(|c|cache.count(c));
+            cache.filter(&entries,&[],Category::Block,"test_0","PNG","minecraft",false);
+            let len=cache.matches.len();
+            let page:Vec<_>=cache.matches.iter().take(crate::PAGE).map(|&i|entries[i].clone()).collect();
+            (counts,len,page)
+        };
+        let a=old();let b=new(&mut cache);
+        assert_eq!(a.0,b.0);assert_eq!(a.1,10_000);assert_eq!(a.1,b.1);
+        assert_eq!(a.2.iter().map(|e|&e.name).collect::<Vec<_>>(),b.2.iter().map(|e|&e.name).collect::<Vec<_>>());
+        crate::perf_bench::compare("catalog_50000_repeated_search",10,||{black_box(old());},||{black_box(new(&mut cache));});
+    }
+    #[test]
     fn refresh_recent_and_group_filters_invalidate_without_changing_semantics(){
         let mut entries=vec![
             entry("assets/a/models/block/stone.json".into(),"돌".into(),true),
