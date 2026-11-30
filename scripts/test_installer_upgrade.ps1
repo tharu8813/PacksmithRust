@@ -58,6 +58,24 @@ function Assert-Version([string]$Version,[string]$Hash) {
     if ([Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion -ne $Version) { throw "Installed PE version mismatch" }
     if ((Get-ItemProperty -LiteralPath $reg -Name DisplayVersion).DisplayVersion -ne $Version) { throw "Installed registration version mismatch" }
 }
+# Compare the complete disposable installation tree, not just the executable.
+function Get-InstalledSnapshot {
+    $rows = @(Get-ChildItem -LiteralPath $dir -Force -Recurse | Sort-Object FullName | ForEach-Object {
+        $relative = $_.FullName.Substring($dir.Length+1)
+        if ($_.PSIsContainer) { "directory|$relative" }
+        else { "file|$relative|$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash)" }
+    })
+    return (ConvertTo-Json -InputObject $rows -Compress)
+}
+function Assert-RejectedUpgradePreservesTree([string]$Label,[string]$LockPath) {
+    $before = Get-InstalledSnapshot
+    $lockHandle = [IO.File]::Open($LockPath,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try { Invoke-Installer $newSetup $false $Label }
+    finally { $lockHandle.Dispose() }
+    if ((Get-InstalledSnapshot) -cne $before) { throw "$Label changed installed files" }
+    Assert-Version $oldVersion $oldExeHash
+    if ([IO.File]::ReadAllText($sentinel) -ne "preserve settings") { throw "$Label damaged user settings" }
+}
 function Invoke-Uninstall {
     $u = Join-Path $dir "unins000.exe"
     if (Test-Path -LiteralPath $u -PathType Leaf) {
@@ -89,24 +107,50 @@ try {
     $keep = Join-Path $dir "user-owned.txt"
     [IO.File]::WriteAllText($keep,"preserve project")
     $exe = Join-Path $dir "PacksmithStudio.exe"
-    $handle = [IO.File]::Open($exe,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
-    try { Invoke-Installer $newSetup $false "locked-upgrade-rejected" }
-    finally { $handle.Dispose() }
-    Assert-Version $oldVersion $oldExeHash
+    Assert-RejectedUpgradePreservesTree "locked-upgrade-rejected" $exe
+    Assert-RejectedUpgradePreservesTree "locked-manifest-rejected" (Join-Path $dir "manifest.json")
+    $notice = Get-ChildItem -LiteralPath (Join-Path $dir "third-party") -File | Sort-Object Name | Select-Object -First 1
+    if ($null -eq $notice) { throw "Expected a packaged notice fixture" }
+    Assert-RejectedUpgradePreservesTree "locked-notice-rejected" $notice.FullName
+    $readme = Join-Path $dir "README.txt"
+    $readmeBackup = Join-Path $root "saved-readme.txt"
+    Move-Item -LiteralPath $readme -Destination $readmeBackup
+    try {
+        [void](New-Item -ItemType Directory -Path $readme)
+        $conflictSentinel = Join-Path $readme "keep.txt"
+        [IO.File]::WriteAllText($conflictSentinel,"preserve directory conflict")
+        $before = Get-InstalledSnapshot
+        Invoke-Installer $newSetup $false "directory-conflict-rejected"
+        if ((Get-InstalledSnapshot) -cne $before) { throw "Rejected directory conflict changed installed files" }
+        Assert-Version $oldVersion $oldExeHash
+    } finally {
+        if (Test-Path -LiteralPath $readme -PathType Container) { Remove-Item -LiteralPath $readme -Recurse -Force }
+        Move-Item -LiteralPath $readmeBackup -Destination $readme
+    }
     Invoke-Installer $newSetup $true "upgrade-new"
     Assert-Version $newVersion $newExeHash
     Invoke-Installer $oldSetup $false "real-downgrade-rejected"
     Assert-Version $newVersion $newExeHash
-    # Simulate missing executable after interrupted or damaged installation.
-    Remove-Item -LiteralPath $exe
-    Invoke-Installer $newSetup $true "repair-missing-exe"
+    # Simulate missing managed files after interrupted/damaged installation.
+    $repairNotice = Get-ChildItem -LiteralPath (Join-Path $dir "third-party") -File | Sort-Object Name | Select-Object -First 1
+    if ($null -eq $repairNotice) { throw "Expected an upgraded notice fixture" }
+    $repairPaths = @($exe,(Join-Path $dir "manifest.json"),$repairNotice.FullName)
+    $repairHashes = @{}
+    foreach ($path in $repairPaths) {
+        $repairHashes[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        Remove-Item -LiteralPath $path
+    }
+    Invoke-Installer $newSetup $true "repair-missing-payload"
     Assert-Version $newVersion $newExeHash
+    foreach ($path in $repairPaths) {
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $repairHashes[$path]) { throw "Repaired payload mismatch: $path" }
+    }
     if ([IO.File]::ReadAllText($keep) -ne "preserve project" -or [IO.File]::ReadAllText($sentinel) -ne "preserve settings") { throw "Upgrade damaged user data" }
     Invoke-Uninstall
     if ((Test-Path -LiteralPath $exe) -or (Test-Path -LiteralPath $reg) -or (Test-Path -LiteralPath $shortcut)) { throw "Upgrade uninstall left binary or registration" }
     if ([IO.File]::ReadAllText($keep) -ne "preserve project" -or [IO.File]::ReadAllText($sentinel) -ne "preserve settings") { throw "Uninstall damaged user data" }
     if ((Get-FileHash -LiteralPath $oldSetup -Algorithm SHA256).Hash -ne $oldHash -or (Get-FileHash -LiteralPath (Join-Path $dist "PacksmithStudio.exe") -Algorithm SHA256).Hash -ne $oldExeHash) { throw "Fixture changed original artifacts" }
-    Write-Host "Real version-number upgrade, locked-file refusal, downgrade and repair smoke passed"
+    Write-Host "Real version upgrade, locked executable/manifest/notice refusal, directory conflict preservation, downgrade and payload repair passed"
 } finally {
     try { Invoke-Uninstall } catch { Write-Warning "Cleanup failed: $_" }
     Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
